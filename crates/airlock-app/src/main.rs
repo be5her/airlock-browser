@@ -7,7 +7,7 @@ mod commands;
 mod settings;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use airlock_core::approvals::Approvals;
 use airlock_core::vault::Vault;
@@ -189,6 +189,7 @@ async fn ask(app: AppHandle) {
     let state = app.state::<App>();
     let mut listener = state.approvals.listen();
     let mut newest = 0;
+    let mut told = "Airlock".to_string();
     loop {
         listener.changed.mark_unchanged();
         let open = state.approvals.pending();
@@ -205,12 +206,22 @@ async fn ask(app: AppHandle) {
             }
             newest = newest.max(last);
         }
-        if let Some(t) = app.tray_by_id("tray") {
-            let _ = t.set_tooltip(Some(match open.len() {
-                0 => "Airlock".to_string(),
-                1 => "Airlock: 1 question".to_string(),
-                n => format!("Airlock: {n} questions"),
-            }));
+        let tip = match open.len() {
+            0 => "Airlock".to_string(),
+            1 => "Airlock: 1 question".to_string(),
+            n => format!("Airlock: {n} questions"),
+        };
+        // Only when it changes: it runs on the main thread and waits for the taskbar,
+        // so a busy taskbar would keep the windows from loading.
+        if tip != told
+            && let Some(t) = app.tray_by_id("tray")
+        {
+            let start = Instant::now();
+            let _ = t.set_tooltip(Some(&tip));
+            if start.elapsed() > Duration::from_secs(1) {
+                eprintln!("airlock: the taskbar took {:?} to answer", start.elapsed());
+            }
+            told = tip;
         }
         if state.approvals.take_locked_out() {
             let handle = app.clone();

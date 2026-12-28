@@ -34,5 +34,18 @@ cargo run --release --example bench -p airlock-core
 { "mcpServers": { "airlock": { "command": "D:/Projects/airlock-browser/target/release/airlock.exe", "args": ["mcp"] } } }
 ```
 
+## Accounts
+
+```sh
+airlock account add github-work https://github.com/login   # opens a window to sign in
+airlock account add shop https://shop.example --site shop.example --site pay.example
+airlock account login github-work                          # again, when it expired
+airlock account list
+airlock account remove shop
+```
+
+An agent can then call `open_session` with `account: "github-work"`. It works signed in,
+on that account's sites only, and never sees the password, cookies or tokens.
+
 See [docs/architecture.md](docs/architecture.md) for how it works and what it does
 and does not defend against.

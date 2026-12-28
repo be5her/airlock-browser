@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -62,7 +62,7 @@ pub struct Egress {
 }
 
 struct Shared {
-    policy: RwLock<EgressPolicy>,
+    policy: EgressPolicy,
     denied: Mutex<Denials>,
     /// Tracker companies whose own site the agent chose to visit.
     visited: Mutex<Vec<&'static str>>,
@@ -84,7 +84,7 @@ impl Egress {
         let port = listener.local_addr()?.port();
         let (closed, rx) = watch::channel(false);
         let shared = Arc::new(Shared {
-            policy: RwLock::new(policy.normalized()),
+            policy: policy.normalized(),
             denied: Mutex::default(),
             visited: Mutex::default(),
         });
@@ -122,12 +122,6 @@ impl Egress {
 
     pub fn proxy_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
-    }
-
-    /// Applies to connections opened from now on.
-    #[expect(dead_code, reason = "accounts bind their policy here in phase 2")]
-    pub fn set_policy(&self, policy: EgressPolicy) {
-        *self.shared.policy.write() = policy.normalized();
     }
 
     /// The agent is going to this host itself, so it is a destination, not a tracker.
@@ -194,7 +188,7 @@ impl Shared {
 
     /// Host-level decision, before any DNS lookup.
     fn check(&self, host: &str, port: u16) -> Result<bool, Denial> {
-        let p = self.policy.read();
+        let p = &self.policy;
         let private_ok = p.private_hosts.iter().any(|h| h == host);
         if p.block_trackers
             && blocklist::tracker(host).is_some_and(|t| !self.visited.lock().contains(&t))

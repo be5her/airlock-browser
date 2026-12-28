@@ -45,6 +45,7 @@ fn speaks_mcp_over_stdio() {
             "open_session",
             "observe",
             "act",
+            "list_accounts",
             "list_sessions",
             "close_session"
         ]

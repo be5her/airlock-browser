@@ -1,3 +1,5 @@
+mod account;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -18,6 +20,17 @@ struct Cli {
 enum Command {
     /// Serve the agent tools over MCP on stdin/stdout.
     Mcp(EngineArgs),
+    /// Manage the accounts agents may use.
+    Account {
+        /// Browser binary; found automatically when omitted.
+        #[arg(long, env = "AIRLOCK_CHROME", global = true)]
+        chrome: Option<PathBuf>,
+        /// Host that may resolve to a private or loopback address. Repeatable.
+        #[arg(long = "allow-private-host", value_name = "HOST", global = true)]
+        private_hosts: Vec<String>,
+        #[command(subcommand)]
+        command: account::AccountCommand,
+    },
 }
 
 #[derive(Args)]
@@ -73,6 +86,21 @@ async fn main() -> ExitCode {
             if let Err(e) = served {
                 eprintln!("airlock: {e}");
                 return ExitCode::FAILURE;
+            }
+        }
+        Command::Account {
+            chrome,
+            private_hosts,
+            command,
+        } => {
+            let cfg = EngineConfig {
+                executable: chrome,
+                private_hosts,
+                ..Default::default()
+            };
+            if let Err(e) = account::run(command, cfg).await {
+                eprintln!("airlock: {}", e.message);
+                std::process::exit(1);
             }
         }
     }

@@ -6,6 +6,7 @@
   anonymous pipes. There is no debugging TCP port, because any local process could
   use one to read every session.
 - `airlock-core`: sessions, snapshots, actions, egress guard, tools, MCP server.
+- `airlock-vault`: encrypted account store.
 - `airlock-cli`: the `airlock` binary.
 
 ## A session
@@ -44,21 +45,52 @@ and loopback addresses, resolves names itself and connects to the address it che
 which rules out DNS rebinding. Trackers are dropped there too, unless the agent goes to
 that site itself.
 
-## Account state (phase 2)
+## Accounts
+
+`airlock-vault` stores each account as one sealed file (XChaCha20-Poly1305, fresh nonce
+per write, vault id and file name authenticated). The key is random and lives in the
+operating system's credential store. Account names and sites are sealed too.
+
+The user signs in through `airlock account add`, in a visible browser window no agent is
+connected to. An agent then opens a session by account name. It never handles a password,
+cookie or token.
 
 An account never gets a Chrome profile directory. Its state (cookies, localStorage,
-sessionStorage, IndexedDB) is exported from the in-memory context, sealed into the
-vault, and imported into a fresh in-memory context the next time. Chrome therefore never
-writes a login to disk, sessions stay cheap, and the same export/import serves handing a
-session to the user in a visible window (phase 3) and forking one (phase 4).
+sessionStorage, IndexedDB) is imported into a fresh in-memory context and exported again
+while in use and on close, so Chrome never writes a login to disk. Storage is moved
+through an empty document that Airlock serves for the origin: no request is made and none
+of the site's code runs. The same mechanism will serve handing a session to the user in a
+visible window (phase 3) and forking one (phase 4).
+
+- **One user at a time.** A lock file held by the process prevents two sessions from
+  rotating the same tokens.
+- **Pinned to its sites.** Every top-level document request, redirects and popups
+  included, must go to one of the account's sites. Embedded frames and subresources are
+  the site's own business. Only state belonging to those sites is stored: signing in
+  through another provider does not store that provider's login, unless it is added with
+  `--site`.
+- **Scrubbed output.** The account's tokens are matched against everything returned to the
+  agent, so a page that prints its own session token does not leak it.
+- **A lost cookie jar is not saved.** When Chrome's network process dies, a new one starts
+  empty. A marker cookie tells that apart from a sign-out, and the stored login is put
+  back.
+
+Not carried over: non-extractable WebCrypto keys (WhatsApp Web, device-bound sessions),
+service workers, caches, and storage partitioned under another site. More than 8 MB of
+IndexedDB per origin is skipped.
 
 ## Threat model
 
 Trusted: the Airlock process, the browser binary, the user's OS account.
 Untrusted: every web page, and the agent, which may be acting on injected instructions.
 
-Not defended against: malware already running as the same user, browser zero-days, and
-a site attacking its own users.
+Not defended against: anything already running as the same user, which can ask the
+credential store for the key just as Airlock does (this includes an agent that has a
+shell), browser zero-days, and a site attacking its own users.
 
-Known limits in phase 1, addressed later: no accounts, no gate on sensitive actions.
+Airlock keeps credentials from the agent, not content. What an agent reads in one session
+it can repeat in another; only the credentials themselves are out of its reach.
+
+Known limits, addressed later: no gate on sensitive actions (phase 3), and an expired login
+needs the user to sign in again (phase 4).
 A system-wide HTTP proxy setting is not honoured; traffic goes out directly.

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use airlock_cdp::{Cdp, CdpError};
@@ -12,7 +12,10 @@ use base64::Engine as _;
 use futures_util::future::join_all;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
+use crate::account::Binding;
+use crate::config::EngineConfig;
 use crate::egress::{Denial, Egress};
 use crate::error::{Code, Error, Result};
 use crate::network::{MAX_BODY, NetLog, PendingRequest, RequestKey, shape};
@@ -33,6 +36,9 @@ pub struct Session {
     pub(crate) egress: Egress,
     pub(crate) downloads: PathBuf,
     max_tabs: usize,
+    pub(crate) interactive: bool,
+    /// The account this session is signed in with. Set once, before first use.
+    pub(crate) account: OnceLock<Binding>,
     pub(crate) state: Mutex<State>,
     /// Serialises agent operations; holds what the agent last saw of each tab.
     pub(crate) op: tokio::sync::Mutex<HashMap<u32, PageView>>,
@@ -61,6 +67,12 @@ pub(crate) struct State {
     /// How to answer the next confirm/prompt dialog.
     pub dialog: DialogAnswer,
     downloads: HashMap<String, String>,
+    /// Pages whose every request is answered with an empty document.
+    blank: HashSet<Arc<str>>,
+    /// Host outside the account's sites that a page last tried to open.
+    pub blocked_host: Option<String>,
+    /// Address of a helper page we are about to open, and who waits for it.
+    helper: Option<(String, oneshot::Sender<Arc<str>>)>,
 }
 
 /// Something that happened between two looks at the page.
@@ -211,6 +223,13 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
 
+impl Tab {
+    /// A popup whose first address was refused.
+    fn blocked_before_loading(&self) -> bool {
+        self.navigations == 0 && matches!(self.url.as_str(), "" | "about:blank")
+    }
+}
+
 impl Session {
     pub(crate) fn new(
         id: String,
@@ -218,7 +237,7 @@ impl Session {
         context_id: String,
         egress: Egress,
         downloads: PathBuf,
-        max_tabs: usize,
+        cfg: &EngineConfig,
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
@@ -226,10 +245,12 @@ impl Session {
             context_id,
             egress,
             downloads,
-            max_tabs,
+            max_tabs: cfg.max_tabs,
+            interactive: cfg.interactive,
+            account: OnceLock::new(),
             state: Mutex::new(State {
                 goal: String::new(),
-                visual: false,
+                visual: cfg.interactive,
                 closed: false,
                 last_used: Instant::now(),
                 tabs: BTreeMap::new(),
@@ -244,6 +265,9 @@ impl Session {
                 net: NetLog::default(),
                 dialog: DialogAnswer::Dismiss,
                 downloads: HashMap::new(),
+                blank: HashSet::new(),
+                blocked_host: None,
+                helper: None,
             }),
             op: tokio::sync::Mutex::new(HashMap::new()),
         })
@@ -263,6 +287,14 @@ impl Session {
         let target = str_of(info, "targetId").to_string();
         let too_many = {
             let mut st = self.state.lock();
+            if let Some((_, ready)) = st.helper.take_if(|(url, _)| *url == str_of(info, "url")) {
+                drop(st);
+                self.set_blank(&sid, true);
+                self.cdp
+                    .send(Some(&sid), "Runtime.runIfWaitingForDebugger", json!({}));
+                let _ = ready.send(sid);
+                return;
+            }
             if st.closed || st.tabs.len() >= self.max_tabs {
                 push_notice(
                     &mut st,
@@ -327,16 +359,18 @@ impl Session {
         }
         let sid2 = sid.clone();
         let c = move |cdp: &Cdp, m: &str, p: Value| cdp.send(Some(&sid2), m, p);
-        c(
-            &self.cdp,
-            "Emulation.setFocusEmulationEnabled",
-            json!({ "enabled": true }),
-        );
-        c(
-            &self.cdp,
-            "Page.setInterceptFileChooserDialog",
-            json!({ "enabled": true }),
-        );
+        if !self.interactive {
+            c(
+                &self.cdp,
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            );
+            c(
+                &self.cdp,
+                "Page.setInterceptFileChooserDialog",
+                json!({ "enabled": true }),
+            );
+        }
         self.setup_target(sid, true);
     }
 
@@ -398,10 +432,12 @@ impl Session {
                 "Page.addScriptToEvaluateOnNewDocument",
                 json!({ "source": WATCH, "worldName": WORLD, "runImmediately": true }),
             );
-            send(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": MAIN_WORLD, "runImmediately": true }),
-            );
+            if !self.interactive {
+                send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": MAIN_WORLD, "runImmediately": true }),
+                );
+            }
             self.apply_resource_rules(&sid);
         }
         send(
@@ -431,17 +467,138 @@ impl Session {
     }
 
     /// Images, media and fonts are dropped unless the session needs to look at
-    /// the page: they cost most of the bytes and carry nothing we read.
+    /// the page: they cost most of the bytes and carry nothing we read. Documents
+    /// of signed-in sessions are checked against the account's sites.
     pub(crate) fn apply_resource_rules(&self, sid: &str) {
-        if self.state.lock().visual {
-            self.cdp.send(Some(sid), "Fetch.disable", json!({}));
-        } else {
-            let patterns: Vec<_> = ["Image", "Media", "Font"]
+        let mut types = Vec::new();
+        if !self.state.lock().visual {
+            types.extend(["Image", "Media", "Font"]);
+        }
+        if self.pinned().is_some() {
+            types.push("Document");
+        }
+        self.cdp.send(Some(sid), "Fetch.disable", json!({}));
+        if !types.is_empty() {
+            let patterns: Vec<_> = types
                 .iter()
                 .map(|t| json!({ "urlPattern": "*", "resourceType": t, "requestStage": "Request" }))
                 .collect();
             self.cdp
                 .send(Some(sid), "Fetch.enable", json!({ "patterns": patterns }));
+        }
+    }
+
+    /// The account whose sites limit where this session may go.
+    pub(crate) fn pinned(&self) -> Option<&airlock_vault::Account> {
+        let b = self.account.get().filter(|_| !self.interactive)?;
+        Some(b.account())
+    }
+
+    /// Answers every request of a page with an empty document, or stops doing so.
+    pub(crate) fn set_blank(&self, sid: &Arc<str>, on: bool) {
+        let send = |m: &str, p: Value| self.cdp.send(Some(sid), m, p);
+        if on {
+            self.state.lock().blank.insert(sid.clone());
+            send(
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
+            );
+        } else {
+            self.state.lock().blank.remove(sid);
+        }
+        // A service worker would answer before we get to.
+        send("Network.setBypassServiceWorker", json!({ "bypass": on }));
+    }
+
+    /// Opens a page the agent never sees. Close it by its target id.
+    pub(crate) async fn open_helper(&self) -> Result<(String, Arc<str>)> {
+        // The random part keeps a page from passing its popup off as ours.
+        let url = format!("about:blank#airlock-{:032x}", rand::random::<u128>());
+        let (tx, rx) = oneshot::channel();
+        self.state.lock().helper = Some((url.clone(), tx));
+        let r = self
+            .cdp
+            .call(
+                None,
+                "Target.createTarget",
+                json!({ "url": url, "browserContextId": self.context_id, "background": true }),
+            )
+            .await?;
+        let sid = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| Error::new(Code::Timeout, "the helper page never opened"))?;
+        Ok((str_of(&r, "targetId").to_string(), sid))
+    }
+
+    /// Decides about a paused request. Returns false to let it continue.
+    fn intercept(&self, sid: &Arc<str>, p: &Value) -> bool {
+        let id = &p["requestId"];
+        let fulfill = |code: u16, headers: Value| {
+            self.cdp.send(
+                Some(sid),
+                "Fetch.fulfillRequest",
+                json!({ "requestId": id, "responseCode": code, "responseHeaders": headers, "body": "" }),
+            );
+            true
+        };
+        let mut st = self.state.lock();
+        if st.blank.contains(sid) {
+            drop(st);
+            return fulfill(
+                200,
+                json!([{ "name": "Content-Type", "value": "text/html" }]),
+            );
+        }
+        match str_of(p, "resourceType") {
+            "Image" | "Media" | "Font" if !st.visual => {
+                self.cdp.send(
+                    Some(sid),
+                    "Fetch.failRequest",
+                    json!({ "requestId": id, "errorReason": "BlockedByClient" }),
+                );
+                true
+            }
+            "Document" => {
+                let Some(account) = self.pinned() else {
+                    return false;
+                };
+                let url = str_of(&p["request"], "url");
+                let tab = st.sids.get(sid).copied();
+                let frame = str_of(p, "frameId");
+                let embedded = tab
+                    .and_then(|t| st.tabs.get(&t)?.frames.get(frame))
+                    .is_some_and(|f| f.parent.is_some());
+                let host = url::Url::parse(url).ok();
+                let host = host.as_ref().and_then(|u| u.host_str()).unwrap_or_default();
+                if embedded || account.covers(host) {
+                    return false;
+                }
+                st.blocked_host = Some(host.to_string());
+                push_notice(
+                    &mut st,
+                    format!(
+                        "blocked: a page tried to leave the sites of account {:?}; to read it, open a session without an account",
+                        account.alias
+                    ),
+                    Some(format!("blocked address: {}", redact::url(url))),
+                );
+                // A popup that was opened for it has nothing to show.
+                let target = tab
+                    .and_then(|t| st.tabs.get(&t))
+                    .filter(|t| t.sid == *sid && t.blocked_before_loading())
+                    .map(|t| t.target_id.clone());
+                drop(st);
+                // "No content" leaves the current page in place.
+                fulfill(204, json!([]));
+                if let Some(t) = target {
+                    self.cdp
+                        .send(None, "Target.closeTarget", json!({ "targetId": t }));
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -474,6 +631,7 @@ impl Session {
 
     pub(crate) fn detach(&self, sid: &str) {
         let mut st = self.state.lock();
+        st.blank.remove(sid);
         let Some(tab) = st.sids.remove(sid) else {
             return;
         };
@@ -509,20 +667,13 @@ impl Session {
     }
 
     pub(crate) fn on_event(self: &Arc<Self>, sid: &Arc<str>, method: &str, p: &Value) {
-        // Answered without touching state: these block the page until replied to.
+        // Needs an answer whatever state the tab is in: the page waits for it.
         if method == "Fetch.requestPaused" {
-            let id = &p["requestId"];
-            if matches!(str_of(p, "resourceType"), "Image" | "Media" | "Font") {
-                self.cdp.send(
-                    Some(sid),
-                    "Fetch.failRequest",
-                    json!({ "requestId": id, "errorReason": "BlockedByClient" }),
-                );
-            } else {
+            if !self.intercept(sid, p) {
                 self.cdp.send(
                     Some(sid),
                     "Fetch.continueRequest",
-                    json!({ "requestId": id }),
+                    json!({ "requestId": p["requestId"] }),
                 );
             }
             return;
@@ -556,6 +707,23 @@ impl Session {
                 let f = &p["frame"];
                 let id = str_of(f, "id").to_string();
                 let parent = f["parentId"].as_str().map(str::to_string);
+                if let Some(b) = self.account.get() {
+                    let url = str_of(f, "url");
+                    b.visited(url);
+                    // Requests are checked before they are sent, so this should be
+                    // unreachable. It is here because the sites are a promise.
+                    let outside = url.starts_with("http")
+                        && url::Url::parse(url)
+                            .is_ok_and(|u| !b.account().covers(u.host_str().unwrap_or_default()));
+                    if outside && parent.is_none() && !self.interactive && !st.blank.contains(sid) {
+                        tracing::error!("closing a tab that left the account's sites");
+                        self.cdp.send(
+                            None,
+                            "Target.closeTarget",
+                            json!({ "targetId": tab.target_id }),
+                        );
+                    }
+                }
                 if parent.is_none() && *sid == tab.sid {
                     tab.main_frame = id.clone();
                     tab.navigations += 1;
@@ -597,7 +765,7 @@ impl Session {
                 tab.dom_ready = true;
                 tab.watch.since = Instant::now();
             }
-            "Page.javascriptDialogOpening" => {
+            "Page.javascriptDialogOpening" if !self.interactive => {
                 let kind = str_of(p, "type").to_string();
                 let answer = match kind.as_str() {
                     "alert" | "beforeunload" => DialogAnswer::Accept(None),
@@ -832,6 +1000,21 @@ impl Session {
 
     // ---- queries ----
 
+    /// Does what a crash of Chrome's network process does.
+    #[doc(hidden)]
+    pub async fn clear_cookies_for_test(&self) {
+        let p = json!({ "browserContextId": self.context_id });
+        self.cdp
+            .call(None, "Storage.clearCookies", p)
+            .await
+            .unwrap();
+    }
+
+    /// Whether every tab has been closed.
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().tabs.is_empty()
+    }
+
     pub(crate) fn active_tab(&self) -> Result<u32> {
         let mut st = self.state.lock();
         st.last_used = Instant::now();
@@ -976,8 +1159,15 @@ impl Session {
         Ok(r["result"]["value"].take())
     }
 
-    /// Evaluates `__airlock.<call>` in a frame, surviving navigations underneath.
+    /// Evaluates `__airlock.<call>` in a frame.
     pub(crate) async fn page_call(&self, tab: u32, frame: &str, call: &str) -> Result<Value> {
+        self.page_eval(tab, frame, &format!("__airlock.{call}"))
+            .await
+    }
+
+    /// Evaluates an expression in our world of a frame, surviving navigations
+    /// underneath.
+    pub(crate) async fn page_eval(&self, tab: u32, frame: &str, expr: &str) -> Result<Value> {
         let mut attempt = 0;
         loop {
             let res = async {
@@ -990,7 +1180,7 @@ impl Session {
                         .map(|f| f.sid.clone())
                         .ok_or_else(|| lost("No frame"))?
                 };
-                self.eval_in(&sid, ctx, &format!("__airlock.{call}")).await
+                self.eval_in(&sid, ctx, expr).await
             };
             // Our own calls take milliseconds. Silence means the page is stuck in a
             // loop; once that is known, don't wait as long again.

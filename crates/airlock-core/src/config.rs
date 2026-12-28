@@ -1,5 +1,8 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+
+use airlock_vault::{KeyStore, OsKeyStore};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -16,6 +19,31 @@ pub struct EngineConfig {
     pub private_hosts: Vec<String>,
     pub downloads_dir: PathBuf,
     pub viewport: (u32, u32),
+    pub vault: VaultConfig,
+    /// A person is at the keyboard: leave dialogs, files and navigation to them.
+    pub interactive: bool,
+}
+
+/// Where accounts are kept. Opened on first use.
+#[derive(Clone)]
+pub struct VaultConfig {
+    pub dir: PathBuf,
+    pub keys: Arc<dyn KeyStore>,
+}
+
+impl std::fmt::Debug for VaultConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("VaultConfig").field(&self.dir).finish()
+    }
+}
+
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self {
+            dir: data_dir().join("vault"),
+            keys: Arc::new(OsKeyStore),
+        }
+    }
 }
 
 impl Default for EngineConfig {
@@ -31,6 +59,8 @@ impl Default for EngineConfig {
             private_hosts: Vec::new(),
             downloads_dir: data_dir().join("downloads"),
             viewport: (1280, 900),
+            vault: VaultConfig::default(),
+            interactive: false,
         }
     }
 }

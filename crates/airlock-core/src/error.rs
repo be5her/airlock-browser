@@ -28,6 +28,10 @@ pub enum Code {
     PageCrashed,
     PageUnresponsive,
     BrowserGone,
+    AccountNotFound,
+    AccountInUse,
+    AccountNotSignedIn,
+    VaultUnavailable,
     Internal,
 }
 
@@ -104,6 +108,29 @@ impl From<CdpError> for Error {
             CdpError::Protocol { .. } => Code::Internal,
         };
         Self::new(code, e.to_string())
+    }
+}
+
+impl From<airlock_vault::Error> for Error {
+    fn from(e: airlock_vault::Error) -> Self {
+        use airlock_vault::Error as V;
+        let code = match &e {
+            V::NotFound(_) => Code::AccountNotFound,
+            V::InUse(_) => Code::AccountInUse,
+            V::Exists(_) | V::BadAlias(_) | V::BadSite(..) => Code::BadRequest,
+            _ => Code::VaultUnavailable,
+        };
+        let hint = match code {
+            Code::AccountNotFound => Some("list_accounts shows the accounts that exist"),
+            Code::AccountInUse => Some(
+                "another Airlock process is using it; it is free again when that one closes it",
+            ),
+            _ => None,
+        };
+        Self {
+            hint: hint.map(Into::into),
+            ..Self::new(code, e.to_string())
+        }
     }
 }
 

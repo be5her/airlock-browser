@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-const HIDDEN: &str = "(hidden)";
+pub(crate) const HIDDEN: &str = "(hidden)";
 
 /// Whether a parameter or JSON key conventionally holds a credential.
 pub(crate) fn is_secret_name(name: &str) -> bool {

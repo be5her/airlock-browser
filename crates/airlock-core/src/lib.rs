@@ -3,6 +3,7 @@
 
 #![recursion_limit = "256"]
 
+mod account;
 mod action;
 mod blocklist;
 mod config;
@@ -18,7 +19,8 @@ mod snapshot;
 mod tools;
 
 pub use action::{ActOutcome, Observation, ObserveMode, ObserveOptions, Step};
-pub use config::{EngineConfig, data_dir};
+pub use airlock_vault as vault;
+pub use config::{EngineConfig, VaultConfig, data_dir};
 pub use engine::{Engine, OpenOptions};
 pub use error::{Code, Error, Result};
 pub use session::Session;

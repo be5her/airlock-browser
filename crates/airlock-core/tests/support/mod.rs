@@ -6,7 +6,8 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use airlock_core::{Engine, EngineConfig, ToolOutput, Toolbox};
+use airlock_core::vault::{Key, KeyStore};
+use airlock_core::{Engine, EngineConfig, OpenOptions, Step, ToolOutput, Toolbox, VaultConfig};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -177,8 +178,67 @@ pub async fn pages(p: &[(&str, &str)]) -> Site {
     .await
 }
 
+/// Stands in for the system credential store, which tests must not touch.
+#[derive(Default)]
+struct MemoryKeys(Mutex<HashMap<String, [u8; 32]>>);
+
+impl KeyStore for MemoryKeys {
+    fn load(&self, id: &str) -> airlock_core::vault::Result<Option<Key>> {
+        Ok(self.0.lock().unwrap().get(id).map(|k| Key::new(*k)))
+    }
+    fn store(&self, id: &str, key: &Key) -> airlock_core::vault::Result<()> {
+        self.0.lock().unwrap().insert(id.into(), **key);
+        Ok(())
+    }
+}
+
+pub fn test_vault() -> VaultConfig {
+    static VAULT: LazyLock<VaultConfig> = LazyLock::new(|| VaultConfig {
+        dir: tempfile::Builder::new()
+            .prefix("airlock-test-vault-")
+            .tempdir()
+            .unwrap()
+            .keep(),
+        keys: Arc::new(MemoryKeys::default()),
+    });
+    VAULT.clone()
+}
+
+/// Signs in the way the user does: an interactive browser opens `url`, whose page
+/// sets whatever the site's login would.
+pub async fn sign_in(alias: &str, url: &str, sites: &[&str]) {
+    let engine = Engine::new(EngineConfig {
+        interactive: true,
+        warm_sessions: 0,
+        block_trackers: false,
+        ..test_config()
+    });
+    let vault = engine.vault().await.unwrap();
+    if vault.account(alias).is_err() {
+        vault
+            .add(alias, url, sites.iter().map(|s| s.to_string()).collect())
+            .unwrap();
+    }
+    let s = engine
+        .open_session(OpenOptions {
+            account: Some(alias.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let go = Step {
+        action: "navigate".into(),
+        url: Some(url.into()),
+        ..Default::default()
+    };
+    let r = s.act(&[go], None).await.unwrap();
+    assert!(r.error.is_none(), "{}", r.text);
+    engine.shutdown().await;
+}
+
 pub fn test_config() -> EngineConfig {
     EngineConfig {
+        vault: test_vault(),
         private_hosts: ["app.localhost", "other.localhost", "third.localhost"]
             .map(String::from)
             .to_vec(),

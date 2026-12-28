@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 airlock-cdp = { path = "crates/airlock-cdp" }
+airlock-vault = { path = "crates/airlock-vault" }
 airlock-core = { path = "crates/airlock-core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std", "fs", "signal"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -25,6 +26,11 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rand = "0.9"
 tempfile = "3"
 clap = { version = "4", features = ["derive", "env"] }
+chacha20poly1305 = "0.10"
+zeroize = "1"
+psl = "2"
+aho-corasick = "1"
+keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native-sync-persistent", "crypto-rust"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

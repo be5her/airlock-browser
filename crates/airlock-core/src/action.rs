@@ -274,6 +274,7 @@ impl Session {
                 error.get_or_insert(e);
             }
         }
+        self.save_account_soon();
         Ok(ActOutcome { text, error })
     }
 
@@ -713,6 +714,20 @@ impl Session {
                 .as_deref()
                 .ok_or_else(|| Error::bad("navigate needs url"))?,
         )?;
+        if let Some(a) = self
+            .pinned()
+            .filter(|a| !a.covers(url.host_str().unwrap_or_default()))
+        {
+            return Err(Error::new(
+                Code::OriginBlocked,
+                format!(
+                    "account {:?} may only be used on: {}",
+                    a.alias,
+                    a.sites.join(", ")
+                ),
+            )
+            .hint("open a separate session without an account for other sites"));
+        }
         self.set_visual(s.visual);
         let tab = match self.active_tab() {
             Ok(_) if s.new_tab => self.new_tab().await?,
@@ -735,6 +750,7 @@ impl Session {
             self.egress.visiting(h);
         }
         self.expect_navigation(tab)?;
+        self.state.lock().blocked_host = None;
         let r = self
             .cdp
             .call(
@@ -752,6 +768,17 @@ impl Session {
             self.navigation_over(tab);
             if r["isDownload"] == true {
                 return Ok(());
+            }
+            let elsewhere = self.state.lock().blocked_host.take();
+            if let (Some(host), Some(a)) = (elsewhere, self.pinned()) {
+                return Err(Error::new(
+                    Code::OriginBlocked,
+                    format!("the site redirected to {host}, which account {:?} does not cover", a.alias),
+                )
+                .hint(format!(
+                    "the sign-in has probably expired; ask the user to run: airlock account login {}",
+                    a.alias
+                )));
             }
             if err == "net::ERR_ABORTED" {
                 // Downloads and 204 responses end this way. Say so either way.
@@ -1031,6 +1058,9 @@ impl Session {
     pub fn summary(&self) -> String {
         let st = self.state.lock();
         let mut s = self.id.clone();
+        if let Some(b) = self.account.get() {
+            let _ = write!(s, " account={}", b.account().alias);
+        }
         if !st.goal.is_empty() {
             let _ = write!(s, " goal={:?}", clip(&st.goal, 80));
         }

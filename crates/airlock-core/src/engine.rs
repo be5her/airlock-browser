@@ -7,11 +7,14 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use airlock_cdp::{BrowserProcess, Cdp, Event, LaunchOptions};
+use airlock_vault::{Account, Lease, Vault};
+use futures_util::future::join_all;
 use parking_lot::Mutex;
 use rand::Rng;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::account::{Binding, blocking};
 use crate::config::EngineConfig;
 use crate::egress::{Egress, EgressPolicy};
 use crate::error::{Code, Error, Result};
@@ -22,12 +25,15 @@ pub struct OpenOptions {
     pub goal: String,
     /// Load images, media and fonts.
     pub visual: bool,
+    /// Sign in with this stored account.
+    pub account: Option<String>,
 }
 
 pub struct Engine {
     cfg: EngineConfig,
     browser: tokio::sync::Mutex<Option<Arc<Browser>>>,
     launches: AtomicU64,
+    vault: Mutex<Option<Arc<Vault>>>,
 }
 
 struct Browser {
@@ -61,6 +67,7 @@ impl Engine {
             cfg,
             browser: tokio::sync::Mutex::new(None),
             launches: AtomicU64::new(0),
+            vault: Mutex::new(None),
         });
         tokio::spawn(reap_idle(Arc::downgrade(&engine)));
         engine
@@ -98,7 +105,61 @@ impl Engine {
             .filter(|b| !b.cdp.is_closed())
     }
 
-    pub async fn open_session(&self, opts: OpenOptions) -> Result<Arc<Session>> {
+    /// The account store, created on first use.
+    pub async fn vault(self: &Arc<Self>) -> Result<Arc<Vault>> {
+        let this = self.clone();
+        blocking(move || {
+            let mut slot = this.vault.lock();
+            if let Some(v) = slot.as_ref() {
+                return Ok(v.clone());
+            }
+            let v = Vault::open(&this.cfg.vault.dir, &*this.cfg.vault.keys)?;
+            Ok(slot.insert(v).clone())
+        })
+        .await
+    }
+
+    /// Stored accounts. Does not create a vault just to find it empty.
+    pub async fn accounts(self: &Arc<Self>) -> Result<Vec<Account>> {
+        if !Vault::exists(&self.cfg.vault.dir) {
+            return Ok(Vec::new());
+        }
+        let v = self.vault().await?;
+        blocking(move || v.accounts()).await
+    }
+
+    async fn lease(self: &Arc<Self>, alias: &str) -> Result<Lease> {
+        for s in self.sessions().await {
+            if let Some(b) = s.account.get()
+                && b.account().alias.eq_ignore_ascii_case(alias)
+            {
+                return Err(Error::new(
+                    Code::AccountInUse,
+                    format!("account {alias:?} is already open as session {}", s.id),
+                )
+                .hint("use that session, or close it first"));
+            }
+        }
+        let v = self.vault().await?;
+        let name = alias.to_string();
+        let lease = blocking(move || v.lease(&name)).await?;
+        if lease.account.saved.is_none() && !self.cfg.interactive {
+            return Err(Error::new(
+                Code::AccountNotSignedIn,
+                format!("account {alias:?} has not been signed in yet"),
+            )
+            .hint(format!(
+                "ask the user to run: airlock account login {alias}"
+            )));
+        }
+        Ok(lease)
+    }
+
+    pub async fn open_session(self: &Arc<Self>, opts: OpenOptions) -> Result<Arc<Session>> {
+        let binding = match &opts.account {
+            Some(alias) => Some(Binding::new(self.lease(alias).await?).await?),
+            None => None,
+        };
         let b = self.browser().await?;
         let full = || {
             Error::new(Code::SessionLimit, "too many open sessions")
@@ -112,14 +173,22 @@ impl Engine {
         let sids: Vec<Arc<str>> = {
             let mut st = s.state.lock();
             st.goal = opts.goal;
-            st.visual = opts.visual;
+            st.visual |= opts.visual;
             st.last_used = std::time::Instant::now();
             st.tabs.values().map(|t| t.sid.clone()).collect()
         };
-        if opts.visual {
+        let signed_in = binding.is_some();
+        if let Some(b) = binding {
+            let _ = s.account.set(b);
+        }
+        if opts.visual || signed_in {
             for sid in sids {
                 s.apply_resource_rules(&sid);
             }
+        }
+        if let Err(e) = s.restore_account().await {
+            b.dispose(&s).await;
+            return Err(e);
         }
         {
             let mut r = b.routes.lock();
@@ -157,7 +226,12 @@ impl Engine {
     pub async fn close_session(&self, id: &str) -> Result<()> {
         let s = self.session(id).await?;
         if let Some(b) = self.current().await {
-            b.dispose(&s).await;
+            // On its own task: a caller that gives up must not cut a save short.
+            let _ = tokio::spawn(async move {
+                save_last(&s).await;
+                b.dispose(&s).await;
+            })
+            .await;
         }
         Ok(())
     }
@@ -167,12 +241,25 @@ impl Engine {
         let b = self.browser.lock().await.take();
         if let Some(b) = b {
             b.warm.lock().clear();
-            // Nothing in the browser is worth a graceful exit: sessions live in
-            // memory and the profile is scratch.
+            let open: Vec<_> = b.routes.lock().open.values().cloned().collect();
+            join_all(open.iter().map(save_last)).await;
+            for b in open.iter().filter_map(|s| s.account.get()) {
+                b.release();
+            }
+            // Beyond that nothing in the browser is worth a graceful exit: sessions
+            // live in memory and the profile is scratch.
             *b.routes.lock() = Routes::default();
             let process = b.process.lock().take();
             let _ = tokio::task::spawn_blocking(move || drop(process)).await;
         }
+    }
+}
+
+/// Saves a session's account before the session goes away.
+async fn save_last(s: &Arc<Session>) {
+    let saved = tokio::time::timeout(Duration::from_secs(10), s.save_account(true)).await;
+    if !matches!(saved, Ok(Ok(()))) {
+        tracing::warn!("account state of session {} was not saved: {saved:?}", s.id);
     }
 }
 
@@ -318,7 +405,7 @@ impl Browser {
             context.clone(),
             egress,
             downloads,
-            cfg.max_tabs,
+            cfg,
         );
         self.routes.lock().by_context.insert(context, s.clone());
         if let Err(e) = s.new_tab().await {
@@ -330,6 +417,9 @@ impl Browser {
 
     async fn dispose(&self, s: &Arc<Session>) {
         s.state.lock().closed = true;
+        if let Some(b) = s.account.get() {
+            b.release();
+        }
         {
             let mut r = self.routes.lock();
             r.open.remove(&s.id);

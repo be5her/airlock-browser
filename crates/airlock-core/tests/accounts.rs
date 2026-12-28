@@ -858,5 +858,21 @@ fn expired_logins_are_renewed_without_the_agent_seeing_them() {
         }
         assert!(s.hits("/steal").is_empty());
         a.close().await;
+
+        // The history knows about it, but not with what.
+        let mut told = String::new();
+        for p in engine.history().await.unwrap().sessions {
+            if p.about.account.as_deref() == Some("again") {
+                let r = engine.past_session(&p.name).await.unwrap();
+                told += &format!("{:?}", r.entries);
+            }
+        }
+        assert!(
+            told.contains("SignedIn { error: None }") && told.contains("SignedIn { error: Some"),
+            "{told}"
+        );
+        for secret in ["s3cret", "GEZD", "s3cret%26"] {
+            assert!(!told.contains(secret), "{secret}");
+        }
     });
 }

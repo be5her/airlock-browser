@@ -7,7 +7,10 @@ use serde_json::json;
 
 #[tokio::main]
 async fn main() {
-    let engine = Engine::new(EngineConfig::default());
+    let engine = Engine::new(EngineConfig {
+        history_days: 0,
+        ..Default::default()
+    });
     engine.warm_up().await.unwrap();
     let tools = Toolbox::new(engine.clone());
     for url in std::env::args().skip(1) {

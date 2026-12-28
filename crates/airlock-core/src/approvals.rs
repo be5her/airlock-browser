@@ -43,7 +43,7 @@ pub struct Question {
     pub files: Vec<FileInfo>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageSays {
     /// Name of the element, or the request.
@@ -61,7 +61,7 @@ pub struct FileInfo {
 }
 
 /// The page at the moment of the question.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Picture {
     /// JPEG, base64.
     pub data: String,
@@ -90,7 +90,8 @@ pub enum Answer {
 }
 
 /// How a question ended for whoever asked it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Outcome {
     Allowed,
     Denied,

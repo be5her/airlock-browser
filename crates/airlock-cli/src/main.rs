@@ -1,4 +1,5 @@
 mod account;
+mod history;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,6 +32,9 @@ enum Command {
         #[command(subcommand)]
         command: account::AccountCommand,
     },
+    /// Look at what agents did.
+    #[command(subcommand)]
+    History(history::HistoryCommand),
 }
 
 #[derive(Args)]
@@ -50,6 +54,9 @@ struct EngineArgs {
     /// Do not use the Airlock app. Nothing sensitive can be approved then.
     #[arg(long)]
     standalone: bool,
+    /// With --standalone: keep no record of what the agent does.
+    #[arg(long)]
+    no_history: bool,
 }
 
 /// Finds the running app, or starts it in the background if it is installed.
@@ -89,6 +96,11 @@ impl From<EngineArgs> for EngineConfig {
                 .map(|h| h.to_ascii_lowercase())
                 .collect(),
             block_trackers: !a.allow_trackers,
+            history_days: if a.no_history {
+                0
+            } else {
+                EngineConfig::default().history_days
+            },
             ..Default::default()
         }
     }
@@ -144,6 +156,14 @@ async fn main() -> ExitCode {
                 std::process::exit(1);
             }
         }
+        Command::History(command) => match history::run(command, EngineConfig::default()).await {
+            Ok(true) => {}
+            Ok(false) => std::process::exit(2),
+            Err(e) => {
+                eprintln!("airlock: {}", e.message);
+                std::process::exit(1);
+            }
+        },
     }
     // A blocked stdin read would otherwise keep the runtime alive.
     std::process::exit(0)

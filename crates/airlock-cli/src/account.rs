@@ -4,7 +4,7 @@
 use std::io::BufRead;
 use std::sync::Arc;
 
-use airlock_core::vault::{Guard, Vault, parse_site};
+use airlock_core::vault::{Guard, Login, Vault, parse_site};
 use airlock_core::{Code, Engine, EngineConfig, Error, Finish, Result, SignedIn, sites_for};
 use clap::{Subcommand, ValueEnum};
 use zeroize::Zeroizing;
@@ -56,6 +56,17 @@ pub enum AccountCommand {
     },
     /// Choose how much an agent may do with an account on its own.
     Guard { name: String, mode: GuardArg },
+    /// Store a name and password, so that an expired login is renewed by itself. The
+    /// agent does not see them.
+    Password {
+        name: String,
+        /// The page that asks for the login, instead of the account's address.
+        #[arg(long)]
+        url: Option<String>,
+        /// Forget what is stored.
+        #[arg(long, conflicts_with = "url")]
+        remove: bool,
+    },
     /// Protect all accounts with a passphrase, change it, or remove it.
     Passphrase {
         #[arg(long)]
@@ -77,6 +88,17 @@ pub async fn run(cmd: AccountCommand, cfg: EngineConfig) -> Result<()> {
     match cmd {
         AccountCommand::Guard { name, mode } => {
             existing(&engine).await?.set_guard(&name, mode.into())?;
+        }
+        AccountCommand::Password { name, url, remove } => {
+            let home = existing(&engine).await?.account(&name)?.home;
+            if remove {
+                engine.set_login(&name, None).await?;
+                println!("Forgotten.");
+            } else {
+                let login = ask_login(url.unwrap_or(home))?;
+                engine.set_login(&name, Some(login)).await?;
+                println!("Stored. {name:?} is signed in again by itself when it has to be.");
+            }
         }
         AccountCommand::Passphrase { remove } => passphrase(&engine, remove).await?,
         AccountCommand::Add { name, url, sites } => {
@@ -115,7 +137,11 @@ pub async fn run(cmd: AccountCommand, cfg: EngineConfig) -> Result<()> {
                 } else {
                     "  (not signed in)"
                 };
-                println!("{:<24} {}{state}", a.alias, a.sites.join(", "));
+                let login = match a.login {
+                    Some(_) => "  (signs in by itself)",
+                    None => "",
+                };
+                println!("{:<24} {}{state}{login}", a.alias, a.sites.join(", "));
             }
         }
         AccountCommand::Remove { name } => {
@@ -175,11 +201,35 @@ fn report(name: &str, done: SignedIn) {
 }
 
 /// Asks for the vault's passphrase if it has one.
-async fn unlock(engine: &Arc<Engine>) -> Result<()> {
+pub async fn unlock(engine: &Arc<Engine>) -> Result<()> {
     if engine.vault_locked().await? {
         engine.unlock_vault(ask_passphrase("Passphrase: ")?).await?;
     }
     Ok(())
+}
+
+fn ask_login(url: String) -> Result<Login> {
+    println!("It is entered on {url} only.");
+    let user = rprompt("Name or email: ")?;
+    let password = ask_passphrase("Password: ")?.to_string();
+    let totp = ask_passphrase("Key of the authenticator app, if there is one: ")?;
+    Ok(Login {
+        url,
+        user,
+        password,
+        totp: Some(totp.trim().to_string()).filter(|t| !t.is_empty()),
+    })
+}
+
+fn rprompt(prompt: &str) -> Result<String> {
+    use std::io::Write;
+    print!("{prompt}");
+    let mut line = String::new();
+    let _ = std::io::stdout().flush();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(_) => Ok(line.trim().to_string()),
+        Err(e) => Err(Error::new(Code::BadRequest, e.to_string())),
+    }
 }
 
 fn ask_passphrase(prompt: &str) -> Result<Zeroizing<String>> {

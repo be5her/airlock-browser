@@ -5,10 +5,10 @@
 //! "Continue" can place an order, and a request to `/api/x` can be the "Delete" button.
 
 use airlock_vault::Guard;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     Payment,

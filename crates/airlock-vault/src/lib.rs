@@ -7,6 +7,7 @@
 //! - `accounts/<id>.prev`: the same from before the last session that changed it.
 //! - `accounts/<id>.login`: sealed name and password, if the user stored them.
 //! - `accounts/<id>.lock`: held by whichever process has the account open.
+//! - `history/`: what agents did, see `journal`.
 //!
 //! Everything sealed uses XChaCha20-Poly1305 with a fresh random nonce. The vault id
 //! and the file's own name are authenticated along with it, so files cannot be swapped
@@ -15,6 +16,7 @@
 //! protects the vault can therefore change without rewriting every file. With a
 //! passphrase that other key is derived from both, so neither is enough alone.
 
+pub mod journal;
 mod site;
 
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -27,6 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 pub use site::{covers, parse_site, site_of};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -180,6 +183,9 @@ impl Account {
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
     accounts: Vec<Account>,
+    /// A history has been started, so there has to be one.
+    #[serde(default)]
+    history: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -374,6 +380,26 @@ impl Vault {
         let written = write_atomic(&path, &serde_json::to_vec(&h).expect("serialisable"));
         let _ = keys.forget(if written.is_ok() { &old } else { &slot });
         written
+    }
+
+    /// The log of what agents did. Its key comes from the vault's, so that the
+    /// passphrase protects both.
+    pub fn journal(&self) -> Result<Arc<journal::Journal>> {
+        let mut h = Sha256::new();
+        h.update(aad(&self.id, "history key"));
+        h.update(&self.key[..]);
+        let key: Key = Zeroizing::new(h.finalize().into());
+        let j = journal::Journal::open(self.dir.join("history"), self.id.clone(), &key);
+        if !self.read_index()?.history {
+            self.edit(|ix| {
+                if !ix.history {
+                    j.create()?;
+                    ix.history = true;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(j)
     }
 
     pub fn accounts(&self) -> Result<Vec<Account>> {
@@ -774,7 +800,7 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct MemoryKeys(Mutex<HashMap<String, [u8; 32]>>);
+    pub(crate) struct MemoryKeys(Mutex<HashMap<String, [u8; 32]>>);
 
     impl KeyStore for MemoryKeys {
         fn load(&self, id: &str) -> Result<Option<Key>> {

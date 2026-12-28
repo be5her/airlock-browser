@@ -6,7 +6,7 @@
   anonymous pipes. There is no debugging TCP port, because any local process could
   use one to read every session.
 - `airlock-core`: sessions, snapshots, actions, egress guard, tools, MCP server.
-- `airlock-vault`: encrypted account store.
+- `airlock-vault`: encrypted account store and history.
 - `airlock-cli`: the `airlock` binary.
 - `airlock-app`: the desktop app (Tauri, React). It hosts the engine that all agents
   share, and is the only place where questions are answered.
@@ -67,7 +67,7 @@ An account never gets a Chrome profile directory. Its state (cookies, localStora
 sessionStorage, IndexedDB) is imported into a fresh in-memory context and exported again
 while in use and on close, so Chrome never writes a login to disk. Storage is moved
 through an empty document that Airlock serves for the origin: no request is made and none
-of the site's code runs. The same mechanism will serve forking a session (phase 4).
+of the site's code runs.
 
 A passphrase is optional. The outer key is then derived from it and the credential store's
 key together (Argon2id), so neither is enough alone. Setting, changing or
@@ -85,8 +85,8 @@ start; locking closes the open accounts and forgets the key.
 - **Signing in is the user's part.** An agent cannot type into password fields of a
   signed-in session. It could otherwise replace the stored login with somebody else's and
   have the user's data saved there.
-- **Scrubbed output.** The account's credentials, including ones the site issued a moment
-  ago, are matched against everything returned to the agent and masked in screenshots, so
+- **Scrubbed output.** The account's credentials, including a stored password and what the
+  site issued a moment ago, are matched against everything returned to the agent and masked in screenshots, so
   a page that prints its own session token does not leak it. This happens before a page is
   searched or cut to size, so an agent cannot find a token out piece by piece. A page that deliberately
   re-encodes a token gets past this, but it could as well send it to its own server.
@@ -98,6 +98,39 @@ Not carried over: non-extractable WebCrypto keys (WhatsApp Web, device-bound ses
 service workers, caches, and storage partitioned under another site. Object stores that
 do not fit into 8 MB per origin, or hold more than 5000 records, keep the last copy that
 did. Someone who can write the vault's files can put an older copy of an account back.
+
+### Copies
+
+A session opened with `read_only` works on a copy of the account's state as it is at that
+moment, also while another session has the account. Any number of copies can be open, which
+is how an agent reads many pages at once. A copy inherits nothing else: no approvals, no
+open tabs. It is held to the `read-only` mode below whatever the account's own mode is, and
+its state is never saved.
+
+A copy shares the login with the original. A site that hands out a new token with every use
+and then refuses the old one may end the login when a copy uses it.
+
+### Signing in again
+
+The user can store a name, a password and an authenticator key for an account. They are
+sealed in a file of their own. When a page the agent opens turns out to be the sign-in page,
+Airlock fills it in and goes on to where the agent wanted to go. The agent can also ask for
+that with the action `sign_in`. It learns whether it worked.
+
+- The password goes only into a password field, in the top document, on exactly the host the
+  user named, over https, in a form that is sent to one of the account's sites. The script
+  that checks this is the one that fills it in, so nothing can change in between.
+- A login that the site refused is not tried again until the user changes it, and there are
+  at most five sign-ins an hour, so that no account gets locked.
+- A page that wants the password alone, as sites do before something serious, is a question
+  to the user.
+- Requests that belong to signing in are not asked about, except payments, deletions and
+  messages.
+- The password and the key are masked in everything the agent sees from the start of the
+  session, and appear in no log.
+
+It works for forms with a name, a password and a code, on one page or several. Passkeys,
+codes by message and captchas are left to the user (`ask_user`).
 
 ## Sensitive steps
 
@@ -158,6 +191,33 @@ deceive. It misses:
 
 For accounts where that matters, use a stricter mode, or do that part yourself.
 
+## History
+
+Each session of an agent has a record: every step, what the agent was told or shown, every
+question with its picture and its answer, every changing request to the account's sites and
+why it was let through or stopped, when the user took over, and when a stored login was used. What the user
+does themselves is not in it. Steps name elements as the agent saw them, since refs mean
+nothing later. The app plays a record back step by step. It does not repeat anything.
+
+A thread per session writes it, so no step waits for the disk. Secrets are masked before
+anything is written, and text typed into fields that look like they take one is left out.
+
+**Tampering shows.** Records are sealed with a key that is derived from the vault's, so the
+passphrase protects them too. Each is bound to its session, its number and the hash of the
+record before it. When a session ends, a sealed index notes how many there are and the last
+hash; the index has a sealed end marker of its own, and the account list says that there has
+to be one. So changing, removing, swapping or cutting off records shows, and so does deleting
+a session or everything. Damage to the index stays noted after it is written on. After a
+crash the last records of a session may be missing, which is indistinguishable from somebody
+removing them; it is shown as not properly closed.
+
+It does not show that the *whole* vault was put back to an earlier copy, and it is no proof
+against somebody who can use the vault's key: such a program can write a false record. While
+a vault with a passphrase is locked, new sessions without an account leave no record; those
+that were open before go on being recorded.
+
+If the record cannot be written, for example because the disk is full, agents go on.
+
 ## The app and its agents
 
 `airlock mcp` passes messages between its client and the app, over a named pipe (a Unix
@@ -193,5 +253,4 @@ the app's buttons (this includes an agent that has a shell or controls the deskt
 Airlock keeps credentials from the agent, not content. What an agent reads in one session
 it can repeat in another; only the credentials themselves are out of its reach.
 
-Known limit, addressed later: an expired login needs the user to sign in again (phase 4).
 A system-wide HTTP proxy setting is not honoured; traffic goes out directly.

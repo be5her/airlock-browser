@@ -885,3 +885,136 @@ fn frames_speak_for_themselves_and_people_see_pictures() {
         u.end(a).await;
     });
 }
+
+#[test]
+fn history_tells_what_happened_and_who_agreed() {
+    use airlock_core::approvals::Outcome;
+    use airlock_core::history::{Event, Record};
+    use airlock_core::vault::journal::Health;
+    run(async {
+        let s = mail().await;
+        let mut open = account("past", &s, Guard::Sensitive).await;
+        open["goal"] = "tidy up".into();
+        let u = User::new();
+        let mut a = Agent::open_in(u.tools.clone(), open.clone()).await;
+        let engine = u.tools.engine().clone();
+        let id = a.session.clone();
+        let find = async || {
+            let h = engine.history().await.unwrap();
+            assert!(h.trouble.is_none(), "{:?}", h.trouble);
+            h.sessions.into_iter().find(|p| p.about.session == id)
+        };
+
+        u.click(&mut a, "\"Delete\"", Answer::Deny).await;
+        let steps = click(&mut a, "\"Delete\"").await;
+        u.during(&mut a, steps, Answer::AllowSession).await;
+        let steps = click(&mut a, "\"Rename\"").await;
+        a.act(steps).await;
+        a.page().await;
+        let secret = json!([{ "action": "type", "ref": a.find("\"To\""), "text": "ada" }]);
+        a.act(secret).await;
+        a.observe(json!({ "mode": "screenshot" })).await;
+        let live = engine.sessions().await.remove(0);
+        live.take_control().unwrap();
+        live.give_back();
+
+        let p = find().await.unwrap();
+        assert!(p.open && !p.about.copy);
+        assert_eq!(p.about.account.as_deref(), Some("past"));
+        assert_eq!(p.about.goal, "tidy up");
+        assert_eq!(
+            engine.past_session(&p.name).await.unwrap().health,
+            Health::Open
+        );
+        a.close().await;
+        let r = engine.past_session(&p.name).await.unwrap();
+        assert_eq!(r.health, Health::Whole);
+        let events = |r: &Record| -> Vec<Option<Event>> {
+            let e = r.entries.iter();
+            e.map(|e| e.as_ref().map(|e| e.event.clone())).collect()
+        };
+        let all: Vec<_> = events(&r).into_iter().flatten().collect();
+        let text = format!("{all:#?}");
+        let has = |what: &dyn Fn(&Event) -> bool| assert!(all.iter().any(what), "{text}");
+
+        // What it did, with elements by name, and what it saw.
+        has(
+            &|e| matches!(e, Event::Act { steps } if steps[0].starts_with("click [") && steps[0].ends_with("button \"Delete\"]")),
+        );
+        has(
+            &|e| matches!(e, Event::Act { steps } if steps[0].starts_with("type \"ada\" into [") && steps[0].contains("\"To\"")),
+        );
+        has(&|e| matches!(e, Event::Saw { text, failed: false, .. } if text.contains("Invoice 7")));
+        has(&|e| matches!(e, Event::Saw { image: Some(i), .. } if i.len() > 1000));
+        // Both questions with what the user saw, and their answers.
+        let asked: Vec<_> = all
+            .iter()
+            .filter_map(|e| match e {
+                Event::Asked {
+                    id, picture, page, ..
+                } => {
+                    assert!(picture.is_some() && page.context.contains("Invoice 7"));
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let answers: Vec<_> = all
+            .iter()
+            .filter_map(|e| match e {
+                Event::Answered {
+                    id,
+                    outcome,
+                    lasting,
+                    ..
+                } => {
+                    assert!(asked.contains(id));
+                    Some((*outcome, *lasting))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            (asked.len(), answers),
+            (2, vec![(Outcome::Denied, false), (Outcome::Allowed, true)])
+        );
+        // Why each request went through.
+        has(
+            &|e| matches!(e, Event::Passed { kind: Some(Kind::Delete), what, why } if what.contains("/api/items/7/delete") && why.contains("allowed")),
+        );
+        has(
+            &|e| matches!(e, Event::Passed { kind: Some(Kind::Change), what, .. } if what.contains("/api/rename")),
+        );
+        let took = all.iter().position(|e| matches!(e, Event::TookOver));
+        let gave = all.iter().position(|e| matches!(e, Event::GaveBack));
+        assert!(took.unwrap() < gave.unwrap());
+        assert!(matches!(all.last(), Some(Event::Closed { .. })));
+
+        // Somebody edits the file.
+        let file = engine.config().vault.dir.join("history");
+        let file = file.join(format!("{}.book", p.name));
+        let mut raw = std::fs::read(&file).unwrap();
+        raw[100] ^= 1;
+        std::fs::write(&file, &raw).unwrap();
+        let r = engine.past_session(&p.name).await.unwrap();
+        assert!(matches!(r.health, Health::Altered(_)));
+        assert!(events(&r)[0].is_none() && events(&r)[1].is_some());
+        let bad = engine.check_history().await.unwrap();
+        assert!(bad.iter().any(|(n, _)| *n == p.name), "{bad:?}");
+        raw[100] ^= 1;
+        std::fs::write(&file, &raw).unwrap();
+        assert!(find().await.is_some());
+
+        // What is open when Airlock closes ends properly too.
+        let a = Agent::open_in(u.tools.clone(), open).await;
+        engine.shutdown().await;
+        let h = engine.history().await.unwrap();
+        let p = h
+            .sessions
+            .iter()
+            .find(|p| p.about.session == a.session)
+            .unwrap();
+        let r = engine.past_session(&p.name).await.unwrap();
+        assert_eq!(r.health, Health::Whole);
+    });
+}

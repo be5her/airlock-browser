@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::error::{Code, Error, Result};
+use crate::history::Event;
 use crate::redact;
 use crate::session::{Session, push_notice};
 
@@ -181,11 +182,15 @@ impl Session {
     /// Hands the page to the user. The agent's next step fails until it is given back.
     pub fn take_control(self: &Arc<Self>) -> Result<()> {
         self.active_tab()?;
-        let blind = {
+        let (already, visual) = {
             let mut st = self.state.lock();
             let already = std::mem::replace(&mut st.control.user, true);
-            !already && !st.visual
+            (already, st.visual)
         };
+        let blind = !already && !visual;
+        if !already {
+            self.log(Event::TookOver);
+        }
         if blind {
             // A person needs the pictures, for a captcha if for nothing else.
             self.update_resource_rules();
@@ -231,6 +236,7 @@ impl Session {
                 json!({ "accept": false }),
             );
         }
+        self.log(Event::GaveBack);
         self.update_resource_rules();
         self.save_account_soon();
     }

@@ -79,17 +79,23 @@ function Browser({ o, refresh }: { o: Overview; refresh: () => void }) {
   const [hosts, setHosts] = useState(o.settings.privateHosts.join("\n"));
   const [chrome, setChrome] = useState(o.settings.chrome ?? "");
   const [block, setBlock] = useState(o.settings.blockTrackers);
+  const [days, setDays] = useState(String(o.settings.historyDays));
   const task = useTask();
   const save = async (e: FormEvent) => {
     e.preventDefault();
     await task.run(() =>
-      api.saveSettings({ chrome: chrome.trim() || null, privateHosts: words(hosts), blockTrackers: block }),
+      api.saveSettings({
+        chrome: chrome.trim() || null,
+        privateHosts: words(hosts),
+        blockTrackers: block,
+        historyDays: Number(days) || 0,
+      }),
     );
     refresh();
   };
   return (
     <form className="card" onSubmit={save}>
-      <h2>Browser</h2>
+      <h2>Browser and history</h2>
       <label className="check">
         <input type="checkbox" checked={block} onChange={(e) => setBlock(e.target.checked)} />
         Block trackers and ads
@@ -101,6 +107,10 @@ function Browser({ o, refresh }: { o: Overview; refresh: () => void }) {
       <label>
         Chrome, if it is not found by itself
         <input spellCheck={false} value={chrome} placeholder="Found automatically" onChange={(e) => setChrome(e.target.value)} />
+      </label>
+      <label>
+        Days to keep what agents did. 0 keeps nothing.
+        <input type="number" min={0} max={3650} required value={days} onChange={(e) => setDays(e.target.value)} />
       </label>
       <div className="row">
         <button disabled={task.busy}>Save</button>

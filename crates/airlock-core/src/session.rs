@@ -22,6 +22,7 @@ use crate::control::{Control, OpenDialog};
 use crate::egress::{Denial, Egress};
 use crate::error::{Code, Error, Result};
 use crate::guard::{self, Kind};
+use crate::history::{Event, Log};
 use crate::network::{MAX_BODY, NetLog, PendingRequest, RequestKey, shape};
 use crate::redact;
 use crate::snapshot::{FrameSnap, PageView, clip};
@@ -29,7 +30,7 @@ use crate::snapshot::{FrameSnap, PageView, clip};
 const INJECT: &str = include_str!("inject.js");
 const WATCH: &str = include_str!("watch.js");
 /// How long a request or a dialog waits for the user.
-const HELD: Duration = Duration::from_secs(5 * 60);
+pub(crate) const HELD: Duration = Duration::from_secs(5 * 60);
 const MAIN_WORLD: &str = include_str!("main_world.js");
 const WORLD: &str = "airlock";
 pub(crate) const MAX_DOWNLOADS: u32 = 10;
@@ -47,6 +48,7 @@ pub struct Session {
     pub(crate) patience: Duration,
     /// The account this session is signed in with. Set once, before first use.
     pub(crate) account: OnceLock<Binding>,
+    pub(crate) log: OnceLock<Log>,
     pub(crate) state: Mutex<State>,
     /// Serialises agent operations; holds what the agent last saw of each tab.
     pub(crate) op: tokio::sync::Mutex<HashMap<u32, PageView>>,
@@ -364,6 +366,7 @@ impl Session {
             approvals: cfg.approvals.clone(),
             patience: cfg.patience,
             account: OnceLock::new(),
+            log: OnceLock::new(),
             state: Mutex::new(State {
                 goal: String::new(),
                 visual: cfg.interactive,
@@ -814,15 +817,25 @@ impl Session {
         if st.consent.signing_in && own && !serious {
             return false;
         }
+        let what = format!("{method} {}", clip(&redact::url(url), 200));
         let kind = match (verdict, mode) {
             (guard::Write::No, _) => return false,
             (_, Guard::ReadOnly) => None,
             (guard::Write::Sensitive(k), _) => Some(k),
             (guard::Write::Plain, Guard::EveryChange) if agents && own => Some(Kind::Change),
-            _ => return false,
+            _ => {
+                drop(st);
+                if agents && own {
+                    self.log(Event::Passed {
+                        kind: Some(Kind::Change),
+                        what,
+                        why: "an ordinary change, which this account does not ask about".into(),
+                    });
+                }
+                return false;
+            }
         };
         let id = p["requestId"].clone();
-        let what = format!("{method} {}", clip(&redact::url(url), 200));
         let Some(kind) = kind else {
             if own && agents {
                 push_notice(
@@ -832,12 +845,29 @@ impl Session {
                 );
             }
             drop(st);
+            if own && agents {
+                self.log(Event::Blocked {
+                    what,
+                    why: "the account is read-only".into(),
+                });
+            }
             self.fail_request(sid, &id);
             return true;
         };
         let tab = st.sids.get(sid).copied().unwrap_or_default();
         let acting = st.acting;
-        if st.consent.covers(kind, tab, acting) || self.approvals.stands(&self.id, kind, &host) {
+        let covered = st.consent.covers(kind, tab, acting);
+        if covered || self.approvals.stands(&self.id, kind, &host) {
+            drop(st);
+            self.log(Event::Passed {
+                kind: Some(kind),
+                what,
+                why: match covered {
+                    true => "part of the step that was allowed",
+                    false => "allowed until the session ends",
+                }
+                .into(),
+            });
             return false;
         }
         if st.consent.held >= Consent::MOST {
@@ -847,6 +877,10 @@ impl Session {
                 None,
             );
             drop(st);
+            self.log(Event::Blocked {
+                what,
+                why: "too many requests were waiting for an answer".into(),
+            });
             self.fail_request(sid, &id);
             return true;
         }
@@ -886,7 +920,7 @@ impl Session {
             // The request itself waits, so there is no hurry.
             let got = match settled {
                 Some(o) => o,
-                None => this.approvals.ask(q, key, None, HELD).await,
+                None => this.ask(q, key, None, None).await,
             };
             {
                 let mut st = this.state.lock();
@@ -957,7 +991,7 @@ impl Session {
                 ..this.question(&page)
             };
             let key = format!("dialog {message}");
-            let got = this.approvals.ask(q, key, None, HELD).await;
+            let got = this.ask(q, key, None, None).await;
             let mut reply = json!({ "accept": got == Outcome::Allowed });
             if let Some(t) = text {
                 reply["promptText"] = t.into();

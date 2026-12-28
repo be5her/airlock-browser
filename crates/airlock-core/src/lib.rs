@@ -13,6 +13,7 @@ mod egress;
 mod engine;
 mod error;
 mod guard;
+pub mod history;
 mod keys;
 pub mod link;
 pub mod mcp;

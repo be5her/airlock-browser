@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use airlock_cdp::{BrowserProcess, Cdp, Event, LaunchOptions};
 use airlock_vault::{Account, Guard, Lease, Login, Vault};
@@ -19,6 +19,7 @@ use crate::account::{Binding, blocking};
 use crate::config::EngineConfig;
 use crate::egress::{Egress, EgressPolicy};
 use crate::error::{Code, Error, Result};
+use crate::history::About;
 use crate::relogin::Attempts;
 use crate::session::Session;
 
@@ -50,6 +51,8 @@ pub struct Engine {
     signing: Mutex<Weak<Engine>>,
     /// How often accounts were signed in with a stored login.
     attempts: Arc<Attempts>,
+    /// When old history was last deleted.
+    pub(crate) tidied: Mutex<Option<Instant>>,
 }
 
 struct Browser {
@@ -118,6 +121,7 @@ impl Engine {
             opening: tokio::sync::Mutex::new(()),
             signing: Mutex::default(),
             attempts: Arc::default(),
+            tidied: Mutex::default(),
         });
         tokio::spawn(reap_idle(Arc::downgrade(&engine)));
         engine
@@ -198,7 +202,8 @@ impl Engine {
         self.end_signing_in().await;
         let open = self.sessions().await;
         let signed_in = open.iter().filter(|s| s.account.get().is_some());
-        join_all(signed_in.map(|s| self.close_session(&s.id))).await;
+        let why = "Airlock was locked";
+        join_all(signed_in.map(|s| self.close_because(&s.id, why))).await;
         *self.vault.lock() = None;
         Ok(())
     }
@@ -243,12 +248,15 @@ impl Engine {
             None => None,
         };
         let vault = self.vault().await?;
-        let (alias, to) = (name.to_string(), host.clone());
+        let (alias, to, new) = (name.to_string(), host.clone(), login.clone());
         blocking(move || vault.set_login(&alias, to.as_deref().zip(login.as_ref()))).await?;
         for s in self.sessions().await {
             if let Some(b) = s.account.get()
                 && b.account().alias.eq_ignore_ascii_case(name)
             {
+                if let Some(l) = &new {
+                    b.hide_login(l);
+                }
                 b.set_login_host(host.clone());
             }
         }
@@ -391,6 +399,13 @@ impl Engine {
         }
         let s = b.take_session(&self.cfg).await?;
         b.refill(&self.cfg);
+        let about = About {
+            session: s.id.clone(),
+            account: binding.as_ref().map(|b| b.account().alias.clone()),
+            copy: opts.read_only,
+            goal: opts.goal.clone(),
+            url: opts.url.as_ref().map(|u| crate::redact::url(u.as_str())),
+        };
         let sids: Vec<Arc<str>> = {
             let mut st = s.state.lock();
             st.goal = opts.goal;
@@ -400,6 +415,7 @@ impl Engine {
         };
         let signed_in = binding.is_some();
         if let Some(b) = binding {
+            b.hide_stored_login().await;
             let _ = s.account.set(b);
         }
         if opts.visual || signed_in {
@@ -411,6 +427,7 @@ impl Engine {
             b.dispose(&s).await;
             return Err(e);
         }
+        self.start_log(&s, about).await;
         {
             let mut r = b.routes.lock();
             if r.open.len() < self.cfg.max_sessions {
@@ -418,6 +435,7 @@ impl Engine {
                 return Ok(s);
             }
         }
+        s.end_log("too many sessions were open").await;
         b.dispose(&s).await;
         Err(full())
     }
@@ -445,6 +463,11 @@ impl Engine {
     }
 
     pub async fn close_session(&self, id: &str) -> Result<()> {
+        self.close_because(id, "the agent was done").await
+    }
+
+    /// `why` is for the history.
+    pub async fn close_because(&self, id: &str, why: &'static str) -> Result<()> {
         let s = self.session(id).await?;
         if let Some(b) = self.current().await {
             if b.routes.lock().open.remove(id).is_none() {
@@ -454,6 +477,7 @@ impl Engine {
             // On its own task: a caller that gives up must not cut a save short.
             let _ = tokio::spawn(async move {
                 save_last(&s).await;
+                s.end_log(why).await;
                 b.dispose(&s).await;
             })
             .await;
@@ -487,7 +511,11 @@ impl Engine {
         if let Some(b) = b {
             b.warm.lock().clear();
             let open: Vec<_> = b.routes.lock().open.values().cloned().collect();
-            join_all(open.iter().map(save_last)).await;
+            join_all(open.iter().map(async |s| {
+                save_last(s).await;
+                s.end_log("Airlock was closed").await;
+            }))
+            .await;
             for b in open.iter().filter_map(|s| s.account.get()) {
                 b.release();
             }
@@ -521,7 +549,7 @@ async fn reap_idle(engine: Weak<Engine>) {
                 s.state.lock().closed = true;
                 drop(op);
                 tracing::info!("closing idle session {}", s.id);
-                let _ = e.close_session(&s.id).await;
+                let _ = e.close_because(&s.id, "nothing happened for a while").await;
             }
         }
     }
@@ -535,6 +563,8 @@ impl Browser {
                 b.release();
             }
             s.approvals.session_closed(&s.id);
+            let s = s.clone();
+            tokio::spawn(async move { s.end_log("the browser stopped").await });
         }
     }
 

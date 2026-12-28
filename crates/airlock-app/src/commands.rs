@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use airlock_core::approvals::{Answer, Pending, Picture};
-use airlock_core::vault::{Account, Guard, Vault, parse_site};
+use airlock_core::history::{History, Record};
+use airlock_core::vault::journal::Health;
+use airlock_core::vault::{Account, Guard, Login, Vault, parse_site};
 use airlock_core::{
     Code, Error, Finish, Kind, ScreenFrame, Session, SessionInfo, SignedIn, UserInput, data_dir,
 };
@@ -214,7 +216,9 @@ pub async fn choose_files(
 
 #[tauri::command]
 pub async fn close_session(app: State<'_, App>, session: String) -> Answered<()> {
-    app.engine().close_session(&session).await.map_err(say)
+    let why = "you ended it";
+    let engine = app.engine();
+    engine.close_because(&session, why).await.map_err(say)
 }
 
 /// Reserves the one sign-in that can run at a time. The result tells it when the user
@@ -303,6 +307,38 @@ pub async fn set_sites(app: State<'_, App>, name: String, sites: Vec<String>) ->
 #[tauri::command]
 pub async fn set_guard(app: State<'_, App>, name: String, guard: Guard) -> Answered<()> {
     app.engine().set_guard(&name, guard).await.map_err(say)
+}
+
+/// Stores a name and password. They only ever go in this direction.
+#[tauri::command]
+pub async fn set_login(app: State<'_, App>, name: String, login: Login) -> Answered<()> {
+    let engine = app.engine();
+    engine.set_login(&name, Some(login)).await.map_err(say)
+}
+
+#[tauri::command]
+pub async fn forget_login(app: State<'_, App>, name: String) -> Answered<()> {
+    app.engine().set_login(&name, None).await.map_err(say)
+}
+
+#[tauri::command]
+pub async fn history(app: State<'_, App>) -> Answered<History> {
+    app.engine().history().await.map_err(say)
+}
+
+#[tauri::command]
+pub async fn past_session(app: State<'_, App>, name: String) -> Answered<Record> {
+    app.engine().past_session(&name).await.map_err(say)
+}
+
+#[tauri::command]
+pub async fn check_history(app: State<'_, App>) -> Answered<Vec<(String, Health)>> {
+    app.engine().check_history().await.map_err(say)
+}
+
+#[tauri::command]
+pub async fn clear_history(app: State<'_, App>) -> Answered<()> {
+    app.engine().clear_history().await.map_err(say)
 }
 
 /// Returns false when there is no earlier login.

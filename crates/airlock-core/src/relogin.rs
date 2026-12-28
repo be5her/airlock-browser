@@ -18,6 +18,7 @@ use crate::account::blocking;
 use crate::approvals::{PageSays, Question};
 use crate::error::{Code, Error, Result};
 use crate::guard::Kind;
+use crate::history::Event;
 use crate::keys::Chord;
 use crate::session::Session;
 use crate::totp::Totp;
@@ -160,10 +161,7 @@ impl Session {
         })?;
         let account = &b.account().id;
         b.attempts.begin(account, &login)?;
-        b.hide(&login.password);
-        if let Some(t) = &login.totp {
-            b.hide(t);
-        }
+        b.hide_login(&login);
 
         // Requests that belong to signing in need no question.
         struct Signing<'a>(&'a Session);
@@ -181,6 +179,9 @@ impl Session {
         {
             b.attempts.refused(account, &login);
         }
+        self.log(Event::SignedIn {
+            error: done.as_ref().err().map(|e| e.message.clone()),
+        });
         done?;
         self.save_account(false).await?;
         self.notice("signed in again with the stored login");

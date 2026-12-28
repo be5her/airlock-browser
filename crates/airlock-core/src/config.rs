@@ -24,6 +24,8 @@ pub struct EngineConfig {
     pub vault: VaultConfig,
     /// Where the user is asked about sensitive steps.
     pub approvals: Arc<Approvals>,
+    /// For how many days it is kept what agents did. 0 keeps nothing.
+    pub history_days: u32,
     /// How long a tool call waits for an answer. MCP clients give up on calls after a
     /// minute by default.
     pub patience: Duration,
@@ -68,6 +70,7 @@ impl Default for EngineConfig {
             viewport: (1280, 900),
             vault: VaultConfig::default(),
             approvals: Approvals::new(),
+            history_days: 30,
             patience: Duration::from_secs(45),
             interactive: false,
         }

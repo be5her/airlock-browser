@@ -11,8 +11,49 @@ const GUARDS: [Guard, string][] = [
 
 type Task = ReturnType<typeof useTask>;
 
+function StoredLogin({ a, task, close }: { a: Account; task: Task; close: () => void }) {
+  const [url, setUrl] = useState(a.home);
+  const [user, setUser] = useState("");
+  const [password, setPassword] = useState("");
+  const [totp, setTotp] = useState("");
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    const login = { url, user, password, totp: totp.trim() || null };
+    if (await task.run(() => api.setLogin(a.alias, login))) close();
+  };
+  return (
+    <form className="stored" onSubmit={save}>
+      <p className="fine">
+        When the site signs the account out, Airlock enters this by itself, on this address only.
+        Agents never see it.
+      </p>
+      <label>
+        Page that asks for the login
+        <input required type="url" spellCheck={false} value={url} onChange={(e) => setUrl(e.target.value)} />
+      </label>
+      <label>
+        Name or email
+        <input required autoFocus autoComplete="off" spellCheck={false} value={user} onChange={(e) => setUser(e.target.value)} />
+      </label>
+      <label>
+        Password
+        <input required type="password" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} />
+      </label>
+      <label>
+        Setup key of the authenticator app, if the site wants a code
+        <input type="password" autoComplete="off" value={totp} onChange={(e) => setTotp(e.target.value)} />
+      </label>
+      <div className="row">
+        <button className="primary" disabled={task.busy}>Store</button>
+        <button type="button" className="quiet" onClick={close}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
 function Card({ a, task, blocked }: { a: Account; task: Task; blocked: boolean }) {
   const [sites, setSites] = useState<string | null>(null);
+  const [storing, setStoring] = useState(false);
   const saveSites = async (e: FormEvent) => {
     e.preventDefault();
     if (await task.run(() => api.setSites(a.alias, words(sites ?? "")))) setSites(null);
@@ -38,6 +79,22 @@ function Card({ a, task, blocked }: { a: Account; task: Task; blocked: boolean }
           <button disabled={task.busy || !words(sites).length}>Save sites</button>
           <button type="button" className="quiet" onClick={() => setSites(null)}>Cancel</button>
         </form>
+      )}
+      {storing ? (
+        <StoredLogin a={a} task={task} close={() => setStoring(false)} />
+      ) : a.login ? (
+        <p>
+          Signs in by itself on {a.login}{" "}
+          <button className="quiet" onClick={() => setStoring(true)}>Change</button>
+          <Confirm ask="Forget the stored name and password?" yes="Forget" disabled={task.busy} onYes={() => void task.run(() => api.forgetLogin(a.alias))}>
+            Forget
+          </Confirm>
+        </p>
+      ) : (
+        <p>
+          You sign in when the login expires{" "}
+          <button className="quiet" onClick={() => setStoring(true)}>Store the password instead</button>
+        </p>
       )}
       <div className="row">
         <select

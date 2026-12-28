@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState } from "react";
+import type { Entry } from "./replay";
 import type { UserInput } from "./input";
 
 export type Kind =
@@ -38,11 +39,47 @@ export interface Account {
   sites: string[];
   saved: number | null;
   guard: Guard;
+  /** Host for which a name and password are stored. */
+  login: string | null;
+}
+
+export interface Login {
+  url: string;
+  user: string;
+  password: string;
+  totp: string | null;
+}
+
+export interface PastSession {
+  name: string;
+  at: number;
+  open: boolean;
+  session: string;
+  account: string | null;
+  copy: boolean;
+  goal: string;
+  url: string | null;
+}
+
+export interface History {
+  sessions: PastSession[];
+  trouble: { at: number | null; what: string } | null;
+  cleared: [at: number, sessions: number] | null;
+}
+
+export type Health = { state: "whole" | "open" | "cut-short" } | { state: "altered"; why: string };
+
+export interface Record {
+  /** `null` where something was changed and cannot be read any more. */
+  entries: (Entry | null)[];
+  health: Health;
 }
 
 export interface Session {
   id: string;
   account: string | null;
+  /** On a copy of the account that cannot change anything. */
+  copy: boolean;
   goal: string;
   tabs: { id: number; url: string; active: boolean }[];
   user: boolean;
@@ -56,6 +93,8 @@ export interface Settings {
   chrome: string | null;
   privateHosts: string[];
   blockTrackers: boolean;
+  /** 0 keeps no history. */
+  historyDays: number;
 }
 
 export interface Overview {
@@ -103,6 +142,12 @@ export const api = {
   finishSignIn: (save: boolean) => invoke<void>("finish_sign_in", { save }),
   setSites: (name: string, sites: string[]) => invoke<void>("set_sites", { name, sites }),
   setGuard: (name: string, guard: Guard) => invoke<void>("set_guard", { name, guard }),
+  setLogin: (name: string, login: Login) => invoke<void>("set_login", { name, login }),
+  forgetLogin: (name: string) => invoke<void>("forget_login", { name }),
+  history: () => invoke<History>("history"),
+  pastSession: (name: string) => invoke<Record>("past_session", { name }),
+  checkHistory: () => invoke<[name: string, health: Health][]>("check_history"),
+  clearHistory: () => invoke<void>("clear_history"),
   undo: (name: string) => invoke<boolean>("undo_account", { name }),
   remove: (name: string) => invoke<void>("remove_account", { name }),
   unlock: (passphrase: string) => invoke<void>("unlock", { passphrase }),

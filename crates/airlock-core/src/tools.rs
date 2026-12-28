@@ -129,6 +129,7 @@ fn args<T: DeserializeOwned>(v: Value) -> Result<T> {
 
 /// Last stop before text leaves for the agent: nothing the account signs in with
 /// may be in it, wherever a page put it.
+/// It also goes into the history.
 async fn scrubbed(s: &Session, r: Result<ToolOutput>) -> ToolOutput {
     s.refresh_secrets().await;
     let mut out = r.unwrap_or_else(|e| ToolOutput::error(&e));
@@ -137,6 +138,7 @@ async fn scrubbed(s: &Session, r: Result<ToolOutput>) -> ToolOutput {
             *t = s.scrub(std::mem::take(t));
         }
     }
+    s.log_output(&out);
     out
 }
 
@@ -325,16 +327,13 @@ impl Toolbox {
         let Some(url) = url else {
             return Ok(ToolOutput::text(out));
         };
-        let opened = s
-            .act(
-                &[Step {
-                    action: "navigate".into(),
-                    url: Some(url.into()),
-                    ..Default::default()
-                }],
-                None,
-            )
-            .await;
+        let go = [Step {
+            action: "navigate".into(),
+            url: Some(url.into()),
+            ..Default::default()
+        }];
+        s.log_steps(&go);
+        let opened = s.act(&go, None).await;
         let r = match opened {
             Ok(r) if r.error.is_none() => r,
             // An error reads as "nothing was opened", so make that true.
@@ -362,6 +361,7 @@ impl Toolbox {
             id: o.id,
             path: o.path,
         };
+        s.log_look(&options);
         let seen = s.observe(&options).await.map(|o| match o {
             Observation::Text(t) => ToolOutput::text(t),
             Observation::Image { data, mime } => ToolOutput {
@@ -378,6 +378,7 @@ impl Toolbox {
     async fn act(&self, input: Value) -> Result<ToolOutput> {
         let a: ActArgs = args(input)?;
         let s = self.session(&a.session).await?;
+        s.log_steps(&a.steps);
         let done = s.act(&a.steps, a.max_chars).await.map(|r| ToolOutput {
             is_error: r.error.is_some(),
             ..ToolOutput::text(r.text)

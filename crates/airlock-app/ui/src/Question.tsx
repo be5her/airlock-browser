@@ -3,7 +3,7 @@ import { type Answer, api, type Kind, type Pending, type Picture } from "./api";
 import { plain, size } from "./text";
 import { Confirm } from "./ui";
 
-const KINDS: Record<Kind, string> = {
+export const KINDS: Record<Kind, string> = {
   payment: "pay or order",
   delete: "delete something",
   send: "send or publish something",

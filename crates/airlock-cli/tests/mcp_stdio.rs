@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 #[test]
 fn speaks_mcp_over_stdio() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_airlock"))
-        .args(["mcp", "--standalone"])
+        .args(["mcp", "--standalone", "--no-history"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -77,7 +77,7 @@ fn speaks_mcp_over_stdio() {
 #[test]
 fn answers_requests_already_sent_when_stdin_closes() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_airlock"))
-        .args(["mcp", "--standalone"])
+        .args(["mcp", "--standalone", "--no-history"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -90,12 +90,20 @@ fn answers_requests_already_sent_when_stdin_closes() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("session: s"));
 }
 
+/// One that does not create the user's vault for its history.
+fn engine() -> std::sync::Arc<Engine> {
+    Engine::new(EngineConfig {
+        history_days: 0,
+        ..Default::default()
+    })
+}
+
 /// With the app running, `airlock mcp` only passes messages on to it.
 #[test]
 fn hands_over_to_the_app() {
     let home = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let engine = rt.block_on(async { Engine::new(EngineConfig::default()) });
+    let engine = rt.block_on(async { engine() });
     let host = {
         let _in = rt.enter();
         link::host(engine.clone(), home.path()).unwrap()
@@ -161,7 +169,7 @@ fn hands_over_to_the_app() {
 fn finds_the_app_again() {
     let home = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let engine = rt.block_on(async { Engine::new(EngineConfig::default()) });
+    let engine = rt.block_on(async { engine() });
     let _in = rt.enter();
     let host = link::host(engine.clone(), home.path()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_airlock"))

@@ -2,9 +2,24 @@
 
 use std::time::{Duration, Instant};
 
-use airlock_core::{Engine, EngineConfig, Toolbox};
+use airlock_core::vault::{Key, KeyStore, Result};
+use airlock_core::{Engine, EngineConfig, Toolbox, VaultConfig};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// The history is kept as usual, but not in the user's vault.
+struct FixedKey;
+impl KeyStore for FixedKey {
+    fn load(&self, _: &str) -> Result<Option<Key>> {
+        Ok(Some(Key::new([7; 32])))
+    }
+    fn store(&self, _: &str, _: &Key) -> Result<()> {
+        Ok(())
+    }
+    fn forget(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
 
 fn page() -> String {
     let rows: String = (0..1500)
@@ -46,9 +61,19 @@ fn report(name: &str, mut t: Vec<Duration>) {
 #[tokio::main]
 async fn main() {
     let url = format!("http://bench.localhost:{}/", serve().await);
+    let dir = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
+        vault: VaultConfig {
+            dir: dir.path().join("vault"),
+            keys: std::sync::Arc::new(FixedKey),
+        },
         private_hosts: vec!["bench.localhost".into()],
         warm_sessions: 2,
+        history_days: if std::env::args().any(|a| a == "--no-history") {
+            0
+        } else {
+            30
+        },
         ..Default::default()
     });
     let t = Instant::now();

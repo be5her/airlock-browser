@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use airlock_vault::{Account, Guard, Lease};
+use airlock_vault::{Account, Guard, Lease, Login};
 use futures_util::future::join_all;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -202,9 +202,24 @@ impl Binding {
         *self.login.lock() = host;
     }
 
-    /// Hides something from whatever is said about this session.
-    pub fn hide(&self, secret: &str) {
-        self.secrets.write().hide(secret);
+    /// Hides a stored login from whatever is said about this session.
+    pub fn hide_login(&self, l: &Login) {
+        let mut s = self.secrets.write();
+        s.hide(&l.password);
+        if let Some(t) = &l.totp {
+            s.hide(t);
+        }
+    }
+
+    /// Hides the stored login before anything is said. Pages may show a password that
+    /// was not entered in this session.
+    pub async fn hide_stored_login(&self) {
+        if self.has_login() {
+            let l = self.lease.clone();
+            if let Ok(Some(l)) = blocking(move || l.login()).await {
+                self.hide_login(&l);
+            }
+        }
     }
 
     /// Lets others use the account again. Nothing is saved after this.

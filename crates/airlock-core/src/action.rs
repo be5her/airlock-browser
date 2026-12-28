@@ -479,7 +479,7 @@ impl Session {
             ..q
         };
         let wait = self.state.lock().consent.patience();
-        let got = self.approvals.ask(q, key, picture, wait).await;
+        let got = self.ask(q, key, picture, Some(wait)).await;
         if let Some(e) = crate::session::refusal(got, kind) {
             return Err(e);
         }

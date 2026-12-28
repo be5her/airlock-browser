@@ -2,13 +2,14 @@ import { StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Accounts } from "./Accounts";
 import { api, type Session, useEvent, useLive } from "./api";
+import { HistoryPage } from "./History";
 import { Live } from "./Live";
 import { Question } from "./Question";
 import { SettingsPage } from "./SettingsPage";
 import { hostOf, plain } from "./text";
 import "./styles.css";
 
-type Page = "accounts" | "settings" | "questions" | { session: string };
+type Page = "accounts" | "history" | "settings" | "questions" | { session: string };
 
 function SessionItem({ s, on, asks, open }: { s: Session; on: boolean; asks: boolean; open: () => void }) {
   const url = s.tabs.find((t) => t.active)?.url ?? "";
@@ -19,7 +20,7 @@ function SessionItem({ s, on, asks, open }: { s: Session; on: boolean; asks: boo
       <button className={on ? "item on" : "item"} onClick={open}>
         <i className={`dot ${state}`} />
         <span>
-          {s.account ? plain(s.account) : "No account"}
+          {s.account ? plain(s.account) : "No account"}{s.copy && " (copy)"}
           <small>{plain(hostOf(url)) || "no page"} · {said}</small>
         </span>
       </button>
@@ -31,6 +32,7 @@ function Home() {
   const [o, refresh] = useLive(api.overview, 1000);
   const [pending] = useLive(api.pending, 2000);
   const [page, setPage] = useState<Page>("accounts");
+  const [wide, setWide] = useState(false);
   const shown = useCallback(() => {
     void api.takeShown().then((session) => session && setPage({ session }));
   }, []);
@@ -40,7 +42,7 @@ function Home() {
 
   const questions = pending ?? [];
   const session = typeof page === "object" ? o.sessions.find((s) => s.id === page.session) : undefined;
-  const nav = (to: "accounts" | "settings" | "questions", text: string, n = 0) => (
+  const nav = (to: "accounts" | "history" | "settings" | "questions", text: string, n = 0) => (
     <button className={page === to ? "item on" : "item"} onClick={() => setPage(to)}>
       {text}
       {n > 0 && <b className="badge">{n}</b>}
@@ -52,6 +54,7 @@ function Home() {
         <p className="brand">Airlock</p>
         {questions.length > 0 && nav("questions", "Questions", questions.length)}
         {nav("accounts", "Accounts")}
+        {nav("history", "History")}
         {nav("settings", "Settings")}
         <h2>Sessions</h2>
         {o.sessions.length === 0 && <p className="fine">None. They appear when an agent opens one.</p>}
@@ -67,13 +70,14 @@ function Home() {
           ))}
         </ul>
       </nav>
-      <main className={session ? "wide" : ""}>
+      <main className={session || wide ? "wide" : ""}>
         {o.problems.map((p) => <p key={p} className="error" role="alert">{p}</p>)}
         {session && (
           <Live key={session.id} s={session} questions={questions.filter((q) => q.session === session.id)} refresh={refresh} />
         )}
         {typeof page === "object" && !session && <p className="empty">This session has ended.</p>}
         {page === "accounts" && <Accounts o={o} refresh={refresh} />}
+        {page === "history" && <HistoryPage o={o} refresh={refresh} wide={setWide} />}
         {page === "settings" && <SettingsPage o={o} refresh={refresh} />}
         {page === "questions" && (
           <>

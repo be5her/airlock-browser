@@ -15,7 +15,7 @@ Built in four phases, each on its own stacked branch.
 | 1 | `feature/phase-1-engine-mcp` | Engine, semantic snapshots and diffs, actions, network capture, egress guard, MCP server |
 | 2 | `feature/phase-2-vault` | Encrypted multi-account vault, origin pinning, secret redaction |
 | 3 | `feature/phase-3-guard-app` | Sensitive-action gate, write firewall, desktop app with approvals and takeover |
-| 4 | `feature/phase-4-power` | Session forking, blind re-login, tamper-evident audit log |
+| 4 | `feature/phase-4-power` | Read-only copies of accounts, signing in again by itself, tamper-evident history |
 
 ## Build
 
@@ -39,6 +39,9 @@ access, sign out, or upload a file. It shows what the agent wants to do and wher
 waits for *Allow once*, *Allow all of this kind here* (this session, this site) or
 *Don't allow*.
 
+*History* shows step by step what agents did, what they were shown, what you were asked
+and what you answered.
+
 In its main window you can watch any session live and take it over: the page stays as it
 is, you use mouse and keyboard, and the agent waits until you give it back. An agent can
 also ask for that, for example at a captcha. Accounts, the passphrase and settings are
@@ -48,7 +51,8 @@ there too.
 
 The app's settings show the lines to copy. `airlock mcp` connects to the running app, or
 starts it in the background. With `--standalone`, or without the app next to it, it runs
-its own engine; sensitive steps are refused then, because there is nobody to ask.
+its own engine; sensitive steps are refused then, because there is nobody to ask. Add
+`--no-history` to keep no record there.
 
 ```json
 { "mcpServers": { "airlock": { "command": "D:/Projects/airlock-browser/target/release/airlock.exe", "args": ["mcp"] } } }
@@ -64,13 +68,30 @@ airlock account add shop https://shop.example --site shop.example --site pay.exa
 airlock account login github-work                          # again, when it expired
 airlock account guard github-work every-change            # or sensitive, read-only
 airlock account undo github-work                          # login from before it last changed
+airlock account password github-work                      # store it, to renew expired logins
 airlock account passphrase                                # protect all accounts
 airlock account list
 airlock account remove shop
 ```
 
 An agent can then call `open_session` with `account: "github-work"`. It works signed in,
-on that account's sites only, and never sees the password, cookies or tokens.
+on that account's sites only, and never sees the password, cookies or tokens. With
+`read_only: true` it gets a copy that cannot change anything, as many at once as it likes.
+
+If you store the password (and the key of the authenticator app), Airlock signs the account
+in again when the site has signed it out. The agent is told that it happened, no more.
+
+## History
+
+```sh
+airlock history list
+airlock history show 3f2a      # step by step; the first letters are enough
+airlock history verify         # exit code 2 if anything was changed
+airlock history clear
+```
+
+It is encrypted, kept for 30 days unless you change that in the settings, and shows if
+somebody changed it. It is a record to look at: nothing in it is done again.
 
 See [docs/architecture.md](docs/architecture.md) for how it works and what it does
 and does not defend against.

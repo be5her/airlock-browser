@@ -14,6 +14,8 @@ pub struct Settings {
     /// Hosts that may resolve to private addresses.
     pub private_hosts: Vec<String>,
     pub block_trackers: bool,
+    /// For how many days it is kept what agents did. 0 keeps nothing.
+    pub history_days: u32,
 }
 
 impl Default for Settings {
@@ -22,6 +24,7 @@ impl Default for Settings {
             chrome: None,
             private_hosts: Vec::new(),
             block_trackers: true,
+            history_days: EngineConfig::default().history_days,
         }
     }
 }
@@ -57,6 +60,7 @@ impl Settings {
         {
             return Err(format!("There is no file {}", p.display()));
         }
+        self.history_days = self.history_days.min(3650);
         let hosts = std::mem::take(&mut self.private_hosts);
         for h in hosts {
             let h = h.trim().to_ascii_lowercase();
@@ -87,6 +91,7 @@ impl Settings {
                 .or_else(|| std::env::var_os("AIRLOCK_CHROME").map(PathBuf::from)),
             private_hosts: self.private_hosts.clone(),
             block_trackers: self.block_trackers,
+            history_days: self.history_days,
             ..Default::default()
         }
     }
@@ -104,6 +109,7 @@ mod tests {
             private_hosts: vec![" Dev.Local ".into(), "dev.local".into(), "".into()],
             block_trackers: false,
             chrome: Some("".into()),
+            history_days: 7,
         };
         let s = s.checked().unwrap();
         assert_eq!(s.private_hosts, ["dev.local"]);

@@ -1,0 +1,277 @@
+//! A tiny fixture web server and one shared engine for the whole test binary.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use airlock_core::{Engine, EngineConfig, ToolOutput, Toolbox};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::OnceCell;
+
+static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+});
+
+/// Runs a test on the shared runtime, with a ceiling so a hang fails loudly.
+pub fn run<F: Future<Output = ()> + Send + 'static>(f: F) {
+    RT.block_on(async move {
+        tokio::time::timeout(Duration::from_secs(50), tokio::spawn(f))
+            .await
+            .expect("test timed out")
+            .unwrap()
+    });
+}
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub host: String,
+    pub headers: String,
+    pub body: String,
+}
+
+type Handler = dyn Fn(&Request) -> Response + Send + Sync;
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub delay: Duration,
+}
+
+pub fn html(body: &str) -> Response {
+    typed(
+        "text/html; charset=utf-8",
+        format!("<!doctype html><title>Fixture</title>{body}"),
+    )
+}
+
+pub fn typed(mime: &str, body: impl Into<Vec<u8>>) -> Response {
+    Response {
+        status: 200,
+        headers: vec![("Content-Type".into(), mime.into())],
+        body: body.into(),
+        delay: Duration::ZERO,
+    }
+}
+
+impl Response {
+    pub fn header(mut self, k: &str, v: &str) -> Self {
+        self.headers.push((k.into(), v.into()));
+        self
+    }
+    pub fn status(mut self, s: u16) -> Self {
+        self.status = s;
+        self
+    }
+    pub fn delay(mut self, ms: u64) -> Self {
+        self.delay = Duration::from_millis(ms);
+        self
+    }
+}
+
+pub struct Site {
+    pub port: u16,
+    pub log: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Site {
+    pub fn url(&self, host: &str, path: &str) -> String {
+        format!("http://{host}.localhost:{}{path}", self.port)
+    }
+
+    pub fn hits(&self, path: &str) -> Vec<Request> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.starts_with(path))
+            .cloned()
+            .collect()
+    }
+}
+
+pub async fn site(handler: impl Fn(&Request) -> Response + Send + Sync + 'static) -> Site {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log: Arc<Mutex<Vec<Request>>> = Arc::default();
+    let handler: Arc<Handler> = Arc::new(handler);
+    let log2 = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (handler, log) = (handler.clone(), log2.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let head_end = loop {
+                    if s.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let find = |name: &str| {
+                    head.lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default()
+                };
+                let len: usize = find("content-length").parse().unwrap_or(0);
+                while buf.len() < head_end + len {
+                    if s.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+                let mut first = head.split(' ');
+                let req = Request {
+                    method: first.next().unwrap_or_default().into(),
+                    path: first.next().unwrap_or_default().into(),
+                    host: find("host"),
+                    body: String::from_utf8_lossy(&buf[head_end..]).into(),
+                    headers: head.clone(),
+                };
+                log.lock().unwrap().push(req.clone());
+                let r = handler(&req);
+                tokio::time::sleep(r.delay).await;
+                let mut out = format!("HTTP/1.1 {} X\r\n", r.status);
+                for (k, v) in &r.headers {
+                    out.push_str(&format!("{k}: {v}\r\n"));
+                }
+                out.push_str(&format!(
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    r.body.len()
+                ));
+                let _ = s.write_all(out.as_bytes()).await;
+                let _ = s.write_all(&r.body).await;
+            });
+        }
+    });
+    Site { port, log }
+}
+
+/// Serves fixed HTML by path; anything else is a 404.
+pub async fn pages(p: &[(&str, &str)]) -> Site {
+    let map: HashMap<String, String> = p
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    site(move |r| {
+        let path = r.path.split('?').next().unwrap_or_default();
+        match map.get(path) {
+            Some(b) => html(b),
+            None => html("not found").status(404),
+        }
+    })
+    .await
+}
+
+pub fn test_config() -> EngineConfig {
+    EngineConfig {
+        private_hosts: ["app.localhost", "other.localhost", "third.localhost"]
+            .map(String::from)
+            .to_vec(),
+        downloads_dir: std::env::temp_dir().join("airlock-test-downloads"),
+        warm_sessions: 2,
+        ..Default::default()
+    }
+}
+
+pub async fn tools() -> Arc<Toolbox> {
+    static TOOLS: OnceCell<Arc<Toolbox>> = OnceCell::const_new();
+    TOOLS
+        .get_or_init(|| async {
+            let _ = tracing_subscriber::fmt()
+                .with_test_writer()
+                .with_env_filter(std::env::var("AIRLOCK_LOG").unwrap_or("warn".into()))
+                .try_init();
+            Arc::new(Toolbox::new(Engine::new(test_config())))
+        })
+        .await
+        .clone()
+}
+
+/// An open session with shorthands for the calls tests make most.
+pub struct Agent {
+    pub tools: Arc<Toolbox>,
+    pub session: String,
+    pub last: String,
+}
+
+impl Agent {
+    pub async fn open(url: &str) -> Self {
+        Self::open_with(json!({ "url": url })).await
+    }
+
+    pub async fn open_with(args: Value) -> Self {
+        let tools = tools().await;
+        let out = tools.call("open_session", args).await.unwrap();
+        let text = out.as_text();
+        let session = text
+            .lines()
+            .find_map(|l| l.strip_prefix("session: "))
+            .unwrap_or_else(|| panic!("no session: {text}"))
+            .to_string();
+        Self {
+            tools,
+            session,
+            last: text,
+        }
+    }
+
+    pub async fn try_act(&mut self, steps: Value) -> ToolOutput {
+        let r = self
+            .tools
+            .call("act", json!({ "session": self.session, "steps": steps }))
+            .await
+            .unwrap();
+        self.last = r.as_text();
+        r
+    }
+
+    pub async fn act(&mut self, steps: Value) -> String {
+        let r = self.try_act(steps).await;
+        assert!(!r.is_error, "act failed: {}", self.last);
+        self.last.clone()
+    }
+
+    pub async fn observe(&mut self, mut args: Value) -> String {
+        args["session"] = self.session.clone().into();
+        let r = self.tools.call("observe", args).await.unwrap();
+        assert!(!r.is_error, "observe failed: {}", r.as_text());
+        self.last = r.as_text();
+        self.last.clone()
+    }
+
+    pub async fn page(&mut self) -> String {
+        self.observe(json!({})).await
+    }
+
+    /// Ref of the first element whose token contains `what`, e.g. `button "Save"`.
+    pub fn find(&self, what: &str) -> String {
+        find_ref(&self.last, what).unwrap_or_else(|| panic!("no {what:?} in:\n{}", self.last))
+    }
+
+    pub async fn close(self) {
+        self.tools
+            .call("close_session", json!({ "session": self.session }))
+            .await;
+    }
+}
+
+pub fn find_ref(text: &str, what: &str) -> Option<String> {
+    let at = text.find(what)?;
+    let open = text[..at].rfind('[')?;
+    Some(text[open + 1..].split(' ').next()?.to_string())
+}

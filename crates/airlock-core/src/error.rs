@@ -1,0 +1,102 @@
+//! Errors are part of the agent interface: every failure carries a stable code
+//! and, where we know one, the next thing to try.
+
+use airlock_cdp::{CdpError, LaunchError};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Code {
+    BadRequest,
+    SessionNotFound,
+    SessionLimit,
+    TabNotFound,
+    StaleRef,
+    ElementDisabled,
+    ElementNotVisible,
+    ElementObscured,
+    ElementReadonly,
+    NotEditable,
+    NotASelect,
+    NotCheckable,
+    OptionNotFound,
+    InvalidValue,
+    NavigationFailed,
+    OriginBlocked,
+    Timeout,
+    PageCrashed,
+    BrowserGone,
+    Internal,
+}
+
+impl Code {
+    pub fn from_page(s: &str) -> Self {
+        match s {
+            "STALE_REF" => Code::StaleRef,
+            "ELEMENT_DISABLED" => Code::ElementDisabled,
+            "ELEMENT_NOT_VISIBLE" => Code::ElementNotVisible,
+            "ELEMENT_OBSCURED" => Code::ElementObscured,
+            "ELEMENT_READONLY" => Code::ElementReadonly,
+            "NOT_EDITABLE" => Code::NotEditable,
+            "NOT_A_SELECT" => Code::NotASelect,
+            "NOT_CHECKABLE" => Code::NotCheckable,
+            "OPTION_NOT_FOUND" => Code::OptionNotFound,
+            "INVALID_VALUE" => Code::InvalidValue,
+            _ => Code::Internal,
+        }
+    }
+}
+
+impl std::fmt::Display for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = serde_json::to_value(self).ok();
+        f.write_str(s.as_ref().and_then(|v| v.as_str()).unwrap_or("INTERNAL"))
+    }
+}
+
+#[derive(Debug, Clone, thiserror::Error, Serialize)]
+#[error("{code}: {message}")]
+pub struct Error {
+    pub code: Code,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    pub fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn bad(message: impl Into<String>) -> Self {
+        Self::new(Code::BadRequest, message)
+    }
+}
+
+impl From<CdpError> for Error {
+    fn from(e: CdpError) -> Self {
+        let code = match &e {
+            CdpError::Closed => Code::BrowserGone,
+            CdpError::Timeout(_) => Code::Timeout,
+            CdpError::Protocol { .. } => Code::Internal,
+        };
+        Self::new(code, e.to_string())
+    }
+}
+
+impl From<LaunchError> for Error {
+    fn from(e: LaunchError) -> Self {
+        Self::new(Code::BrowserGone, e.to_string())
+    }
+}

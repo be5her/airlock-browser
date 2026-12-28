@@ -1,0 +1,53 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// Browser binary; autodetected when `None`.
+    pub executable: Option<PathBuf>,
+    pub headless: bool,
+    /// Ready-to-use contexts kept waiting so that opening a session is instant.
+    pub warm_sessions: usize,
+    pub max_sessions: usize,
+    pub max_tabs: usize,
+    pub idle_timeout: Duration,
+    pub block_trackers: bool,
+    /// Hosts that may resolve to loopback or private addresses.
+    pub private_hosts: Vec<String>,
+    pub downloads_dir: PathBuf,
+    pub viewport: (u32, u32),
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            executable: None,
+            headless: true,
+            warm_sessions: 1,
+            max_sessions: 32,
+            max_tabs: 12,
+            idle_timeout: Duration::from_secs(30 * 60),
+            block_trackers: true,
+            private_hosts: Vec::new(),
+            downloads_dir: data_dir().join("downloads"),
+            viewport: (1280, 900),
+        }
+    }
+}
+
+/// Per-user directory for everything Airlock stores.
+pub fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("AIRLOCK_HOME") {
+        return d.into();
+    }
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let base =
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    base.unwrap_or_else(std::env::temp_dir).join("Airlock")
+}

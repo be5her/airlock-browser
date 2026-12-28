@@ -34,6 +34,7 @@ fn main() {
         "forget_login",
         "history",
         "past_session",
+        "past_picture",
         "check_history",
         "clear_history",
         "undo_account",

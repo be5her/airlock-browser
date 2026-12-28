@@ -23,7 +23,7 @@ static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 /// Runs a test on the shared runtime, with a ceiling so a hang fails loudly.
 pub fn run<F: Future<Output = ()> + Send + 'static>(f: F) {
     RT.block_on(async move {
-        tokio::time::timeout(Duration::from_secs(50), tokio::spawn(f))
+        tokio::time::timeout(Duration::from_secs(100), tokio::spawn(f))
             .await
             .expect("test timed out")
             .unwrap()

@@ -73,16 +73,17 @@ fn title(p: &PastSession) -> String {
         &p.name[..8],
         ago(p.at)
     ))
+    .replace('\n', " ")
 }
 
 fn indent(text: &str) -> String {
-    let lines = text.lines().map(|l| format!("      {l}\n"));
+    let lines = text.lines().map(|l| format!("{l}\n"));
     lines.collect()
 }
 
 fn tell(e: &Event) -> String {
     match e {
-        Event::Act { steps } => format!("did    {}", steps.join("\n                ")),
+        Event::Act { steps } => format!("did    {}", steps.join("\n")),
         Event::Look { what } => format!("looked {what}"),
         Event::Saw {
             text,
@@ -104,13 +105,13 @@ fn tell(e: &Event) -> String {
         } => {
             let mut s = format!("ASKED  {action} {:?} on {host}", page.label);
             if let Some(m) = message {
-                s += &format!("\n      the agent writes: {m}");
+                s += &format!("\nthe agent writes: {m}");
             }
             for (k, v) in &page.fields {
-                s += &format!("\n      {k}: {v}");
+                s += &format!("\n{k}: {v}");
             }
             for f in files {
-                s += &format!("\n      file: {f}");
+                s += &format!("\nfile: {f}");
             }
             s
         }
@@ -179,7 +180,9 @@ pub async fn run(cmd: HistoryCommand, cfg: EngineConfig) -> Result<bool> {
                     continue;
                 };
                 let s = e.at.saturating_sub(start) / 1000;
-                println!("  {:02}:{:02}  {}", s / 60, s % 60, plain(&tell(&e.event)));
+                // With a mark, so that no text in it can pass for a line of its own.
+                let text = plain(&tell(&e.event)).replace('\n', "\n         | ");
+                println!("  {:02}:{:02}  {text}", s / 60, s % 60);
             }
             sound &= !matches!(r.health, Health::Altered(_));
         }
@@ -189,10 +192,11 @@ pub async fn run(cmd: HistoryCommand, cfg: EngineConfig) -> Result<bool> {
                 println!("{}  {}", &name[..8], health(h));
                 sound &= !matches!(h, Health::Altered(_));
             }
+            let open = h.sessions.iter().filter(|p| p.open).count();
             println!(
-                "{} sessions, {} complete and unchanged.",
+                "{} sessions, {} complete and unchanged, {open} still open.",
                 h.sessions.len(),
-                h.sessions.len().saturating_sub(bad.len())
+                h.sessions.len().saturating_sub(bad.len() + open)
             );
         }
         HistoryCommand::Clear => {

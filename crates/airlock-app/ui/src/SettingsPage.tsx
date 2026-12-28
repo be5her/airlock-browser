@@ -109,7 +109,7 @@ function Browser({ o, refresh }: { o: Overview; refresh: () => void }) {
         <input spellCheck={false} value={chrome} placeholder="Found automatically" onChange={(e) => setChrome(e.target.value)} />
       </label>
       <label>
-        Days to keep what agents did. 0 keeps nothing.
+        Days to keep what agents did. With 0, nothing new is recorded.
         <input type="number" min={0} max={3650} required value={days} onChange={(e) => setDays(e.target.value)} />
       </label>
       <div className="row">

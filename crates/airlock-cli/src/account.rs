@@ -88,6 +88,7 @@ pub async fn run(cmd: AccountCommand, cfg: EngineConfig) -> Result<()> {
     match cmd {
         AccountCommand::Guard { name, mode } => {
             existing(&engine).await?.set_guard(&name, mode.into())?;
+            println!("Sessions that are open now keep what they had.");
         }
         AccountCommand::Password { name, url, remove } => {
             let home = existing(&engine).await?.account(&name)?.home;
@@ -209,7 +210,7 @@ pub async fn unlock(engine: &Arc<Engine>) -> Result<()> {
 }
 
 fn ask_login(url: String) -> Result<Login> {
-    println!("It is entered on {url} only.");
+    println!("Airlock opens {url} for it, and enters it nowhere else.");
     let user = rprompt("Name or email: ")?;
     let password = ask_passphrase("Password: ")?.to_string();
     let totp = ask_passphrase("Key of the authenticator app, if there is one: ")?;

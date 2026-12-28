@@ -332,6 +332,7 @@ impl Toolbox {
             url: Some(url.into()),
             ..Default::default()
         }];
+        s.heard_steps(&go);
         s.log_steps(&go);
         let opened = s.act(&go, None).await;
         let r = match opened {
@@ -361,6 +362,7 @@ impl Toolbox {
             id: o.id,
             path: o.path,
         };
+        s.heard_look(&options);
         s.log_look(&options);
         let seen = s.observe(&options).await.map(|o| match o {
             Observation::Text(t) => ToolOutput::text(t),
@@ -378,6 +380,7 @@ impl Toolbox {
     async fn act(&self, input: Value) -> Result<ToolOutput> {
         let a: ActArgs = args(input)?;
         let s = self.session(&a.session).await?;
+        s.heard_steps(&a.steps);
         s.log_steps(&a.steps);
         let done = s.act(&a.steps, a.max_chars).await.map(|r| ToolOutput {
             is_error: r.error.is_some(),

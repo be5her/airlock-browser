@@ -3,6 +3,9 @@
 //! This guards against a page that happens to show a credential: a debug view, a
 //! settings page, a link with a token in it. A page that wants to smuggle one out can
 //! encode it, but such a page could just as well send it to its own server.
+//!
+//! Hiding a password also tells whoever wrote it that it is the right one. What the
+//! agent has said itself is therefore not hidden from it, or it could try out guesses.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,8 +30,13 @@ pub(crate) struct Secrets {
     index: Option<(AhoCorasick, Vec<Vec<String>>)>,
     /// What is being learnt comes from one of the usual places.
     main: bool,
-    /// Hidden wherever they appear, whatever they look like. Longest first.
-    exact: Vec<String>,
+    /// Hidden wherever they appear, whatever they look like. Longest first. Each with
+    /// the number of the secret that it is a spelling of.
+    exact: Vec<(String, usize)>,
+    /// Numbers of those the agent has said by itself.
+    said: BTreeSet<usize>,
+    /// The end of what the agent has said, as a guess can come in pieces.
+    recent: String,
 }
 
 impl Secrets {
@@ -61,6 +69,10 @@ impl Secrets {
 
     /// Hides something the user stored, such as a password.
     pub fn hide(&mut self, v: &str) {
+        if self.exact.iter().any(|(e, _)| e == v) {
+            return;
+        }
+        let number = self.exact.iter().map(|(_, n)| n + 1).max().unwrap_or(0);
         let encoded: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
         let quoted = Value::from(v).to_string();
         let html = v
@@ -75,11 +87,39 @@ impl Secrets {
             &html,
         ] {
             // Shorter ones would blank out half a page.
-            if s.len() >= 4 && !self.exact.iter().any(|e| e == s) {
-                self.exact.push(s.to_string());
+            if s.len() >= 4 && !self.exact.iter().any(|(e, _)| e == s) {
+                self.exact.push((s.to_string(), number));
             }
         }
-        self.exact.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self.exact.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+    }
+
+    /// Whether a text contains something the user stored.
+    pub fn gives_away(&self, text: &str) -> bool {
+        self.exact.iter().any(|(e, _)| text.contains(e.as_str()))
+    }
+
+    /// Takes note of what the agent enters somewhere. Returns whether it had something
+    /// in it that the user stored, for the first time.
+    pub fn heard(&mut self, text: &str) -> bool {
+        if self.exact.is_empty() {
+            return false;
+        }
+        self.recent.push_str(text);
+        let decoded = percent_decode(text);
+        let mut new = false;
+        for (e, n) in &self.exact {
+            if !self.said.contains(n) && (self.recent.contains(e) || decoded.contains(e)) {
+                self.said.insert(*n);
+                new = true;
+            }
+        }
+        let mut cut = self.recent.len().saturating_sub(400);
+        while !self.recent.is_char_boundary(cut) {
+            cut += 1;
+        }
+        self.recent.drain(..cut);
+        new
     }
 
     fn value(&mut self, v: &str, sensitive: bool) {
@@ -150,12 +190,23 @@ impl Secrets {
             .into_iter()
             .flat_map(|main| self.known.iter().filter(move |(_, m)| **m == main))
             .map(|(s, _)| &s[..PREFIX]);
-        let exact = self.exact.iter().map(String::as_str);
+        let exact = self.exact.iter().filter(|(_, n)| !self.said.contains(n));
+        let exact = exact.map(|(e, _)| e.as_str());
         exact.chain(found).filter(|p| seen.insert(*p)).collect()
     }
 
-    pub fn scrub(&self, mut text: String) -> String {
-        for e in &self.exact {
+    /// For the agent.
+    pub fn scrub(&self, text: String) -> String {
+        self.hidden(text, |n| !self.said.contains(&n))
+    }
+
+    /// For what is kept.
+    pub fn scrub_all(&self, text: String) -> String {
+        self.hidden(text, |_| true)
+    }
+
+    fn hidden(&self, mut text: String, hide: impl Fn(usize) -> bool) -> String {
+        for (e, _) in self.exact.iter().filter(|(_, n)| hide(*n)) {
             if text.contains(e.as_str()) {
                 text = text.replace(e.as_str(), HIDDEN);
             }
@@ -302,6 +353,25 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    #[test]
+    fn hiding_does_not_confirm_a_guess() {
+        let mut s = Secrets::default();
+        s.hide("sunshine1");
+        s.hide("other-secret");
+        let page = "you wrote sunshine1, not other-secret";
+        assert!(!s.scrub(page.into()).contains("sunshine1"));
+        assert!(!s.heard("password1 moonshine") && !s.heard("sun"));
+        assert!(s.heard("shine1") && !s.heard("shine1"));
+        // Neither in words nor by what is masked in pictures, but it is not kept.
+        let shown = s.scrub(page.into());
+        assert!(shown.contains("sunshine1") && !shown.contains("other-secret"));
+        assert_eq!(s.prefixes(), ["other-secret"]);
+        assert!(!s.scrub_all(page.into()).contains("sunshine1"));
+        s.hide("sunshine1");
+        assert!(s.scrub(page.into()).contains("sunshine1"));
+        assert!(s.heard("https://a.test/?q=other%2Dsecret"));
     }
 
     #[test]

@@ -381,6 +381,7 @@ fn main() {
             commands::forget_login,
             commands::history,
             commands::past_session,
+            commands::past_picture,
             commands::check_history,
             commands::clear_history,
             commands::undo_account,

@@ -58,8 +58,6 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
     EXACT.contains(&n.as_str()) || PART.iter().any(|p| n.contains(p))
 }
 
-/// Whether a value looks like a random credential rather than something typed or
-/// displayed: a JWT, or a long run mixing letters and digits.
 /// Names of fields that pages renew by themselves while one looks at them.
 pub(crate) fn is_one_time(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -75,6 +73,8 @@ pub(crate) fn is_one_time(name: &str) -> bool {
     .any(|w| n.contains(w))
 }
 
+/// Whether a value looks like a random credential rather than something typed or
+/// displayed: a JWT, or a long run mixing letters and digits.
 pub(crate) fn looks_like_token(v: &str) -> bool {
     if v.len() < 20 {
         return false;

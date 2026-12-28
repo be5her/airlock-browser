@@ -101,6 +101,34 @@ impl Totp {
     }
 }
 
+/// All ways a site may show this key.
+pub(crate) fn spellings(stored: &str) -> Vec<Zeroizing<String>> {
+    let mut all = vec![Zeroizing::new(stored.trim().to_string())];
+    let mut key = all[0].clone();
+    if let Ok(u) = url::Url::parse(stored.trim())
+        && let Some((_, v)) = u.query_pairs().find(|(k, _)| k == "secret")
+    {
+        *key = v.into_owned();
+    }
+    let upper: Zeroizing<String> = Zeroizing::new(
+        key.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect(),
+    );
+    for sep in ["", " ", "-"] {
+        let parts: Vec<&str> = upper
+            .as_bytes()
+            .chunks(4)
+            .map(|c| std::str::from_utf8(c).expect("ascii"))
+            .collect();
+        let t = Zeroizing::new(parts.join(sep));
+        all.push(Zeroizing::new(t.to_ascii_lowercase()));
+        all.push(t);
+    }
+    all
+}
+
 fn base32(s: &str) -> Option<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(Vec::new());
     let (mut bits, mut n) = (0u32, 0);
@@ -123,6 +151,26 @@ fn base32(s: &str) -> Option<Zeroizing<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_is_known_in_every_way_it_is_written() {
+        for stored in [
+            "gezd gnbv gy3t qojq",
+            "GEZDGNBVGY3TQOJQ",
+            "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQ&issuer=y",
+        ] {
+            let all: Vec<String> = spellings(stored).iter().map(|s| s.to_string()).collect();
+            for shown in [
+                stored,
+                "GEZDGNBVGY3TQOJQ",
+                "gezdgnbvgy3tqojq",
+                "GEZD GNBV GY3T QOJQ",
+                "gezd-gnbv-gy3t-qojq",
+            ] {
+                assert!(all.iter().any(|s| s == shown), "{stored}: {shown}");
+            }
+        }
+    }
 
     #[test]
     fn codes_match_the_standard() {

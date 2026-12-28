@@ -439,7 +439,8 @@
     const buttons = [];
     const look = (root) => {
       for (const el of root.querySelectorAll('*')) {
-        if (el.tagName === 'INPUT') inputs.push(el);
+        if (el.tagName === 'INPUT' && !/^(submit|image)$/.test(el.type)) inputs.push(el);
+        else if (el.tagName === 'INPUT') buttons.push(el);
         else if (el.tagName === 'BUTTON' || attr(el, 'role') === 'button') buttons.push(el);
         if (el.shadowRoot) look(el.shadowRoot);
       }
@@ -461,7 +462,7 @@
     const button = (form, field) => {
       const near = buttons.filter((b) => usable(b) && (form ? b.form === form || form.contains(b) : true));
       const b = near.find((b) => b.type === 'submit' && b.form)
-        || near.find((b) => /^(log|sign).?(in|on)\b|^(next|continue|submit|verify|confirm|anmelden|weiter|suivant|continuar|siguiente|avanti)\b/i.test(nameOf(b).trim()));
+        || near.find((b) => /^(log|sign).?(in|on)\b|^(next|continue|submit|verify|confirm|anmelden|weiter|suivant|continuar|siguiente|avanti)\b/i.test((nameOf(b) || b.value || '').trim()));
       return b && b !== field ? idOf(b) : 0;
     };
     const passwords = text.filter((el) => el.type === 'password' && !isCode(el) && el.maxLength !== 1);
@@ -483,18 +484,27 @@
   };
 
   // Checks the place and fills the field in one go, so that nothing can come between.
-  const fillLogin = (n, value, secret, place) => {
+  // `kind` is user, password or code.
+  const fillLogin = (n, value, kind, place) => {
     const el = resolve(n);
     if (!el || !el.isConnected) return { err: 'the field is gone' };
     if (location.origin !== place.origin) return { err: 'the page is not the one it is for' };
-    if (secret && el.type !== 'password' && !loginForm().code?.includes(n)) return { err: 'the field would show it' };
+    if (kind === 'password' && el.type !== 'password') return { err: 'the field would show it' };
+    if (kind === 'code' && !loginForm().code?.includes(n)) return { err: 'the field is not for a code' };
     if (el.form instanceof HTMLFormElement) {
-      let to;
-      try { to = new URL(attr(el.form, 'action') || document.URL, document.baseURI); } catch { return { err: 'the form leads nowhere' }; }
-      const ours = place.sites.some((s) => to.hostname === s || to.hostname.endsWith(`.${s}`));
-      if (!ours || (to.protocol !== location.protocol && to.protocol !== 'https:')) return { err: 'the form sends it to another site' };
+      // Buttons can send a form elsewhere than the form itself says.
+      const senders = [...elementsOf(el.form)].filter((c) => (c.tagName === 'BUTTON' && c.type === 'submit') || (c.tagName === 'INPUT' && /^(submit|image)$/.test(c.type)));
+      const ways = [[el.form, 'action', 'target'], ...senders.map((b) => [b, 'formaction', 'formtarget'])];
+      for (const [from, action, target] of ways) {
+        let to;
+        try { to = new URL(attr(from, action) || document.URL, document.baseURI); } catch { return { err: 'the form leads nowhere' }; }
+        const ours = place.sites.some((s) => to.hostname === s || to.hostname.endsWith(`.${s}`));
+        if (!ours || (to.protocol !== location.protocol && to.protocol !== 'https:')) return { err: 'the form sends it to another site' };
+        const where = attr(from, target) || attr(document.querySelector('base[target]') || from, 'target') || '';
+        if (!/^(_self|_top|_parent)?$/i.test(where)) return { err: 'the form sends it to another window or frame' };
+      }
     }
-    if (secret) seenPassword.add(el);
+    if (kind !== 'user') seenPassword.add(el);
     el.focus();
     el.value = value;
     fire(el, 'input');
@@ -621,6 +631,7 @@
   // taken: password fields, and whatever contains the start of a known credential.
   let masked = [];
   const mask = (prefixes) => {
+    const least = Math.min(...prefixes.map((p) => p.length));
     const known = prefixes.length ? new RegExp(prefixes.map((p) => p.replace(/[^\w]/g, '\\$&')).join('|')) : null;
     const cover = (el) => {
       masked.push([el, el.style.getPropertyValue('-webkit-text-security'), el.style.getPropertyPriority('-webkit-text-security')]);
@@ -631,7 +642,7 @@
         if (el.shadowRoot) visit(el.shadowRoot);
         if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
           if (el.value && (isSecret(el) || known?.test(el.value))) cover(el);
-        } else if (known && el.style && el.textContent.length >= 16 && known.test(el.textContent)) {
+        } else if (known && el.style && el.textContent.length >= least && known.test(el.textContent)) {
           // The innermost element that still contains all of it.
           if (![...el.children].some((c) => known.test(c.textContent))) cover(el);
         }

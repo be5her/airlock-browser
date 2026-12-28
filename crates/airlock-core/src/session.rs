@@ -117,8 +117,8 @@ pub(crate) struct Consent {
     pub waiting: String,
     /// Digests of requests the user did not agree to.
     denied: HashSet<[u8; 32]>,
-    /// The stored login is being entered.
-    pub signing_in: bool,
+    /// Tab in which the stored login is being entered right now.
+    pub signing_in: Option<u32>,
     /// Tab with a dialog that is open for as long as the user is being asked.
     pub asking: Option<u32>,
     /// Why a dialog was turned down.
@@ -812,10 +812,37 @@ impl Session {
             || st.consent.denied.contains(&digest);
         let serious = matches!(
             verdict,
-            guard::Write::Sensitive(Kind::Payment | Kind::Delete | Kind::Send)
+            guard::Write::Sensitive(Kind::Payment | Kind::Delete | Kind::Send | Kind::Grant)
         );
-        if st.consent.signing_in && own && !serious {
-            return false;
+        let tab = st.sids.get(sid).copied().unwrap_or_default();
+        if st.consent.signing_in == Some(tab) {
+            let gives_away = |b: &Binding| body.is_some_and(|t| b.gives_away(t));
+            if !own && self.account.get().is_some_and(gives_away) {
+                let what = format!("{method} {}", clip(&redact::url(url), 200));
+                push_notice(
+                    &mut st,
+                    "blocked: the page tried to send the stored login to another site".into(),
+                    Some(format!("blocked request: {what}")),
+                );
+                drop(st);
+                self.log(Event::Blocked {
+                    what,
+                    why: "it had the stored login in it, for another site".into(),
+                });
+                self.fail_request(sid, &p["requestId"]);
+                return true;
+            }
+            if own && !serious {
+                drop(st);
+                if !matches!(verdict, guard::Write::No) {
+                    self.log(Event::Passed {
+                        kind: None,
+                        what: format!("{method} {}", clip(&redact::url(url), 200)),
+                        why: "signing in with the stored login".into(),
+                    });
+                }
+                return false;
+            }
         }
         let what = format!("{method} {}", clip(&redact::url(url), 200));
         let kind = match (verdict, mode) {
@@ -854,7 +881,6 @@ impl Session {
             self.fail_request(sid, &id);
             return true;
         };
-        let tab = st.sids.get(sid).copied().unwrap_or_default();
         let acting = st.acting;
         let covered = st.consent.covers(kind, tab, acting);
         if covered || self.approvals.stands(&self.id, kind, &host) {

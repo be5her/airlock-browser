@@ -328,7 +328,20 @@ pub async fn history(app: State<'_, App>) -> Answered<History> {
 
 #[tauri::command]
 pub async fn past_session(app: State<'_, App>, name: String) -> Answered<Record> {
-    app.engine().past_session(&name).await.map_err(say)
+    let r = app.engine().past_session(&name).await.map_err(say)?;
+    // They are fetched one by one, as there may be hundreds.
+    Ok(r.without_pictures())
+}
+
+/// The picture of one entry of a past session.
+#[tauri::command]
+pub async fn past_picture(
+    app: State<'_, App>,
+    name: String,
+    entry: usize,
+) -> Answered<Option<String>> {
+    let r = app.engine().past_session(&name).await.map_err(say)?;
+    Ok(r.picture(entry))
 }
 
 #[tauri::command]

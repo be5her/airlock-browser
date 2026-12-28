@@ -146,6 +146,8 @@ export const api = {
   forgetLogin: (name: string) => invoke<void>("forget_login", { name }),
   history: () => invoke<History>("history"),
   pastSession: (name: string) => invoke<Record>("past_session", { name }),
+  /** Entries come without their pictures. */
+  pastPicture: (name: string, entry: number) => invoke<string | null>("past_picture", { name, entry }),
   checkHistory: () => invoke<[name: string, health: Health][]>("check_history"),
   clearHistory: () => invoke<void>("clear_history"),
   undo: (name: string) => invoke<boolean>("undo_account", { name }),

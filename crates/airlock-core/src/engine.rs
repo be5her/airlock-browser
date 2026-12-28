@@ -46,7 +46,8 @@ pub struct Engine {
     vault: Arc<Mutex<Option<Arc<Vault>>>>,
     /// Accounts are opened one at a time, so that a second caller finds the first
     /// one's session instead of a half-open one.
-    opening: tokio::sync::Mutex<()>,
+    /// Copies may be opened at the same time, but not while the vault is being locked.
+    opening: tokio::sync::RwLock<()>,
     /// The engine whose window the user is signing in with.
     signing: Mutex<Weak<Engine>>,
     /// How often accounts were signed in with a stored login.
@@ -118,7 +119,7 @@ impl Engine {
             browser: tokio::sync::Mutex::new(None),
             launches: AtomicU64::new(0),
             vault,
-            opening: tokio::sync::Mutex::new(()),
+            opening: tokio::sync::RwLock::new(()),
             signing: Mutex::default(),
             attempts: Arc::default(),
             tidied: Mutex::default(),
@@ -170,7 +171,7 @@ impl Engine {
             if let Some(v) = slot.as_ref() {
                 return Ok(v.clone());
             }
-            let v = Vault::open(&this.cfg.vault.dir, &*this.cfg.vault.keys, None)?;
+            let v = Vault::open(&this.cfg.vault.dir, &this.cfg.vault.keys, None)?;
             Ok(slot.insert(v).clone())
         })
         .await
@@ -188,7 +189,7 @@ impl Engine {
         let this = self.clone();
         blocking(move || {
             let cfg = &this.cfg.vault;
-            let v = Vault::open(&cfg.dir, &*cfg.keys, Some(&passphrase))?;
+            let v = Vault::open(&cfg.dir, &cfg.keys, Some(&passphrase))?;
             *this.vault.lock() = Some(v);
             Ok(())
         })
@@ -198,7 +199,7 @@ impl Engine {
     /// Saves and closes all signed-in sessions and forgets the vault's key.
     pub async fn lock_vault(self: &Arc<Self>) -> Result<()> {
         // Nobody may open an account in between.
-        let _one = self.opening.lock().await;
+        let _one = self.opening.write().await;
         self.end_signing_in().await;
         let open = self.sessions().await;
         let signed_in = open.iter().filter(|s| s.account.get().is_some());
@@ -249,7 +250,10 @@ impl Engine {
         };
         let vault = self.vault().await?;
         let (alias, to, new) = (name.to_string(), host.clone(), login.clone());
+        let id = vault.account(name)?.id;
         blocking(move || vault.set_login(&alias, to.as_deref().zip(login.as_ref()))).await?;
+        // Storing it again, even the same, means that it may be tried again.
+        self.attempts.renewed(&id);
         for s in self.sessions().await {
             if let Some(b) = s.account.get()
                 && b.account().alias.eq_ignore_ascii_case(name)
@@ -370,10 +374,12 @@ impl Engine {
         if opts.read_only && opts.account.is_none() {
             return Err(Error::bad("read_only needs an account"));
         }
-        let _one = match opts.account {
-            Some(_) if !opts.read_only => Some(self.opening.lock().await),
-            _ => None,
-        };
+        let (_one, _some);
+        match opts.account {
+            Some(_) if opts.read_only => _some = self.opening.read().await,
+            Some(_) => _one = self.opening.write().await,
+            None => {}
+        }
         let b = self.browser().await?;
         let binding = match &opts.account {
             Some(alias) => {
@@ -427,15 +433,21 @@ impl Engine {
             b.dispose(&s).await;
             return Err(e);
         }
-        self.start_log(&s, about).await;
-        {
+        let there = {
             let mut r = b.routes.lock();
             if r.open.len() < self.cfg.max_sessions {
                 r.open.insert(s.id.clone(), s.clone());
-                return Ok(s);
+                true
+            } else {
+                false
             }
+        };
+        if there {
+            self.start_log(&s, about).await;
+            let goal = s.state.lock().goal.clone();
+            s.heard(&goal);
+            return Ok(s);
         }
-        s.end_log("too many sessions were open").await;
         b.dispose(&s).await;
         Err(full())
     }

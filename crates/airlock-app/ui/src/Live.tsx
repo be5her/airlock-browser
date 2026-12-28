@@ -196,7 +196,7 @@ export function Live({ s, questions, refresh }: { s: Session; questions: Pending
     <div className="live">
       <header>
         <div>
-          <h1>{s.account ? plain(s.account) : "No account"}</h1>
+          <h1>{s.account ? plain(s.account) + (s.copy ? " (read-only copy)" : "") : "No account"}</h1>
           <p className="fine">
             {plain(s.goal) || "The agent gave no reason"} ·{" "}
             {s.user ? "you are steering" : s.busy ? "the agent is working" : `last used ${ago(s.idleSeconds)}`}

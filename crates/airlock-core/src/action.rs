@@ -1573,7 +1573,7 @@ impl Session {
             "passwords are not typed in a session of a stored account",
         )
         .hint(format!(
-            "if the site asks to sign in, close this session and ask the user to run: airlock account login {}. For anything else, use ask_user so that the user types it",
+            "if the site asks to sign in, use the action sign_in, which enters what the user stored for {}. For anything else, or without a stored login, use ask_user so that the user types it",
             a.alias
         )))
     }

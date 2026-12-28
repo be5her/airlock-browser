@@ -120,7 +120,11 @@ async fn main() -> ExitCode {
             if !a.standalone
                 && let Some(s) = app().await
             {
-                if a.chrome.is_some() || a.headed || a.allow_trackers || !a.private_hosts.is_empty()
+                if a.chrome.is_some()
+                    || a.headed
+                    || a.allow_trackers
+                    || a.no_history
+                    || !a.private_hosts.is_empty()
                 {
                     eprintln!(
                         "airlock: the app is running, so its settings apply, not these options"

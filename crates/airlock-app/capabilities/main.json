@@ -27,6 +27,7 @@
     "allow-forget-login",
     "allow-history",
     "allow-past-session",
+    "allow-past-picture",
     "allow-check-history",
     "allow-clear-history",
     "allow-undo-account",

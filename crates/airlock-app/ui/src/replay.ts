@@ -33,6 +33,8 @@ export interface Moment {
   /** Something the user should not miss. */
   mark: "asked" | "stopped" | "damaged" | null;
   entries: (Entry | null)[];
+  /** Number of its first entry in the record. */
+  first: number;
 }
 
 const STARTS = new Set<Event["type"]>(["act", "look", "took-over", "gave-back", "closed"]);
@@ -60,11 +62,11 @@ function title(e: Entry | null): string {
 export function moments(entries: (Entry | null)[]): Moment[] {
   const all: Moment[] = [];
   let at = entries.find((e) => e)?.at ?? 0;
-  for (const e of entries) {
+  for (const [i, e] of entries.entries()) {
     at = e?.at ?? at;
     let m = all.at(-1);
     if (!m || !e || STARTS.has(e.type) || m.mark === "damaged") {
-      m = { at, title: title(e), mark: null, entries: [] };
+      m = { at, title: title(e), mark: null, entries: [], first: i };
       all.push(m);
     }
     m.entries.push(e);

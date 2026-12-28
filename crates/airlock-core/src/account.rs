@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 use zeroize::Zeroizing;
 
+use crate::action::{ObserveOptions, Step};
 use crate::error::{Code, Error, Result};
+use crate::history::Event;
 use crate::relogin::Attempts;
 use crate::secrets::Secrets;
 use crate::session::Session;
@@ -69,6 +71,8 @@ pub(crate) struct Binding {
     /// Host a login is stored for. It can be added while the account is open.
     login: Mutex<Option<String>>,
     pub attempts: Arc<Attempts>,
+    /// Pages that look like they ask for a login and do not mean this account's.
+    pub not_logins: Mutex<BTreeSet<String>>,
     /// The mode can change while the account is open.
     guard: Mutex<Guard>,
     /// Nothing is written while this is set, since the user may still cancel.
@@ -173,6 +177,7 @@ impl Binding {
             snapshot,
             login: Mutex::new(lease.account.login.clone()),
             attempts,
+            not_logins: Mutex::default(),
             guard: Mutex::new(lease.account.guard),
             draft: AtomicBool::new(false),
             lease,
@@ -206,9 +211,13 @@ impl Binding {
     pub fn hide_login(&self, l: &Login) {
         let mut s = self.secrets.write();
         s.hide(&l.password);
-        if let Some(t) = &l.totp {
-            s.hide(t);
+        for t in l.totp.iter().flat_map(|t| crate::totp::spellings(t)) {
+            s.hide(&t);
         }
+    }
+
+    pub fn gives_away(&self, text: &str) -> bool {
+        self.secrets.read().gives_away(text)
     }
 
     /// Hides the stored login before anything is said. Pages may show a password that
@@ -269,6 +278,14 @@ impl Binding {
 
     pub fn scrub(&self, text: String) -> String {
         self.secrets.read().scrub(text)
+    }
+
+    pub fn scrub_all(&self, text: String) -> String {
+        self.secrets.read().scrub_all(text)
+    }
+
+    pub fn heard(&self, text: &str) -> bool {
+        self.secrets.write().heard(text)
     }
 
     /// What a page has to look for to keep credentials out of a picture.
@@ -629,6 +646,47 @@ impl Session {
         match self.account.get() {
             Some(b) => b.scrub(text),
             None => text,
+        }
+    }
+
+    /// The same for what is kept.
+    pub(crate) fn scrub_all(&self, text: String) -> String {
+        match self.account.get() {
+            Some(b) => b.scrub_all(text),
+            None => text,
+        }
+    }
+
+    /// To be told of everything the agent enters. A password that the agent wrote is
+    /// not hidden from it, since that would tell it that the guess was right.
+    pub(crate) fn heard(&self, text: &str) {
+        if self.account.get().is_some_and(|b| b.heard(text)) {
+            self.log(Event::Passed {
+                kind: None,
+                what: "something with the stored password in it".into(),
+                why: "the agent wrote it by itself, so it may know the password".into(),
+            });
+        }
+    }
+
+    pub(crate) fn heard_steps(&self, steps: &[Step]) {
+        for s in steps {
+            // Single letters add up to words.
+            let key = s.key.as_deref().filter(|k| k.chars().count() == 1);
+            let texts = s.values.iter().flatten().map(String::as_str);
+            for t in [s.text.as_deref(), s.url.as_deref(), key]
+                .into_iter()
+                .flatten()
+                .chain(texts)
+            {
+                self.heard(t);
+            }
+        }
+    }
+
+    pub(crate) fn heard_look(&self, o: &ObserveOptions) {
+        for t in [&o.find, &o.path].into_iter().flatten() {
+            self.heard(t);
         }
     }
 }

@@ -53,6 +53,8 @@ pub enum Error {
     BadAlias(String),
     #[error("{0:?} cannot be used as a site: {1}")]
     BadSite(String, String),
+    #[error("the account still needs {0}: {1}")]
+    SiteNeeded(String, String),
     #[error(
         "the vault's key is missing from the system credential store; the accounts in {0} cannot be opened without it"
     )]
@@ -248,6 +250,7 @@ pub struct Vault {
     id: String,
     key: Key,
     cipher: XChaCha20Poly1305,
+    keys: Arc<dyn KeyStore>,
 }
 
 /// Exclusive use of one account, across processes. Ends when released or dropped.
@@ -306,7 +309,7 @@ impl Vault {
     /// Opens the vault in `dir`, creating it on first use.
     pub fn open(
         dir: impl Into<PathBuf>,
-        keys: &dyn KeyStore,
+        keys: &Arc<dyn KeyStore>,
         passphrase: Option<&str>,
     ) -> Result<Arc<Self>> {
         let dir = dir.into();
@@ -316,12 +319,13 @@ impl Vault {
         let path = dir.join("vault.json");
         let (id, key) = match read_header(&path) {
             Ok(h) => {
-                let key = unwrap_key(&h, &dir, keys, passphrase)?;
+                let key = unwrap_key(&h, &dir, &**keys, passphrase)?;
                 (h.id, key)
             }
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
-                // Accounts without a header were sealed with a key we cannot name.
-                if dir.join("index").exists() || has_accounts(&dir)? {
+                // Accounts without a header were sealed with a key we cannot name. An
+                // index alone is left by a crash further down.
+                if has_accounts(&dir)? || dir.join("history").exists() {
                     return Err(Error::Damaged(dir.display().to_string()));
                 }
                 let id = random_id();
@@ -335,6 +339,15 @@ impl Vault {
                     key: to_hex(&seal(&cipher(&outer), &aad(&id, "key"), &key[..])),
                     id: id.clone(),
                 };
+                // First, since from the header on a missing one is a sign of tampering.
+                let v = Self {
+                    cipher: cipher(&key),
+                    key: key.clone(),
+                    dir: dir.clone(),
+                    id: id.clone(),
+                    keys: keys.clone(),
+                };
+                v.write_index(&Index::default())?;
                 write_atomic(&path, &serde_json::to_vec(&h).expect("serialisable"))?;
                 (id, key)
             }
@@ -345,6 +358,7 @@ impl Vault {
             key,
             dir,
             id,
+            keys: keys.clone(),
         }))
     }
 
@@ -385,11 +399,7 @@ impl Vault {
     /// The log of what agents did. Its key comes from the vault's, so that the
     /// passphrase protects both.
     pub fn journal(&self) -> Result<Arc<journal::Journal>> {
-        let mut h = Sha256::new();
-        h.update(aad(&self.id, "history key"));
-        h.update(&self.key[..]);
-        let key: Key = Zeroizing::new(h.finalize().into());
-        let j = journal::Journal::open(self.dir.join("history"), self.id.clone(), &key);
+        let j = self.open_journal();
         if !self.read_index()?.history {
             self.edit(|ix| {
                 if !ix.history {
@@ -400,6 +410,22 @@ impl Vault {
             })?;
         }
         Ok(j)
+    }
+
+    /// The same for reading. `None` if nothing was ever written.
+    pub fn existing_journal(&self) -> Result<Option<Arc<journal::Journal>>> {
+        let j = self.open_journal();
+        // The account list may have been put back to one from before.
+        Ok((self.read_index()?.history || j.was_there()?).then_some(j))
+    }
+
+    fn open_journal(&self) -> Arc<journal::Journal> {
+        let mut h = Sha256::new();
+        h.update(aad(&self.id, "history key"));
+        h.update(&self.key[..]);
+        let key: Key = Zeroizing::new(h.finalize().into());
+        let dir = self.dir.join("history");
+        journal::Journal::open(dir, self.id.clone(), &key, self.keys.clone())
     }
 
     pub fn accounts(&self) -> Result<Vec<Account>> {
@@ -449,6 +475,10 @@ impl Vault {
         dedup(&mut sites);
         self.edit(|ix| {
             if let Some(a) = ix.accounts.iter_mut().find(|a| a.id == *id) {
+                if let Some(h) = a.login.as_ref().filter(|h| !covers(&sites, h)) {
+                    let why = "a password is stored for it, which has to be forgotten first";
+                    return Err(Error::SiteNeeded(h.clone(), why.into()));
+                }
                 a.sites = sites;
             }
             Ok(())
@@ -590,7 +620,7 @@ impl Vault {
             Some(raw) => {
                 serde_json::from_slice(&raw).map_err(|_| Error::Damaged("the account list".into()))
             }
-            None => Ok(Index::default()),
+            None => Err(Error::Damaged("the account list, which is gone,".into())),
         }
     }
 
@@ -598,7 +628,11 @@ impl Vault {
         let _guard = lock_index(&self.dir)?;
         let mut ix = self.read_index()?;
         change(&mut ix)?;
-        let raw = Zeroizing::new(serde_json::to_vec(&ix).expect("serialisable"));
+        self.write_index(&ix)
+    }
+
+    fn write_index(&self, ix: &Index) -> Result<()> {
+        let raw = Zeroizing::new(serde_json::to_vec(ix).expect("serialisable"));
         self.write_sealed(&self.dir.join("index"), "index", &raw)
     }
 
@@ -802,6 +836,10 @@ mod tests {
     #[derive(Default)]
     pub(crate) struct MemoryKeys(Mutex<HashMap<String, [u8; 32]>>);
 
+    pub(crate) fn memory_keys() -> Arc<dyn KeyStore> {
+        Arc::new(MemoryKeys::default())
+    }
+
     impl KeyStore for MemoryKeys {
         fn load(&self, id: &str) -> Result<Option<Key>> {
             Ok(self.0.lock().unwrap().get(id).map(|k| Zeroizing::new(*k)))
@@ -818,23 +856,27 @@ mod tests {
 
     #[test]
     fn a_passphrase_locks_the_vault() {
-        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let (dir, mem) = (
+            tempfile::tempdir().unwrap(),
+            Arc::new(MemoryKeys::default()),
+        );
+        let keys: Arc<dyn KeyStore> = mem.clone();
         let open = |p: Option<&str>| Vault::open(dir.path(), &keys, p);
         let v = open(None).unwrap();
         v.add("a", "https://example.com/", sites()).unwrap();
-        let short = v.set_passphrase(&keys, None, Some("short"));
+        let short = v.set_passphrase(&*keys, None, Some("short"));
         assert!(matches!(short, Err(Error::ShortPassphrase)));
         assert!(!Vault::is_locked(dir.path()).unwrap());
         let header = dir.path().join("vault.json");
         let before = fs::read(&header).unwrap();
-        v.set_passphrase(&keys, None, Some("correct horse"))
+        v.set_passphrase(&*keys, None, Some("correct horse"))
             .unwrap();
         // A copy of the vault from before the passphrase is of no use now.
         let after = fs::read(&header).unwrap();
         fs::write(&header, before).unwrap();
         assert!(matches!(open(None), Err(Error::KeyMissing(_))));
         fs::write(&header, after).unwrap();
-        assert_eq!(keys.0.lock().unwrap().len(), 1);
+        assert_eq!(mem.0.lock().unwrap().len(), 1);
         // Whoever has it open already keeps working.
         assert_eq!(v.accounts().unwrap().len(), 1);
         assert!(Vault::is_locked(dir.path()).unwrap());
@@ -842,16 +884,16 @@ mod tests {
         assert!(matches!(open(Some("wrong")), Err(Error::WrongPassphrase)));
         let v = open(Some("correct horse")).unwrap();
         assert_eq!(v.accounts().unwrap().len(), 1);
-        let wrong = v.set_passphrase(&keys, Some("wrong"), None);
+        let wrong = v.set_passphrase(&*keys, Some("wrong"), None);
         assert!(matches!(wrong, Err(Error::WrongPassphrase)));
-        v.set_passphrase(&keys, Some("correct horse"), None)
+        v.set_passphrase(&*keys, Some("correct horse"), None)
             .unwrap();
         assert_eq!(open(None).unwrap().accounts().unwrap().len(), 1);
     }
 
     #[test]
     fn a_session_can_be_undone() {
-        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let (dir, keys) = (tempfile::tempdir().unwrap(), memory_keys());
         let v = Vault::open(dir.path(), &keys, None).unwrap();
         v.add("a", "https://example.com/", sites()).unwrap();
         v.lease("a").unwrap().store(b"mine").unwrap();
@@ -886,7 +928,7 @@ mod tests {
 
     #[test]
     fn state_survives_reopening_and_is_unreadable_on_disk() {
-        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let (dir, keys) = (tempfile::tempdir().unwrap(), memory_keys());
         let v = Vault::open(dir.path(), &keys, None).unwrap();
         v.add("work", "https://example.com/", sites()).unwrap();
         assert!(v.account("WORK").unwrap().saved.is_none());
@@ -914,7 +956,7 @@ mod tests {
 
     #[test]
     fn tampering_swapping_and_lost_keys_are_detected() {
-        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let (dir, keys) = (tempfile::tempdir().unwrap(), memory_keys());
         let v = Vault::open(dir.path(), &keys, None).unwrap();
         let a = v.add("a", "https://example.com/", sites()).unwrap();
         let b = v.add("b", "https://example.com/", sites()).unwrap();
@@ -933,7 +975,7 @@ mod tests {
             v.lease("a").unwrap().load(),
             Err(Error::Damaged(_))
         ));
-        let lost = Vault::open(dir.path(), &MemoryKeys::default(), None);
+        let lost = Vault::open(dir.path(), &memory_keys(), None);
         assert!(matches!(lost, Err(Error::KeyMissing(_))));
         // Losing the header must not start a second vault on top of the first.
         fs::remove_file(dir.path().join("vault.json")).unwrap();
@@ -942,8 +984,46 @@ mod tests {
     }
 
     #[test]
+    fn deleting_the_history_with_its_only_witness_shows() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), memory_keys());
+        let v = Vault::open(dir.path(), &keys, None).unwrap();
+        assert!(v.existing_journal().unwrap().is_none());
+        drop(v.journal().unwrap().start("x").unwrap());
+        assert!(v.existing_journal().unwrap().is_some());
+        drop(v);
+        fs::remove_dir_all(dir.path().join("history")).unwrap();
+        let v = Vault::open(dir.path(), &keys, None).unwrap();
+        let j = v.existing_journal().unwrap().unwrap();
+        assert!(j.books().unwrap().trouble.is_some());
+        drop(j.start("y").unwrap());
+
+        // Nor do earlier copies of everything pass for how it is now, not even those
+        // from before there was any.
+        let there = || v.existing_journal().unwrap().unwrap().books().unwrap();
+        v.journal().unwrap().delete(None).unwrap();
+        assert!(there().trouble.is_none());
+        let h = |f: &str| dir.path().join("history").join(f);
+        let old = ["head", "index"].map(|f| (f, fs::read(h(f)).unwrap()));
+        drop(j.start("z").unwrap());
+        assert!(there().trouble.is_none());
+        for (f, raw) in &old {
+            fs::write(h(f), raw).unwrap();
+        }
+        assert!(there().trouble.is_some());
+        drop(j.start("later").unwrap());
+        assert!(there().trouble.is_some_and(|t| t.at.is_some()));
+        v.write_index(&Index::default()).unwrap();
+        assert!(there().trouble.is_some());
+
+        // The account list says that there was one, and has to be there itself.
+        fs::remove_file(dir.path().join("index")).unwrap();
+        assert!(matches!(v.accounts(), Err(Error::Damaged(_))));
+        assert!(matches!(v.existing_journal(), Err(Error::Damaged(_))));
+    }
+
+    #[test]
     fn an_account_has_one_user_at_a_time() {
-        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let (dir, keys) = (tempfile::tempdir().unwrap(), memory_keys());
         let v = Vault::open(dir.path(), &keys, None).unwrap();
         v.add("a", "https://example.com/", sites()).unwrap();
         assert!(matches!(
@@ -972,7 +1052,7 @@ mod tests {
 
     #[test]
     fn concurrent_edits_do_not_lose_accounts() {
-        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let (dir, keys) = (tempfile::tempdir().unwrap(), memory_keys());
         Vault::open(dir.path(), &keys, None).unwrap();
         std::thread::scope(|s| {
             for i in 0..8 {

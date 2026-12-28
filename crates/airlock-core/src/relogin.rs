@@ -1,14 +1,18 @@
 //! Signing in again with a login the user stored, without the agent seeing it.
 //!
-//! The password is only ever put into a password field in the top document of the host
-//! the user named, by the same script call that checks where it is. It is not typed, so
-//! nothing can move the focus away underneath it.
+//! Airlock goes to the address the user stored and signs in on what comes up there. A
+//! form on any other page is never filled in, whatever it looks like: it could be one to
+//! change a password or to create an access token, and the agent chooses the pages.
+//!
+//! The password is only ever put into a password field in the top document of that
+//! address's origin, by the same script call that checks where it is. It is not typed,
+//! so nothing can move the focus away underneath it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use airlock_vault::Login;
+use airlock_vault::{Guard, Login};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
@@ -17,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::account::blocking;
 use crate::approvals::{PageSays, Question};
 use crate::error::{Code, Error, Result};
-use crate::guard::Kind;
+use crate::guard::{self, Kind};
 use crate::history::Event;
 use crate::keys::Chord;
 use crate::session::Session;
@@ -47,7 +51,8 @@ fn digest(l: &Login) -> [u8; 32] {
 }
 
 impl Attempts {
-    fn begin(&self, account: &str, login: &Login) -> Result<()> {
+    /// Whether there may be another try.
+    fn check(&self, account: &str, login: &Login) -> Result<()> {
         let mut all = self.0.lock();
         let past = all.entry(account.to_string()).or_default();
         if past.refused == Some(digest(login)) {
@@ -65,8 +70,23 @@ impl Attempts {
             )
             .hint("ask the user what keeps ending the login"));
         }
-        past.at.push(Instant::now());
         Ok(())
+    }
+
+    /// Counts one, when something is about to be entered.
+    fn begin(&self, account: &str) {
+        let mut all = self.0.lock();
+        all.entry(account.to_string())
+            .or_default()
+            .at
+            .push(Instant::now());
+    }
+
+    /// The user has looked at the login since.
+    pub fn renewed(&self, account: &str) {
+        if let Some(p) = self.0.lock().get_mut(account) {
+            p.refused = None;
+        }
     }
 
     fn refused(&self, account: &str, login: &Login) {
@@ -103,6 +123,22 @@ struct Form {
     button: u32,
 }
 
+/// While it lives, the login is being entered in one tab.
+struct Signing<'a>(&'a Session);
+
+impl<'a> Signing<'a> {
+    fn start(s: &'a Session, tab: u32) -> Self {
+        s.state.lock().consent.signing_in = Some(tab);
+        Self(s)
+    }
+}
+
+impl Drop for Signing<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().consent.signing_in = None;
+    }
+}
+
 impl Session {
     /// Whether this session can sign its account in again.
     fn can_sign_in(&self) -> bool {
@@ -124,18 +160,33 @@ impl Session {
         };
         let b = self.account.get().expect("checked");
         // A password alone is how sites ask again before something serious.
+        let page = |u: &str| u.split(['?', '#']).next().unwrap_or_default().to_string();
+        let here = page(&self.with_tab(tab, |t| t.url.clone())?);
         if !matches!(form.stage, Stage::User | Stage::Both)
             || b.login_host().as_deref() != Some(&*form.host)
+            || b.not_logins.lock().contains(&here)
         {
             return Ok(());
         }
-        if let Err(e) = self.sign_in_again(tab).await {
-            self.notice(format!("the login has expired. {}", e.message));
-            return Ok(());
+        match self.sign_in_again(tab).await {
+            Ok(()) => {}
+            // Some other form with a password in it.
+            Err(e) if e.code == Code::BadRequest => {
+                b.not_logins.lock().insert(here);
+            }
+            Err(e) => {
+                self.notice(format!("the login has expired. {}", e.message));
+                return Ok(());
+            }
         }
-        let here = self.with_tab(tab, |t| t.url.clone())?;
-        if here != wanted.as_str() {
+        if self.with_tab(tab, |t| t.url.clone())? != wanted.as_str() {
             self.navigate_tab(tab, wanted).await?;
+        }
+        // Still there although signed in: it is for something else.
+        let left = self.login_form(tab).await;
+        if left.is_ok_and(|f| matches!(f.stage, Stage::User | Stage::Both)) {
+            let here = page(&self.with_tab(tab, |t| t.url.clone())?);
+            b.not_logins.lock().insert(here);
         }
         Ok(())
     }
@@ -160,18 +211,8 @@ impl Session {
             .hint("use ask_user so that they sign in here, or ask them to store one in Airlock")
         })?;
         let account = &b.account().id;
-        b.attempts.begin(account, &login)?;
+        b.attempts.check(account, &login)?;
         b.hide_login(&login);
-
-        // Requests that belong to signing in need no question.
-        struct Signing<'a>(&'a Session);
-        impl Drop for Signing<'_> {
-            fn drop(&mut self) {
-                self.0.state.lock().consent.signing_in = false;
-            }
-        }
-        self.state.lock().consent.signing_in = true;
-        let _signing = Signing(self);
         let done = self.enter_login(tab, &login).await;
         if done
             .as_ref()
@@ -179,9 +220,11 @@ impl Session {
         {
             b.attempts.refused(account, &login);
         }
-        self.log(Event::SignedIn {
-            error: done.as_ref().err().map(|e| e.message.clone()),
-        });
+        if !matches!(&done, Err(e) if e.code == Code::BadRequest) {
+            self.log(Event::SignedIn {
+                error: done.as_ref().err().map(|e| e.message.clone()),
+            });
+        }
         done?;
         self.save_account(false).await?;
         self.notice("signed in again with the stored login");
@@ -191,14 +234,12 @@ impl Session {
     async fn enter_login(self: &Arc<Self>, tab: u32, login: &Login) -> Result<()> {
         let url = url::Url::parse(&login.url).map_err(|e| Error::bad(e.to_string()))?;
         let host = url.host_str().unwrap_or_default().to_string();
-        let mut form = self.login_form(tab).await?;
-        if form.stage == Stage::None || form.host != host {
-            self.navigate_tab(tab, &url).await?;
-            form = self.next_form(tab, None).await?;
-            if form.stage == Stage::None {
-                return Err(Error::bad("the site does not ask for a login")
-                    .hint("it is probably signed in already; navigate to the page you need"));
-            }
+        // Never what is open now, which the agent chose.
+        self.navigate_tab(tab, &url).await?;
+        let mut form = self.next_form(tab, None).await?;
+        if form.stage == Stage::None {
+            return Err(Error::bad("the site does not ask for a login")
+                .hint("it is probably signed in already, so navigate to the page you need; if not, ask the user to correct the address of the stored login"));
         }
         let mut seen: Vec<Stage> = Vec::new();
         loop {
@@ -224,29 +265,53 @@ impl Session {
                 )
                 .hint("use ask_user so that the user signs in here"));
             }
+            let frame = self.with_tab(tab, |t| t.main_frame.clone())?;
+            // Without a name before it, this confirms something else.
+            let alone = match stage {
+                _ if !seen.is_empty() => None,
+                Stage::Code => Some("Enter a one-time code, which is all the site asks for"),
+                Stage::Password => Some("Enter the stored password, which the site asks for again"),
+                _ => None,
+            };
+            // The site may have led somewhere else, to a page that only looks like it.
+            let more = match (alone, stage) {
+                (None, Stage::User | Stage::Both | Stage::Password) => {
+                    self.does_more(tab, &frame, &form).await?
+                }
+                _ => None,
+            };
+            let asked = alone
+                .map(|what| (Kind::Security, what))
+                .or(more.map(|k| (k, "Enter the stored login")));
+            if let Some((kind, what)) = asked {
+                let top = self.with_tab(tab, |t| t.url.clone())?;
+                let q = Question {
+                    action: what.into(),
+                    page: PageSays::default(),
+                    ..self.question(&top)
+                };
+                let key = format!("{stage:?} {top}");
+                self.consent(tab, kind, q, key, None).await?;
+            }
+            if seen.is_empty() {
+                let b = self.account.get().expect("checked");
+                b.attempts.begin(&b.account().id);
+            }
+            // Requests that belong to signing in need no question. Not while one waits
+            // for the user above, though.
+            let _signing = Signing::start(self, tab);
+            let posts = self.with_tab(tab, |t| t.posts)?;
             let last = match stage {
                 Stage::User | Stage::Both => {
-                    self.fill(tab, &url, form.user, &login.user, false).await?;
+                    self.fill(tab, &url, form.user, &login.user, "user").await?;
                     if stage == Stage::Both {
-                        self.fill(tab, &url, form.password, &login.password, true)
+                        self.fill(tab, &url, form.password, &login.password, "password")
                             .await?;
                     }
                     form.user
                 }
                 Stage::Password => {
-                    if !seen.contains(&Stage::User) {
-                        // Without a name before it, this confirms something else.
-                        let top = self.with_tab(tab, |t| t.url.clone())?;
-                        let q = Question {
-                            action: "Enter the stored password, which the site asks for again"
-                                .into(),
-                            page: PageSays::default(),
-                            ..self.question(&top)
-                        };
-                        let key = format!("password {top}");
-                        self.consent(tab, Kind::Security, q, key, None).await?;
-                    }
-                    self.fill(tab, &url, form.password, &login.password, true)
+                    self.fill(tab, &url, form.password, &login.password, "password")
                         .await?;
                     form.password
                 }
@@ -260,11 +325,11 @@ impl Session {
                     };
                     let code = Totp::parse(key)?.code().await;
                     match &form.code[..] {
-                        [one] => self.fill(tab, &url, *one, &code, true).await?,
+                        [one] => self.fill(tab, &url, *one, &code, "code").await?,
                         // One box for each digit.
                         many => {
                             for (n, c) in many.iter().zip(code.chars()) {
-                                self.fill(tab, &url, *n, &c.to_string(), true).await?;
+                                self.fill(tab, &url, *n, &c.to_string(), "code").await?;
                             }
                         }
                     }
@@ -278,8 +343,31 @@ impl Session {
                 }
             };
             seen.push(stage);
-            form = self.submit_login(tab, &form, last).await?;
+            form = self.submit_login(tab, &form, last, posts).await?;
         }
+    }
+
+    /// What sending the form does besides signing in, by the looks of its button.
+    async fn does_more(
+        self: &Arc<Self>,
+        tab: u32,
+        frame: &str,
+        form: &Form,
+    ) -> Result<Option<Kind>> {
+        let n = match form.button {
+            0 => form.password.max(form.user),
+            b => b,
+        };
+        let v = self.page_call(tab, frame, &format!("factsOf({n})")).await?;
+        let e = guard::Element {
+            facts: &v["facts"],
+            enter: form.button == 0,
+        };
+        // "Submit" and "Continue" say nothing.
+        Ok(
+            guard::element(&e, Guard::Sensitive)
+                .filter(|k| !matches!(k, Kind::Send | Kind::Change)),
+        )
     }
 
     async fn login_form(self: &Arc<Self>, tab: u32) -> Result<Form> {
@@ -312,12 +400,34 @@ impl Session {
         }
     }
 
-    async fn submit_login(self: &Arc<Self>, tab: u32, form: &Form, field: u32) -> Result<Form> {
+    /// `filled` is how many forms the page had sent before anything was entered.
+    async fn submit_login(
+        self: &Arc<Self>,
+        tab: u32,
+        form: &Form,
+        field: u32,
+        filled: u32,
+    ) -> Result<Form> {
+        let posts = |t: &mut crate::session::Tab| t.posts;
+        // Many pages send a code as soon as its last digit is there.
+        if form.stage == Stage::Code {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if self.with_tab(tab, posts)? != filled {
+                let f = self.next_form(tab, Some(form.stage)).await?;
+                if f.stage != form.stage {
+                    return Ok(f);
+                }
+            }
+        }
         let frame = self.with_tab(tab, |t| t.main_frame.clone())?;
         let sid = self.tab_sid(tab)?;
-        self.page_call(tab, &frame, &format!("focusOnly({field})"))
-            .await?;
-        let posts = |t: &mut crate::session::Tab| t.posts;
+        let focused = self
+            .page_call(tab, &frame, &format!("focusOnly({field})"))
+            .await;
+        if !focused.is_ok_and(|v| v["err"].is_null()) {
+            // It has moved on by itself. Enter would press something else there.
+            return self.next_form(tab, Some(form.stage)).await;
+        }
         let before = self.with_tab(tab, posts)?;
         self.watch(tab, false);
         self.press(tab, &sid, &Chord::parse("Enter")?).await?;
@@ -342,13 +452,13 @@ impl Session {
         url: &url::Url,
         n: u32,
         value: &str,
-        secret: bool,
+        kind: &str,
     ) -> Result<()> {
         let sites = self.pinned().map(|a| a.sites.clone()).unwrap_or_default();
         let place = json!({ "origin": url.origin().ascii_serialization(), "sites": sites });
         let frame = self.with_tab(tab, |t| t.main_frame.clone())?;
         self.watch(tab, false);
-        let call = format!("fillLogin({n}, {}, {secret}, {place})", json!(value));
+        let call = format!("fillLogin({n}, {}, {kind:?}, {place})", json!(value));
         let v = self.page_call(tab, &frame, &call).await?;
         match v["err"].as_str() {
             None => Ok(()),

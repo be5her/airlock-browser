@@ -24,7 +24,19 @@ function Seal({ of }: { of: Health }) {
 
 const who = (p: PastSession) => (p.account ? plain(p.account) + (p.copy ? " (read-only copy)" : "") : "No account");
 
-function Shot({ data, spot, alt }: { data: string; spot?: [number, number] | null; alt: string }) {
+function Shot({ load, spot, alt }: { load: () => Promise<string | null>; spot?: [number, number] | null; alt: string }) {
+  const [data, setData] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const first = useRef(load);
+  useEffect(() => {
+    let gone = false;
+    first.current().then((d) => gone || (d ? setData(d) : setFailed(true)), () => gone || setFailed(true));
+    return () => {
+      gone = true;
+    };
+  }, []);
+  if (failed) return <p className="error">The picture cannot be read.</p>;
+  if (!data) return <p className="empty">Loading the picture…</p>;
   return (
     <figure>
       <img src={`data:image/jpeg;base64,${data}`} alt={alt} />
@@ -34,7 +46,7 @@ function Shot({ data, spot, alt }: { data: string; spot?: [number, number] | nul
 }
 
 /** One line of the record. All words in it come from pages and agents. */
-function Line({ e }: { e: Entry | null }) {
+function Line({ e, picture }: { e: Entry | null; picture: () => Promise<string | null> }) {
   switch (e?.type) {
     case undefined:
       return <p className="error">This was changed since it was written, and cannot be read any more.</p>;
@@ -47,7 +59,7 @@ function Line({ e }: { e: Entry | null }) {
       return (
         <section>
           <h2>{e.failed ? "It did not work. The agent was told" : "The agent was shown"}</h2>
-          {e.image && <Shot data={e.image} alt="The page as the agent saw it" />}
+          {e.image != null && <Shot load={picture} alt="The page as the agent saw it" />}
           <pre className="shown" dir="auto" tabIndex={0}>{plain(e.text)}</pre>
         </section>
       );
@@ -68,7 +80,7 @@ function Line({ e }: { e: Entry | null }) {
           </dl>
           {e.files.map((f) => <p key={f} dir="ltr">{plain(f)}</p>)}
           {e.page.context && <p className="context" dir="auto">{plain(e.page.context)}</p>}
-          {e.picture && <Shot data={e.picture.data} spot={e.picture.spot} alt="The page when you were asked" />}
+          {e.picture && <Shot load={picture} spot={e.picture.spot} alt="The page when you were asked" />}
         </section>
       );
     case "answered":
@@ -138,7 +150,7 @@ function Replay({ p, back }: { p: PastSession; back: () => void }) {
         </ol>
         <article className="moment" key={n}>
           {now && <h1 dir="auto">{plain(now.title)}</h1>}
-          {now?.entries.map((e, i) => <Line key={i} e={e} />)}
+          {now?.entries.map((e, i) => <Line key={i} e={e} picture={() => api.pastPicture(p.name, now.first + i)} />)}
         </article>
       </div>
     </div>
@@ -165,9 +177,17 @@ export function HistoryPage({ o, refresh, wide }: { o: Overview; refresh: () => 
   const check = async () => {
     const found = await api.checkHistory();
     setBad(new Map(found));
+    // Checking may have noticed something about the list as well.
+    const now = await api.history();
+    setHistory(now);
     const altered = found.filter(([, h]) => h.state === "altered").length;
     if (altered) throw `${altered} ${altered === 1 ? "session was" : "sessions were"} changed since ${altered === 1 ? "it was" : "they were"} written.`;
-    return "Nothing was changed since it was written.";
+    if (now.trouble) throw "The list of sessions was changed from outside.";
+    const cut = found.filter(([, h]) => h.state === "cut-short").length;
+    return (
+      "Nothing was changed since it was written." +
+      (cut ? ` ${cut} ${cut === 1 ? "session" : "sessions"} ended without being closed, so the last steps may be missing.` : "")
+    );
   };
   const clear = async () => {
     await api.clearHistory();
@@ -186,7 +206,7 @@ export function HistoryPage({ o, refresh, wide }: { o: Overview; refresh: () => 
       {history?.trouble && (
         <p className="error" role="alert">
           The list of sessions was changed from outside{history.trouble.at && `, noticed ${since(history.trouble.at)}`}:{" "}
-          {history.trouble.what}. Sessions may be missing from it.
+          {history.trouble.what}. Sessions may be missing from it. This notice stays until you delete the history.
         </p>
       )}
       <Outcome of={task} />

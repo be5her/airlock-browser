@@ -7,8 +7,10 @@
 //! kept in `head`, along with what was once found to be wrong with it, so that writing
 //! on does not cover it up.
 //!
-//! What this cannot show: that the whole vault was put back to an older state, or
-//! deleted. A book whose process died has no end in the index, so records missing at
+//! The hash of the last line in the index is in the system's credential store as well.
+//! So an earlier copy of all the files does not pass for the present state.
+//!
+//! What this cannot show: that the whole vault was deleted. A book whose process died has no end in the index, so records missing at
 //! its end go unnoticed; it is reported as cut short. And whoever can use the vault's
 //! key can write whatever they like.
 
@@ -25,7 +27,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, Key, Result, cipher, create_private_dir, from_hex, lock_index, now, random_id,
+    Error, Key, KeyStore, Result, cipher, create_private_dir, from_hex, lock_index, now, random_id,
     remove_if_there, seal, to_hex, unseal, write_atomic,
 };
 
@@ -37,6 +39,7 @@ pub struct Journal {
     dir: PathBuf,
     id: String,
     cipher: XChaCha20Poly1305,
+    keys: Arc<dyn KeyStore>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -96,6 +99,8 @@ pub struct BookInfo {
     /// What it was started with.
     pub about: String,
     pub open: bool,
+    /// How many records it has, and the hash of the last one.
+    end: Option<(u64, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -143,23 +148,43 @@ struct Scan {
     altered: Option<String>,
     /// The last record is incomplete, as after a crash.
     torn: bool,
-    len: u64,
+    /// Length without what is torn.
+    whole: u64,
 }
 
 impl Journal {
     /// Opens the journal in `dir`. `key` must not be used for anything else.
-    pub(crate) fn open(dir: PathBuf, id: String, key: &Key) -> Arc<Self> {
+    pub(crate) fn open(dir: PathBuf, id: String, key: &Key, keys: Arc<dyn KeyStore>) -> Arc<Self> {
         Arc::new(Self {
             cipher: cipher(key),
             dir,
             id,
+            keys,
         })
+    }
+
+    fn pin_name(&self) -> String {
+        format!("{}-history", self.id)
+    }
+
+    /// The hash of the last line that was written to the index, or zeros.
+    fn pin(&self) -> Result<Option<Hash>> {
+        Ok(self.keys.load(&self.pin_name())?.map(|k| *k))
+    }
+
+    fn set_pin(&self, last: Hash) -> Result<()> {
+        self.keys.store(&self.pin_name(), &Zeroizing::new(last))
+    }
+
+    pub(crate) fn was_there(&self) -> Result<bool> {
+        Ok(self.pin()?.is_some())
     }
 
     /// Begins an empty journal. From then on it is an error if nothing is there.
     pub(crate) fn create(&self) -> Result<()> {
         create_private_dir(&self.dir)?;
-        self.write_head(&Head::default())
+        self.write_head(&Head::default())?;
+        self.set_pin([0; 32])
     }
 
     fn book_path(&self, name: &str) -> PathBuf {
@@ -189,10 +214,15 @@ impl Journal {
             hashes: Vec::new(),
             altered: None,
             torn: false,
-            len: raw.len() as u64,
+            whole: raw.len() as u64,
         };
         let mut rest = &raw[..];
         while !rest.is_empty() {
+            // After a power cut, a file can end in zeros.
+            if rest.iter().all(|b| *b == 0) {
+                s.torn = true;
+                break;
+            }
             let part = rest.split_first_chunk::<4>().and_then(|(len, r)| {
                 let len = u32::from_le_bytes(*len) as usize;
                 let (before, r) = r.split_first_chunk::<32>()?;
@@ -226,6 +256,7 @@ impl Journal {
             s.chain.count = n;
             rest = r;
         }
+        s.whole -= rest.len() as u64;
         Ok(s)
     }
 
@@ -250,9 +281,16 @@ impl Journal {
     }
 
     /// Reads the index and says what is wrong with it. An index that goes further than
-    /// its head is not: a crash in between leaves it like that.
+    /// its head and its pin is not: a crash in between leaves it like that.
     fn check_index(&self, head: Option<&Head>) -> Result<(Scan, Option<Trouble>)> {
         let s = self.scan(&self.dir.join("index"), "index")?;
+        let pinned = match self.pin()? {
+            None => Some("its mark in the credential store is gone".to_string()),
+            Some(p) if p != [0; 32] && !s.hashes.contains(&p) => {
+                Some("it was put back to an earlier state".to_string())
+            }
+            Some(_) => None,
+        };
         let what = match head {
             None => Some("its end marker was deleted or changed".to_string()),
             Some(h) => match &h.trouble {
@@ -266,26 +304,38 @@ impl Journal {
                             .is_some_and(|x| to_hex(x) == h.last),
                     };
                     let missing = || (!there).then(|| "its end is missing".to_string());
-                    s.altered.clone().or_else(missing)
+                    s.altered.clone().or(pinned).or_else(missing)
                 }
             },
         };
         Ok((s, what.map(|what| Trouble { at: None, what })))
     }
 
-    fn note(&self, line: &Line) -> Result<()> {
+    /// Nobody else reads or writes the index meanwhile.
+    fn lock(&self) -> Result<File> {
         // Its folder may be gone. That shows in the head.
         create_private_dir(&self.dir)?;
-        let _guard = lock_index(&self.dir)?;
+        lock_index(&self.dir)
+    }
+
+    fn note(&self, line: &Line) -> Result<()> {
+        self.note_with(&self.lock()?, line)
+    }
+
+    fn note_with(&self, _lock: &File, line: &Line) -> Result<()> {
         let path = self.dir.join("index");
         let len = fs::metadata(&path).map_or(0, |m| m.len());
         let head = self.head()?;
         // The head saves reading all of it, as long as it fits.
+        let pin = self.pin()?;
         let known = head.as_ref().filter(|h| h.len == len).and_then(|h| {
             let last = match h.count {
                 0 => [0; 32],
                 _ => from_hex(&h.last)?.try_into().ok()?,
             };
+            if pin != Some(last) {
+                return None;
+            }
             let name = "index".into();
             Some(Chain {
                 name,
@@ -302,16 +352,12 @@ impl Journal {
                     at: t.at.or(Some(now())),
                     ..t
                 });
-                let whole = if s.torn {
-                    self.whole_len(&path)?
-                } else {
-                    s.len
-                };
                 if s.torn {
                     // Left by a crash. What follows would be unreadable.
-                    OpenOptions::new().write(true).open(&path)?.set_len(whole)?;
+                    let f = OpenOptions::new().write(true).open(&path)?;
+                    f.set_len(s.whole)?;
                 }
-                (s.chain, whole)
+                (s.chain, s.whole)
             }
         };
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -323,26 +369,13 @@ impl Journal {
             last: to_hex(&chain.last),
             len,
             trouble,
-        })
-    }
-
-    /// Length of a file without an incomplete record at its end.
-    fn whole_len(&self, path: &Path) -> Result<u64> {
-        let raw = fs::read(path)?;
-        let mut at = 0;
-        while let Some(len) = raw.get(at..at + 4) {
-            let next = at + 36 + u32::from_le_bytes(len.try_into().expect("four")) as usize;
-            if next > raw.len() {
-                break;
-            }
-            at = next;
-        }
-        Ok(at as u64)
+        })?;
+        self.set_pin(chain.last)
     }
 
     /// Starts a book. `about` is what the list of books shows.
     pub fn start(self: &Arc<Self>, about: &str) -> Result<Book> {
-        create_private_dir(&self.dir)?;
+        let index = self.lock()?;
         let name = random_id();
         let lock = OpenOptions::new()
             .create(true)
@@ -354,23 +387,22 @@ impl Journal {
             .create_new(true)
             .append(true)
             .open(self.book_path(&name))?;
-        self.note(&Line::Started {
+        let started = Line::Started {
             book: name.clone(),
             at: now(),
             about: about.into(),
-        })?;
+        };
+        self.note_with(&index, &started)?;
         Ok(Book {
             chain: Chain::new(&name),
             journal: self.clone(),
             file,
             lock: Some(lock),
+            failed: false,
         })
     }
 
-    fn lines(&self) -> Result<(Vec<Line>, Option<Trouble>)> {
-        // Not while a line is being added.
-        create_private_dir(&self.dir)?;
-        let _guard = lock_index(&self.dir)?;
+    fn lines(&self, _lock: &File) -> Result<(Vec<Line>, Option<Trouble>)> {
         let (s, trouble) = self.check_index(self.head()?.as_ref())?;
         let lines = s.records.iter().flatten();
         let lines = lines.filter_map(|r| serde_json::from_slice(r).ok());
@@ -379,7 +411,11 @@ impl Journal {
 
     /// What there is, and whether the list of it can be trusted.
     pub fn books(&self) -> Result<Shelf> {
-        let (lines, trouble) = self.lines()?;
+        self.books_with(&self.lock()?)
+    }
+
+    fn books_with(&self, lock: &File) -> Result<Shelf> {
+        let (lines, trouble) = self.lines(lock)?;
         let mut shelf = Shelf {
             trouble,
             ..Default::default()
@@ -393,12 +429,14 @@ impl Journal {
                         at,
                         about,
                         open: true,
+                        end: None,
                     };
                     all.insert(book, b);
                 }
-                Line::Ended { book, .. } => {
+                Line::Ended { book, count, last } => {
                     if let Some(b) = all.get_mut(&book) {
                         b.open = false;
+                        b.end = Some((count, last));
                     }
                 }
                 Line::Dropped { books, at, by_age } => {
@@ -428,20 +466,14 @@ impl Journal {
 
     /// Reads a book and checks it against the index.
     pub fn read(&self, name: &str) -> Result<Reading> {
-        let (lines, _) = self.lines()?;
-        let mut started = false;
-        let mut end = None;
-        for l in lines {
-            match l {
-                Line::Started { book, .. } if book == name => started = true,
-                Line::Ended { book, count, last } if book == name => end = Some((count, last)),
-                _ => {}
-            }
-        }
-        if !started {
-            return Err(Error::NotFound(name.into()));
-        }
-        let open = end.is_none() && self.in_use(name);
+        let mut books = self.books()?.books.into_iter();
+        let b = books.find(|b| b.name == name);
+        self.read_book(&b.ok_or_else(|| Error::NotFound(name.into()))?)
+    }
+
+    /// The same for one that was just listed.
+    pub fn read_book(&self, b: &BookInfo) -> Result<Reading> {
+        let (name, end, open) = (&*b.name, &b.end, b.open);
         let path = self.book_path(name);
         let s = self.scan(&path, name)?;
         let missing = end
@@ -451,6 +483,9 @@ impl Journal {
             _ if !path.exists() => Health::Altered("its file was deleted".into()),
             Some(why) => Health::Altered(why),
             None if missing => Health::Altered("records at its end are missing".into()),
+            None if s.torn && end.is_some() => {
+                Health::Altered("something was added at its end".into())
+            }
             None if end.is_some() => Health::Whole,
             None if open => Health::Open,
             None => Health::CutShort,
@@ -461,29 +496,45 @@ impl Journal {
         })
     }
 
-    /// Deletes closed books: those older than `age`, or all of them.
+    /// Deletes closed books: those older than `age`, or all of them. The latter also
+    /// starts a new index, and with it settles what was wrong with the old one.
     pub fn delete(&self, age: Option<Duration>) -> Result<()> {
         let limit = age.map(|a| now().saturating_sub(a.as_secs()));
-        let old: HashSet<_> = self
-            .books()?
+        // Until the end, or a book that begins meanwhile would look like a leftover.
+        let lock = self.lock()?;
+        let shelf = self.books_with(&lock)?;
+        let (old, open): (Vec<_>, Vec<_>) = shelf
             .books
             .into_iter()
-            .filter(|b| !b.open && limit.is_none_or(|l| b.at < l))
-            .map(|b| b.name)
-            .collect();
-        if old.is_empty() {
+            .partition(|b| !b.open && limit.is_none_or(|l| b.at < l));
+        let old: HashSet<_> = old.into_iter().map(|b| b.name).collect();
+        if old.is_empty() && (age.is_some() || shelf.trouble.is_none()) {
             return Ok(());
         }
+        if age.is_none() {
+            remove_if_there(&self.dir.join("index"))?;
+            self.write_head(&Head::default())?;
+            self.set_pin([0; 32])?;
+            for b in open.iter().rev() {
+                let line = Line::Started {
+                    book: b.name.clone(),
+                    at: b.at,
+                    about: b.about.clone(),
+                };
+                self.note_with(&lock, &line)?;
+            }
+        }
         // Noted first: files that are gone without a note look like tampering.
-        self.note(&Line::Dropped {
+        let dropped = Line::Dropped {
             books: old.iter().cloned().collect(),
             at: now(),
             by_age: age.is_some(),
-        })?;
+        };
+        self.note_with(&lock, &dropped)?;
         // Also what an earlier attempt could not delete. But a list that was tampered
         // with is no reason to delete what it does not mention.
-        let shelf = self.books()?;
-        let sound = shelf.trouble.is_none();
+        let shelf = self.books_with(&lock)?;
+        let sound = age.is_none() || shelf.trouble.is_none();
         let kept: HashSet<_> = shelf.books.into_iter().map(|b| b.name).collect();
         for f in fs::read_dir(&self.dir)?.flatten() {
             let path = f.path();
@@ -504,24 +555,33 @@ pub struct Book {
     chain: Chain,
     file: File,
     lock: Option<File>,
+    /// Something could not be written, so it must not pass for complete.
+    failed: bool,
 }
 
 impl Book {
     pub fn add(&mut self, data: &[u8]) -> Result<()> {
-        self.journal
-            .append(&mut self.file, &mut self.chain, data)
-            .map(drop)
+        let done = self.journal.append(&mut self.file, &mut self.chain, data);
+        self.failed |= done.is_err();
+        done.map(drop)
+    }
+
+    /// Ends it as one that is not complete.
+    pub fn abandon(mut self) {
+        self.failed = true;
     }
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
         let _ = self.file.sync_data();
-        let _ = self.journal.note(&Line::Ended {
-            book: self.chain.name.clone(),
-            count: self.chain.count,
-            last: to_hex(&self.chain.last),
-        });
+        if !self.failed {
+            let _ = self.journal.note(&Line::Ended {
+                book: self.chain.name.clone(),
+                count: self.chain.count,
+                last: to_hex(&self.chain.last),
+            });
+        }
         self.lock.take();
         let lock = self.journal.dir.join(format!("{}.lock", self.chain.name));
         let _ = remove_if_there(&lock);
@@ -532,7 +592,7 @@ impl Drop for Book {
 mod tests {
     use super::*;
     use crate::Vault;
-    use crate::tests::MemoryKeys;
+    use crate::tests::memory_keys;
 
     fn texts(r: &Reading) -> Vec<Option<String>> {
         let text = |r: &Option<Zeroizing<Vec<u8>>>| {
@@ -543,7 +603,7 @@ mod tests {
 
     #[test]
     fn changes_to_a_journal_show() {
-        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let (dir, keys) = (tempfile::tempdir().unwrap(), memory_keys());
         let vault = || Vault::open(dir.path(), &keys, None).unwrap();
         let open = || vault().journal().unwrap();
         let j = open();
@@ -597,6 +657,7 @@ mod tests {
         altered(&[&good[..size], &good[2 * size..]].concat());
         altered(&good[..3 * size]);
         altered(&good[..3 * size + 10]);
+        altered(&[&good[..], &[200, 0, 0, 0, 1]].concat());
         altered(&[&good[size..2 * size], &good[..size], &good[2 * size..]].concat());
         altered(&fs::read(j.book_path(&nb)).unwrap());
         altered(&[]);
@@ -608,7 +669,7 @@ mod tests {
         // The same goes for the list of books.
         let index = dir.join("index");
         let good = fs::read(&index).unwrap();
-        let cut = open().whole_len(&index).unwrap() as usize;
+        let cut = open().scan(&index, "index").unwrap().whole as usize;
         assert_eq!(cut, good.len());
         let first = 36 + u32::from_le_bytes(good[..4].try_into().unwrap()) as usize;
         for raw in [&good[..first], &good[first..], &[]] {
@@ -627,9 +688,22 @@ mod tests {
         let mut f = OpenOptions::new().append(true).open(&index).unwrap();
         f.write_all(&[200, 0, 0, 0, 1]).unwrap();
         assert_eq!(open().read(&nc).unwrap().health, Health::CutShort);
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(j.book_path(&nc))
+            .unwrap();
+        f.write_all(&[0; 500]).unwrap();
+        assert_eq!(open().read(&nc).unwrap().health, Health::CutShort);
         drop(open().start("fourth").unwrap());
         let (books, trouble) = shelf();
         assert!(trouble.is_none() && books.len() == 4, "{trouble:?}");
+
+        // One that could not be written to the end does not pass for complete.
+        let mut d = j.start("full disk").unwrap();
+        d.add(b"x").unwrap();
+        let nd = d.chain.name.clone();
+        d.abandon();
+        assert_eq!(j.read(&nd).unwrap().health, Health::CutShort);
 
         // Old ones go, and that is no damage.
         std::thread::sleep(Duration::from_millis(2100));
@@ -637,6 +711,7 @@ mod tests {
         j.delete(Some(Duration::from_secs(1))).unwrap();
         let (books, trouble) = shelf();
         assert!(trouble.is_none() && books.len() == 1 && books[0].about == "fifth");
+        assert!(matches!(j.read(&na), Err(Error::NotFound(_))));
         assert!(!path.exists() && j.books().unwrap().cleared.is_none());
         drop(j.start("sixth").unwrap());
         j.delete(None).unwrap();

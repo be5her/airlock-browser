@@ -4,7 +4,8 @@
 //! with. It is written by a thread of its own, so that no step waits for the disk.
 //! What the user does themselves is not in it, only that they took over.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,6 +29,10 @@ use crate::tools::ToolOutput;
 
 /// Longer texts are cut. An agent sees at most a little less by default.
 const MAX_TEXT: usize = 20_000;
+/// What may wait for a slow disk, in bytes. Beyond that the record ends.
+const MAX_WAITING: usize = 64 << 20;
+/// Elements whose names are remembered. Their refs are never used twice.
+const MAX_ELEMENTS: usize = 50_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
@@ -146,8 +151,9 @@ pub struct Record {
 pub(crate) struct Log {
     tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
-    /// What the agent was shown last, to tell what a ref stands for.
-    shown: Mutex<VecDeque<String>>,
+    waiting: Arc<AtomicUsize>,
+    /// Elements as the agent was shown them, by ref.
+    elements: Mutex<HashMap<String, String>>,
 }
 
 impl Log {
@@ -159,6 +165,8 @@ impl Log {
     ) -> Self {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let about = serde_json::to_string(about).expect("serialisable");
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let left = waiting.clone();
         let writer = std::thread::spawn(move || {
             let write = || {
                 let journal = journal()?;
@@ -167,7 +175,13 @@ impl Log {
                     let _ = journal.delete(Some(k));
                 }
                 for e in &rx {
+                    // Empty: there was more than could be kept.
+                    if e.is_empty() {
+                        book.abandon();
+                        return Err(std::io::Error::other("the disk is too slow").into());
+                    }
                     book.add(&e)?;
+                    left.fetch_sub(e.len(), Ordering::Relaxed);
                 }
                 Ok::<_, airlock_vault::Error>(())
             };
@@ -178,42 +192,68 @@ impl Log {
         Self {
             tx: Mutex::new(Some(tx)),
             writer: Mutex::new(Some(writer)),
-            shown: Mutex::default(),
+            waiting,
+            elements: Mutex::default(),
         }
     }
 
     fn add(&self, event: Event) {
         let at = SystemTime::now().duration_since(UNIX_EPOCH);
         let at = at.map_or(0, |d| d.as_millis() as u64);
-        if let Some(tx) = &*self.tx.lock() {
-            let raw = serde_json::to_vec(&Entry { at, event }).expect("serialisable");
-            let _ = tx.send(raw);
-        }
-    }
-
-    fn show(&self, text: &str) {
-        let mut shown = self.shown.lock();
-        shown.push_front(text.to_string());
-        shown.truncate(8);
-    }
-
-    /// The element as the agent saw it, such as `[kqx12 button "Save"]`.
-    fn element(&self, r: &str) -> String {
-        let start = format!("[{r} ");
-        for t in self.shown.lock().iter() {
-            if let Some(at) = t.find(&start) {
-                let line = t[at..].lines().next().unwrap_or_default();
-                let end = line.find(']').map_or(line.len(), |e| e + 1);
-                return clip(&line[..end], 120);
+        let mut slot = self.tx.lock();
+        if let Some(tx) = &*slot {
+            let mut raw = serde_json::to_vec(&Entry { at, event }).expect("serialisable");
+            let full = self.waiting.fetch_add(raw.len(), Ordering::Relaxed) > MAX_WAITING;
+            if full {
+                raw.clear();
+            }
+            if tx.send(raw).is_err() || full {
+                *slot = None;
             }
         }
-        format!("[{r}]")
+    }
+
+    /// Remembers the elements in what the agent is shown, such as `[kqx12 button "Save"]`.
+    fn show(&self, text: &str) {
+        let mut all = self.elements.lock();
+        for line in text.lines() {
+            for (at, _) in line.match_indices('[') {
+                let token = &line[at..];
+                let Some((r, rest)) = token[1..].split_once(' ') else {
+                    continue;
+                };
+                let letters = r.trim_end_matches(|c: char| c.is_ascii_digit());
+                let is_ref = letters.len() < r.len()
+                    && !letters.is_empty()
+                    && letters.bytes().all(|b| b.is_ascii_lowercase());
+                if is_ref && r.len() < 16 {
+                    if all.len() >= MAX_ELEMENTS {
+                        all.clear();
+                    }
+                    // Names are in quotes and may have a bracket in them.
+                    let quoted = rest.find("\"]").map(|e| e + 1);
+                    let end = quoted.or_else(|| rest.find(']')).unwrap_or(rest.len());
+                    let name = format!("[{r} {}]", clip(&rest[..end], 160));
+                    all.insert(r.to_string(), name);
+                }
+            }
+        }
     }
 
     /// A step in words.
     fn describe(&self, s: &Step) -> String {
         let mut out = s.action.replace('_', " ");
-        let el = s.target.as_deref().map(|r| self.element(r));
+        let known = s
+            .target
+            .as_deref()
+            .map(|r| (r, self.elements.lock().get(r).cloned()));
+        // What was typed is only told where it is known not to be a secret.
+        let secret = match &known {
+            Some((_, Some(name))) => wants_secret(name),
+            Some((_, None)) => true,
+            None => false,
+        };
+        let el = known.map(|(r, name)| name.unwrap_or_else(|| format!("[{r}]")));
         let mut add = |t: String| {
             out.push(' ');
             out.push_str(&t);
@@ -222,11 +262,7 @@ impl Log {
             add(redact::url(u));
         }
         if let Some(t) = &s.text {
-            let into = el.as_deref().unwrap_or_default().to_lowercase();
-            let secret = [
-                "passw", "passcode", "code", "card", "cvc", "cvv", "secret", "pin",
-            ];
-            add(match secret.iter().any(|w| into.contains(w)) {
+            add(match secret || redact::looks_like_token(t.trim()) {
                 true => HIDDEN.into(),
                 false => format!("{:?}", clip(t, 2000)),
             });
@@ -275,19 +311,38 @@ impl Log {
         self.tx.lock().take();
         let writer = self.writer.lock().take();
         if let Some(w) = writer {
-            let _ = tokio::task::spawn_blocking(move || w.join()).await;
+            let done = tokio::task::spawn_blocking(move || w.join());
+            // The account must not stay in use because the disk hangs.
+            let _ = tokio::time::timeout(Duration::from_secs(10), done).await;
         }
     }
 }
 
-/// Hides secrets in everything but pictures.
+/// Whether an element is one that takes a secret, by its role and name.
+fn wants_secret(name: &str) -> bool {
+    // Without its ref.
+    let name = name.split_once(' ').map_or(name, |(_, n)| n);
+    let words = || name.split(|c: char| !c.is_alphanumeric());
+    redact::is_secret_name(name)
+        || words().any(redact::is_secret_name)
+        || ["card", "code", "passphrase"]
+            .iter()
+            .any(|w| name.to_lowercase().contains(w))
+}
+
+/// Hides secrets in everything but pictures and our own words.
 fn scrub_all(v: &mut Value, scrub: &impl Fn(String) -> String) {
     match v {
         Value::String(s) => *s = scrub(std::mem::take(s)),
         Value::Array(a) => a.iter_mut().for_each(|v| scrub_all(v, scrub)),
         Value::Object(o) => o
             .iter_mut()
-            .filter(|(k, _)| !matches!(k.as_str(), "picture" | "image" | "type" | "kind"))
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "picture" | "image" | "type" | "kind" | "outcome" | "id"
+                )
+            })
             .for_each(|(_, v)| scrub_all(v, scrub)),
         _ => {}
     }
@@ -297,9 +352,10 @@ impl Session {
     pub(crate) fn log(&self, event: Event) {
         let Some(log) = self.log.get() else { return };
         let mut v = serde_json::to_value(event).expect("serialisable");
-        scrub_all(&mut v, &|s| self.scrub(s));
-        if let Ok(event) = serde_json::from_value(v) {
-            log.add(event);
+        scrub_all(&mut v, &|s| self.scrub_all(s));
+        match serde_json::from_value(v) {
+            Ok(event) => log.add(event),
+            Err(e) => tracing::error!("something is missing from the history: {e}"),
         }
     }
 
@@ -320,7 +376,8 @@ impl Session {
         }
         .to_string();
         if let Some(r) = &o.target {
-            what += &format!(" {}", log.element(r));
+            let name = log.elements.lock().get(r).cloned();
+            what += &format!(" {}", name.unwrap_or_else(|| format!("[{r}]")));
         }
         if let Some(n) = o.id {
             what += &format!(" #{n}");
@@ -413,6 +470,34 @@ impl Session {
     }
 }
 
+impl Record {
+    /// Takes the pictures out, which are most of it. What is left of one is empty.
+    pub fn without_pictures(mut self) -> Self {
+        for e in self.entries.iter_mut().flatten() {
+            if let Some(p) = e.event.picture_mut() {
+                p.clear();
+            }
+        }
+        self
+    }
+
+    /// The picture of one entry, base64.
+    pub fn picture(mut self, entry: usize) -> Option<String> {
+        let e = self.entries.get_mut(entry)?.as_mut()?;
+        e.event.picture_mut().map(std::mem::take)
+    }
+}
+
+impl Event {
+    fn picture_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::Saw { image, .. } => image.as_mut(),
+            Self::Asked { picture, .. } => picture.as_mut().map(|p| &mut p.data),
+            _ => None,
+        }
+    }
+}
+
 impl Engine {
     /// Starts the record of a session, unless there is to be none.
     pub(crate) async fn start_log(self: &Arc<Self>, s: &Session, about: About) {
@@ -447,7 +532,7 @@ impl Engine {
             return Ok(None);
         }
         let v = self.vault().await?;
-        blocking(move || v.journal()).await.map(Some)
+        blocking(move || v.existing_journal()).await
     }
 
     /// Past and running sessions of agents.
@@ -503,10 +588,14 @@ impl Engine {
         blocking(move || {
             let mut bad = Vec::new();
             for b in j.books()?.books {
+                let health = j.read_book(&b)?.health;
+                if matches!(health, Health::Whole | Health::Open) {
+                    continue;
+                }
+                // Or it was closed or deleted meanwhile.
                 match j.read(&b.name) {
                     Ok(r) if matches!(r.health, Health::Whole | Health::Open) => {}
                     Ok(r) => bad.push((b.name, r.health)),
-                    // Deleted meanwhile.
                     Err(airlock_vault::Error::NotFound(_)) => {}
                     Err(e) => return Err(e),
                 }
@@ -522,5 +611,75 @@ impl Engine {
             Some(j) => blocking(move || j.delete(None)).await,
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log() -> Log {
+        Log::start(
+            || Err(airlock_vault::Error::Locked),
+            &About::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn steps_are_told_without_what_is_secret() {
+        let log = log();
+        log.show(
+            "[ab1 textbox \"To\"] [ab2 textbox \"API Key\"]\n[ab3 textbox \"Card number\"] [ab4 button \"Go [now]\"] [ab5 password \"Kennwort\"]",
+        );
+        // However long ago it was shown.
+        for i in 0..50 {
+            log.show(&format!("[cd{i} link \"x\"]"));
+        }
+        let step = |action: &str, r: &str, text: Option<&str>| {
+            log.describe(&Step {
+                action: action.into(),
+                target: Some(r.into()),
+                text: text.map(Into::into),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            step("type", "ab1", Some("ada")),
+            "type \"ada\" into [ab1 textbox \"To\"]"
+        );
+        assert_eq!(
+            step("click", "ab4", None),
+            "click [ab4 button \"Go [now]\"]"
+        );
+        let token = "sk_live_51Hx8Kq2eZvKYlo2C9fW3";
+        for (r, t) in [
+            ("ab2", "short"),
+            ("ab3", "4111222233334444"),
+            ("ab5", "hunter2"),
+            ("zz9", "unknown"),
+            ("ab1", token),
+        ] {
+            let told = step("type", r, Some(t));
+            assert!(told.contains(HIDDEN) && !told.contains(t), "{told}");
+        }
+    }
+
+    #[test]
+    fn a_password_that_is_one_of_our_words_hides_nothing_of_ours() {
+        let e = Event::Answered {
+            id: "allowed".into(),
+            kind: Some(Kind::Delete),
+            outcome: Outcome::Allowed,
+            lasting: true,
+        };
+        let mut v = serde_json::to_value(e).unwrap();
+        scrub_all(&mut v, &|s| {
+            s.replace("allowed", HIDDEN).replace("delete", HIDDEN)
+        });
+        assert!(matches!(
+            serde_json::from_value(v),
+            Ok(Event::Answered { lasting: true, .. })
+        ));
     }
 }

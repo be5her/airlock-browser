@@ -24,8 +24,8 @@ function StoredLogin({ a, task, close }: { a: Account; task: Task; close: () => 
   return (
     <form className="stored" onSubmit={save}>
       <p className="fine">
-        When the site signs the account out, Airlock enters this by itself, on this address only.
-        Agents never see it.
+        When the site signs the account out, Airlock opens this page and enters it there, and on no
+        page that an agent chose. Agents never see it.
       </p>
       <label>
         Page that asks for the login

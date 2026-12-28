@@ -114,20 +114,33 @@ and then refuses the old one may end the login when a copy uses it.
 
 The user can store a name, a password and an authenticator key for an account. They are
 sealed in a file of their own. When a page the agent opens turns out to be the sign-in page,
-Airlock fills it in and goes on to where the agent wanted to go. The agent can also ask for
-that with the action `sign_in`. It learns whether it worked.
+Airlock goes to the address the user stored, signs in there, and goes on to where the agent
+wanted to go. The agent can also ask for that with the action `sign_in`. It learns whether
+it worked.
 
-- The password goes only into a password field, in the top document, on exactly the host the
-  user named, over https, in a form that is sent to one of the account's sites. The script
+- **Never on a page the agent chose.** A form that is open already is not filled in, however
+  much it looks like a sign-in. It could be one that creates an access token or turns off
+  the second factor.
+- The password goes only into a password field, in the top document, on exactly the origin the
+  user named, over https, in a form that is sent to one of the account's sites. Every button
+  of the form has to do so too, and none may send it to another window or frame. The script
   that checks this is the one that fills it in, so nothing can change in between.
-- A login that the site refused is not tried again until the user changes it, and there are
+- If the button of the form there says that it does something else, such as adding a key,
+  the user is asked.
+- While the login is being entered, a request to any other site that contains it is stopped.
+- A login that the site refused is not tried again until the user stores it again, and there are
   at most five sign-ins an hour, so that no account gets locked.
-- A page that wants the password alone, as sites do before something serious, is a question
-  to the user.
-- Requests that belong to signing in are not asked about, except payments, deletions and
-  messages.
+- A page that wants the password or a code alone, as sites do before something serious, is a
+  question to the user.
+- Requests of that tab that belong to signing in are not asked about, except payments,
+  deletions, messages and giving access. An account that agents may only read is still
+  signed in again, since the login is the user's own.
+- The sites of an account cannot be changed so that the stored login's address is left out.
 - The password and the key are masked in everything the agent sees from the start of the
-  session, and appear in no log.
+  session, and appear in no log. If the agent writes the password by itself, masking it
+  would confirm the guess. It is shown as the agent wrote it then, and the history says so.
+- What was refused is remembered until Airlock ends, so a client that starts
+  `airlock mcp --standalone` again and again tries a wrong password each time.
 
 It works for forms with a name, a password and a code, on one page or several. Passkeys,
 codes by message and captchas are left to the user (`ask_user`).
@@ -195,12 +208,14 @@ For accounts where that matters, use a stricter mode, or do that part yourself.
 
 Each session of an agent has a record: every step, what the agent was told or shown, every
 question with its picture and its answer, every changing request to the account's sites and
-why it was let through or stopped, when the user took over, and when a stored login was used. What the user
-does themselves is not in it. Steps name elements as the agent saw them, since refs mean
-nothing later. The app plays a record back step by step. It does not repeat anything.
+why it was let through or stopped, when the user took over, and when a stored login was
+used. What the user does themselves is not in it. Steps name elements as the agent saw
+them, since refs mean nothing later. The app plays a record back step by step. It does not
+repeat anything.
 
 A thread per session writes it, so no step waits for the disk. Secrets are masked before
-anything is written, and text typed into fields that look like they take one is left out.
+anything is written. Text typed into fields that look like they take one is left out, and
+so is text that looks like a token or went into an element the agent was never shown.
 
 **Tampering shows.** Records are sealed with a key that is derived from the vault's, so the
 passphrase protects them too. Each is bound to its session, its number and the hash of the
@@ -211,12 +226,16 @@ a session or everything. Damage to the index stays noted after it is written on.
 crash the last records of a session may be missing, which is indistinguishable from somebody
 removing them; it is shown as not properly closed.
 
-It does not show that the *whole* vault was put back to an earlier copy, and it is no proof
-against somebody who can use the vault's key: such a program can write a false record. While
-a vault with a passphrase is locked, new sessions without an account leave no record; those
+The hash of the last line of the index is also kept in the system's credential store, so
+putting all files back to an earlier copy shows as well. Restoring a backup yourself does
+too; deleting the history in the app settles it.
+
+It is no proof against somebody who can use the vault's key: such a program can write a
+false record. While a vault with a passphrase is locked, new sessions without an account leave no record; those
 that were open before go on being recorded.
 
-If the record cannot be written, for example because the disk is full, agents go on.
+If the record cannot be written, because the disk is full or far too slow, agents go on.
+The record ends there and says that it is not complete.
 
 ## The app and its agents
 

@@ -79,7 +79,8 @@ on that account's sites only, and never sees the password, cookies or tokens. Wi
 `read_only: true` it gets a copy that cannot change anything, as many at once as it likes.
 
 If you store the password (and the key of the authenticator app), Airlock signs the account
-in again when the site has signed it out. The agent is told that it happened, no more.
+in again when the site has signed it out. It opens the address you gave for that and enters
+the login there, never on a page an agent chose. The agent is told that it happened, no more.
 
 ## History
 

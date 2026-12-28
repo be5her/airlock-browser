@@ -130,7 +130,7 @@ impl From<airlock_vault::Error> for Error {
         let code = match &e {
             V::NotFound(_) => Code::AccountNotFound,
             V::InUse(_) => Code::AccountInUse,
-            V::Exists(_) | V::BadAlias(_) | V::BadSite(..) => Code::BadRequest,
+            V::Exists(_) | V::BadAlias(_) | V::BadSite(..) | V::SiteNeeded(..) => Code::BadRequest,
             V::Locked => Code::VaultLocked,
             V::WrongPassphrase | V::ShortPassphrase => Code::BadRequest,
             _ => Code::VaultUnavailable,

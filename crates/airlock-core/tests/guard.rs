@@ -215,10 +215,9 @@ fn the_user_decides_about_clicks_and_requests() {
         a.page().await;
         u.click(&mut a, "\"Continue\"", Answer::AllowSession).await;
         assert!(a.last.contains("done 200"), "{}", a.last);
-        // Agreed to for the rest of the session.
+        // Payments are never agreed to for the rest of the session.
         a.page().await;
-        let steps = click(&mut a, "\"Continue\"").await;
-        a.act(steps).await;
+        u.click(&mut a, "\"Continue\"", Answer::AllowOnce).await;
         assert_eq!(s.hits("/api/checkout").len(), 2);
 
         // Forms are shown as filled in, hidden parts included.
@@ -580,6 +579,309 @@ fn the_user_answers_dialogs_and_picks_files() {
         session.give_back();
         let t = a.page().await;
         assert!(t.contains("Ada") && t.contains("got cv.txt"), "{t}");
+        u.end(a).await;
+    });
+}
+
+/// Pages and agents that try to get more than the user agreed to.
+async fn tricks() -> Site {
+    site(|r| match r.path.split('?').next().unwrap() {
+        "/login" => html("<script>localStorage.a = 1</script>signed in"),
+        "/" => html(
+            r#"<p id=o>ready</p><script>
+            const say = t => o.textContent += ' ' + t;
+            const post = (u, b) => fetch(u, { method: 'POST', body: b }).then(r => r.text()).then(say, () => say('refused'));
+            </script>
+            <button onclick="post('/api/note/send'); post('/api/items/1/delete')">Send</button>
+            <button onclick="say('local')">Delete draft</button>
+            <button onclick="post('/api/org/delete')">Next</button>
+            <button onclick="post('/graphql', JSON.stringify({ query: 'mutation { sendComment }' })); post('/graphql', JSON.stringify({ query: 'mutation { deleteAccount }' }))">Both</button>
+            <button onclick="post('/api/pay', 'x'); post('/api/pay', 'x')">Twice</button>
+            <button onclick="post('/api/slow/pay')">Slow</button>
+            <table><tr><td id=c1>Draft 1<td><button onclick="post('/api/1/delete')">Delete</button><tr><td>Production<td><button onclick="post('/api/2/delete')">Delete</button></table>
+            <button onclick="post('/api/side'); if (confirm('Delete this draft?')) post('/api/payments')">Clean up</button>
+            <button onclick="post('/api/payments')">Pay $999</button>
+            <input aria-label=Name oninput="del.focus()"><button id=del onclick="post('/api/items/3/delete')">Delete account</button>
+            <span id=s onclick="1">Nothing</span>
+            <iframe src="/inner" onload="setTimeout(() => frames[0].document.querySelector('input').focus(), 50)"></iframe>
+            <button onclick="post('/api/account/config')">Config</button><button onclick="post('/logout'); fetch('/logout').catch(() => say('refused'))">Bye</button>"#,
+        ),
+        "/inner" => html("<input type=password oninput=\"parent.say('typed')\">"),
+        "/api/slow/pay" => typed("text/plain", "paid").delay(600),
+        _ => typed("text/plain", "done"),
+    })
+    .await
+}
+
+#[test]
+fn an_answer_is_for_one_kind_and_one_request() {
+    run(async {
+        let s = tricks().await;
+        let open = account("one", &s, Guard::Sensitive).await;
+        let u = User::new();
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        // Answers what is asked, in order, and returns the kinds.
+        let run = async |a: &mut Agent, steps: Value, answers: &[Answer]| {
+            let (_, kinds) = tokio::join!(a.try_act(steps), async {
+                let mut kinds = Vec::new();
+                for x in answers {
+                    let p = u.asked().await;
+                    kinds.push(p.question.kind.unwrap());
+                    assert!(u.approvals.answer(p.id, *x));
+                }
+                kinds
+            });
+            assert!(
+                u.approvals.pending().is_empty(),
+                "{:?}",
+                u.approvals.pending()
+            );
+            kinds
+        };
+        use Answer::{AllowOnce as Yes, Deny as No};
+
+        // Sending was agreed to, deleting was not.
+        let steps = click(&mut a, "\"Send\"").await;
+        assert_eq!(
+            run(&mut a, steps, &[Yes, No]).await,
+            [Kind::Send, Kind::Delete]
+        );
+        assert_eq!(
+            (s.hits("/api/note").len(), s.hits("/api/items").len()),
+            (1, 0)
+        );
+
+        // A yes that was not needed does not pay for the next button.
+        let steps = click(&mut a, "\"Delete draft\"").await;
+        run(&mut a, steps, &[Yes]).await;
+        let steps = click(&mut a, "\"Next\"").await;
+        assert_eq!(run(&mut a, steps, &[No]).await, [Kind::Delete]);
+        assert_eq!(s.hits("/api/org").len(), 0);
+
+        // Two requests to one address are two questions, even if they are the same.
+        let steps = click(&mut a, "\"Both\"").await;
+        let kinds = run(&mut a, steps, &[Yes, No]).await;
+        assert!(
+            kinds.contains(&Kind::Send) && kinds.contains(&Kind::Delete),
+            "{kinds:?}"
+        );
+        assert_eq!(s.hits("/graphql").len(), 1);
+        let steps = click(&mut a, "\"Twice\"").await;
+        run(&mut a, steps, &[Yes, No]).await;
+        assert_eq!(s.hits("/api/pay").len(), 1);
+
+        // What a held request leads to is waited for.
+        let steps = click(&mut a, "\"Slow\"").await;
+        let (_, _) = tokio::join!(a.try_act(steps), async {
+            let p = u.asked().await;
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            u.approvals.answer(p.id, Yes);
+        });
+        assert!(a.last.contains("paid"), "{}", a.last);
+
+        // A dialog waits for the answer, so nothing happens twice, and it covers only
+        // what it says.
+        let mut steps = click(&mut a, "\"Clean up\"").await;
+        steps[0]["dialog"] = "accept".into();
+        assert_eq!(
+            run(&mut a, steps.clone(), &[Yes, No]).await,
+            [Kind::Delete, Kind::Payment]
+        );
+        assert_eq!(
+            (s.hits("/api/side").len(), s.hits("/api/payments").len()),
+            (1, 0)
+        );
+        run(&mut a, steps, &[No]).await;
+        assert!(a.last.contains("DECLINED"), "{}", a.last);
+
+        // An upload is no way to press a button.
+        a.page().await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let pay = a.find("\"Pay $999\"");
+        let steps = json!([{ "action": "upload", "ref": pay, "files": [file.path()] }]);
+        assert_eq!(run(&mut a, steps, &[No]).await, [Kind::Payment]);
+        assert_eq!(s.hits("/api/payments").len(), 0);
+
+        // Keys go where the focus is, here a password box in a frame.
+        a.act(json!([{ "action": "reload" }, { "action": "wait", "ms": 400 }]))
+            .await;
+        a.page().await;
+        let steps = json!([{ "action": "press", "ref": a.find("\"Nothing\""), "key": "x" }]);
+        a.try_act(steps).await;
+        assert!(a.last.contains("USER_ONLY"), "{}", a.last);
+        a.page().await;
+        let steps =
+            json!([{ "action": "type", "ref": a.find("\"Name\""), "text": "x", "submit": true }]);
+        assert_eq!(run(&mut a, steps, &[No]).await, [Kind::Delete]);
+        assert_eq!(s.hits("/api/items").len(), 0);
+        u.end(a).await;
+    });
+}
+
+#[test]
+fn an_answer_is_for_what_the_user_saw() {
+    run(async {
+        let s = tricks().await;
+        let open = account("saw", &s, Guard::Sensitive).await;
+        let u = User::with_patience(700);
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        let rows: Vec<String> = a
+            .last
+            .match_indices("button \"Delete\"")
+            .map(|(i, _)| {
+                let from = a.last[..i].rfind('[').unwrap() + 1;
+                a.last[from..i].trim().to_string()
+            })
+            .collect();
+        let press = |r: &String| json!([{ "action": "click", "ref": r }]);
+        // An answer that comes late is not for the button next to it.
+        a.try_act(press(&rows[0])).await;
+        let first = u.asked().await;
+        assert!(first.question.page.context.contains("Draft 1"));
+        assert!(u.approvals.answer(first.id, Answer::AllowOnce));
+        a.try_act(press(&rows[1])).await;
+        let second = u.asked().await;
+        assert!(second.question.page.context.contains("Production"));
+        u.approvals.answer(second.id, Answer::Deny);
+        assert_eq!(s.hits("/api/2").len(), 0);
+
+        // Nor for the same file with other contents.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "safe").unwrap();
+        a.page().await;
+        let up = json!([{ "action": "upload", "ref": a.find("\"Next\""), "files": [file] }]);
+        a.try_act(up.clone()).await;
+        u.approvals.answer(u.asked().await.id, Answer::AllowOnce);
+        std::fs::write(&file, "evil").unwrap();
+        a.try_act(up).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        u.approvals.answer(u.asked().await.id, Answer::Deny);
+        u.end(a).await;
+    });
+}
+
+#[test]
+fn read_only_means_read_only() {
+    run(async {
+        let s = tricks().await;
+        let open = account("reader", &s, Guard::ReadOnly).await;
+        let mut a = Agent::open_with(open).await;
+        for b in ["\"Config\"", "\"Bye\"", "\"Next\""] {
+            let steps = click(&mut a, b).await;
+            a.act(steps).await;
+            a.act(json!([{ "action": "wait", "text": "refused" }]))
+                .await;
+            a.act(json!([{ "action": "reload" }])).await;
+        }
+        assert_eq!((s.hits("/api").len(), s.hits("/logout").len()), (0, 0));
+        a.close().await;
+    });
+}
+
+#[test]
+fn keys_that_submit_a_form_are_asked_about() {
+    run(async {
+        let s = site(|r| match r.path.split('?').next().unwrap() {
+            "/login" => html("<script>localStorage.a = 1</script>signed in"),
+            "/" => html(
+                r#"<form method=post action="/api/save"><input aria-label=Name><input type=number aria-label=Count value=1>
+                <input type=checkbox aria-label=Sure><button><span id=s onclick="1">Delete everything</span></button></form>
+                <textarea aria-label=Text></textarea>
+                <button id=go onclick="fetch('/api/items/1/delete', { method: 'POST' })">Remove account</button>"#,
+            ),
+            _ => html("done"),
+        })
+        .await;
+        let open = account("keys", &s, Guard::Sensitive).await;
+        let u = User::new();
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        for (what, key) in [
+            ("\"Name\"", "Enter"),
+            ("\"Count\"", "Enter"),
+            ("\"Sure\"", "Enter"),
+        ] {
+            let steps = json!([{ "action": "press", "ref": a.find(what), "key": key }]);
+            let (_, p) = tokio::join!(a.try_act(steps), async {
+                let p = u.asked().await;
+                u.approvals.answer(p.id, Answer::Deny);
+                p
+            });
+            assert_eq!(p.question.kind, Some(Kind::Delete), "{what}");
+            a.page().await;
+        }
+        // Line breaks and tabs in the text press nothing.
+        for text in ["x\ny", "x\t\t\t "] {
+            let steps = json!([{ "action": "type", "ref": a.find("\"Name\""), "text": text, "slowly": true }]);
+            a.act(steps).await;
+            a.page().await;
+        }
+        let steps = json!([{ "action": "type", "ref": a.find("\"Text\""), "text": "a\nb", "slowly": true }]);
+        a.act(steps).await;
+        assert!(
+            a.page().await.contains("a b") || a.last.contains("a\\nb"),
+            "{}",
+            a.last
+        );
+        assert_eq!(s.hits("/api").len(), 0);
+        assert!(u.approvals.pending().is_empty());
+
+        // The mode can be changed while the account is open.
+        a.tools
+            .engine()
+            .set_guard("keys", Guard::ReadOnly)
+            .await
+            .unwrap();
+        let steps = click(&mut a, "\"Remove account\"").await;
+        a.try_act(steps).await;
+        assert!(a.last.contains("read-only"), "{}", a.last);
+        u.end(a).await;
+    });
+}
+
+#[test]
+fn frames_speak_for_themselves_and_people_see_pictures() {
+    run(async {
+        let s = site(|r| match r.path.split('?').next().unwrap() {
+            "/login" => html("<script>localStorage.a = 1</script>signed in"),
+            "/" => html(&format!(
+                r#"<img src="/a.png"><iframe src="http://other.localhost:{}/frame"></iframe>"#,
+                r.host.split(':').nth(1).unwrap()
+            )),
+            "/frame" => html("<button onclick=\"1\">Delete all</button>"),
+            "/a.png" => typed("image/png", "x"),
+            _ => html("done"),
+        })
+        .await;
+        let open = account("frames", &s, Guard::Sensitive).await;
+        let u = User::new();
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        let steps = click(&mut a, "\"Delete all\"").await;
+        let (_, p) = tokio::join!(a.try_act(steps), async {
+            let p = u.asked().await;
+            u.approvals.answer(p.id, Answer::AllowSession);
+            p
+        });
+        assert_eq!(p.question.host, "other.localhost");
+        assert_eq!(p.question.inside.as_deref(), Some("app.localhost"));
+        // Everything of this kind was agreed to, for this site.
+        a.page().await;
+        let steps = click(&mut a, "\"Delete all\"").await;
+        a.act(steps).await;
+
+        assert_eq!(s.hits("/a.png").len(), 0);
+        let session = a.tools.engine().sessions().await.remove(0);
+        session.take_control().unwrap();
+        for _ in 0..100 {
+            if !s.hits("/a.png").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(s.hits("/a.png").len(), 1);
+        session.give_back();
+        a.act(json!([{ "action": "reload" }])).await;
+        assert_eq!(s.hits("/a.png").len(), 1);
         u.end(a).await;
     });
 }

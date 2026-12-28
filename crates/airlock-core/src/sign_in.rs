@@ -96,6 +96,9 @@ impl Engine {
                 ..Default::default()
             })
             .await?;
+        // A cancelled sign-in must leave the login that was there.
+        let account = s.account.get().expect("opened with an account");
+        account.set_draft(true);
         let go = Step {
             action: "navigate".into(),
             url: Some(url.into()),
@@ -122,13 +125,16 @@ impl Engine {
                     if s.is_empty() || self.session(&s.id).await.is_err() {
                         break;
                     }
-                    // The window can disappear at any moment; have the latest state safe.
+                    // The window can disappear at any moment; have the latest state here.
                     saved |= s.save_account(false).await.is_ok();
                 }
             }
         }
         load.abort();
         let last = s.save_account(true).await;
+        if last.is_ok() || saved {
+            account.commit().await?;
+        }
         let empty = s.account_is_empty().await;
         match last {
             Ok(()) if empty => Ok(SignedIn::Nothing),

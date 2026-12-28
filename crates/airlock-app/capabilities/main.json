@@ -29,6 +29,6 @@
     "allow-lock",
     "allow-set-passphrase",
     "allow-save-settings",
-    "allow-restart"
+    "allow-apply-settings"
   ]
 }

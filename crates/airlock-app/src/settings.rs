@@ -1,5 +1,4 @@
-//! What the user can configure. Read once at the start; the browser and its proxies
-//! are built from it.
+//! What the user can configure. The browser and its proxies are built from it.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -37,7 +36,9 @@ impl Settings {
         let read = match std::fs::read(Self::file(dir)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (Self::default(), None),
             Err(e) => Err(e.to_string()),
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| e.to_string()),
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| e.to_string())
+                .and_then(Self::checked),
         };
         match read {
             Ok(s) => (s, None),
@@ -110,9 +111,11 @@ mod tests {
         s.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()), (s, None));
 
-        std::fs::write(Settings::file(dir.path()), "{").unwrap();
-        let (s, why) = Settings::load(dir.path());
-        assert!(s == Settings::default() && why.is_some());
+        for wrong in ["{", r#"{"privateHosts":["*"],"blockTrackers":false}"#] {
+            std::fs::write(Settings::file(dir.path()), wrong).unwrap();
+            let (s, why) = Settings::load(dir.path());
+            assert!(s == Settings::default() && why.is_some());
+        }
         let wrong = Settings {
             private_hosts: vec!["http://x/".into()],
             ..Default::default()

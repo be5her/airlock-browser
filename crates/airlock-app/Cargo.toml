@@ -9,6 +9,9 @@ publish.workspace = true
 # Without this, tauri expects a development server.
 default = ["tauri/custom-protocol"]
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
 [build-dependencies]
 tauri-build = "2"
 

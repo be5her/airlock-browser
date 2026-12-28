@@ -197,16 +197,33 @@ impl KeyStore for MemoryKeys {
         self.0.lock().unwrap().insert(id.into(), **key);
         Ok(())
     }
+    fn forget(&self, id: &str) -> airlock_core::vault::Result<()> {
+        self.0.lock().unwrap().remove(id);
+        Ok(())
+    }
 }
 
 pub fn test_vault() -> VaultConfig {
-    static VAULT: LazyLock<VaultConfig> = LazyLock::new(|| VaultConfig {
-        dir: tempfile::Builder::new()
-            .prefix("airlock-test-vault-")
-            .tempdir()
-            .unwrap()
-            .keep(),
-        keys: Arc::new(MemoryKeys::default()),
+    static VAULT: LazyLock<VaultConfig> = LazyLock::new(|| {
+        // Statics are never dropped, so earlier runs left theirs behind.
+        for e in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
+            let old = |m: std::fs::Metadata| m.modified().ok()?.elapsed().ok();
+            if e.file_name()
+                .to_string_lossy()
+                .starts_with("airlock-test-vault-")
+                && e.metadata().ok().and_then(old) > Some(Duration::from_secs(3600))
+            {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+        VaultConfig {
+            dir: tempfile::Builder::new()
+                .prefix("airlock-test-vault-")
+                .tempdir()
+                .unwrap()
+                .keep(),
+            keys: Arc::new(MemoryKeys::default()),
+        }
     });
     VAULT.clone()
 }

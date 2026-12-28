@@ -16,17 +16,15 @@ function Screen({ id, steering, send }: { id: string; steering: boolean; send: (
   useEffect(() => {
     setSeen(false);
     let on = true;
-    api
-      .watch(id, (f) => {
-        if (!on || !img.current) return;
-        // Past React: this happens many times a second.
-        img.current.src = `data:image/jpeg;base64,${f.data}`;
-        setSeen(true);
-      })
-      .catch((e) => console.error(e));
+    const stop = api.watch(id, (f) => {
+      if (!on || !img.current) return;
+      // Past React: this happens many times a second.
+      img.current.src = `data:image/jpeg;base64,${f.data}`;
+      setSeen(true);
+    });
     return () => {
       on = false;
-      void api.unwatch();
+      stop();
     };
   }, [id]);
 
@@ -242,6 +240,9 @@ export function Live({ s, questions, refresh }: { s: Session; questions: Pending
         <Screen id={s.id} steering={s.user} send={send} />
         {questions[0] && (
           <aside>
+            {s.user && questions[0].kind !== "handoff" && (
+              <p className="notice">Allowing this gives the page back to the agent.</p>
+            )}
             <Question key={questions[0].id} q={questions[0]} onOpen={s.user ? undefined : steer} />
           </aside>
         )}

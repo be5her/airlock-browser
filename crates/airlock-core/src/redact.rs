@@ -60,6 +60,21 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
 
 /// Whether a value looks like a random credential rather than something typed or
 /// displayed: a JWT, or a long run mixing letters and digits.
+/// Names of fields that pages renew by themselves while one looks at them.
+pub(crate) fn is_one_time(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [
+        "csrf",
+        "xsrf",
+        "nonce",
+        "captcha",
+        "turnstile",
+        "requestverification",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+}
+
 pub(crate) fn looks_like_token(v: &str) -> bool {
     if v.len() < 20 {
         return false;

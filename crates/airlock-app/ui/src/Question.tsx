@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
-import { type Answer, api, type Kind, type Pending, type Picture, useEvent } from "./api";
+import { useEffect, useState } from "react";
+import { type Answer, api, type Kind, type Pending, type Picture } from "./api";
 import { plain, size } from "./text";
+import { Confirm } from "./ui";
 
 const KINDS: Record<Kind, string> = {
   payment: "pay or order",
@@ -14,19 +15,19 @@ const KINDS: Record<Kind, string> = {
   handoff: "your help",
 };
 
+/** Kinds the user can agree to all at once. The engine knows no others either. */
+const REPEATS: Kind[] = ["delete", "send", "sign-out", "change"];
+
 /** Long enough that a click meant for something else does not answer. */
 const PAUSE = 700;
 
-/** False for a moment after the question appeared, or its window did. */
+/** False for a moment after the question appeared. */
 function useReady() {
-  const [since, setSince] = useState(() => Date.now());
   const [ready, setReady] = useState(false);
-  useEvent("asked", useCallback(() => setSince(Date.now()), []));
   useEffect(() => {
-    setReady(false);
     const t = setTimeout(() => setReady(true), PAUSE);
     return () => clearTimeout(t);
-  }, [since]);
+  }, []);
   return ready;
 }
 
@@ -45,7 +46,7 @@ export function Question({ q, onOpen }: { q: Pending; onOpen?: () => void }) {
   };
   const off = !ready || sent;
   const handoff = q.kind === "handoff";
-  const repeatable = q.kind !== null && q.kind !== "upload" && !handoff;
+  const repeatable = REPEATS.includes(q.kind ?? "change");
   const { label, fields, context } = q.page;
 
   return (
@@ -53,18 +54,14 @@ export function Question({ q, onOpen }: { q: Pending; onOpen?: () => void }) {
       <div className="question-body">
         <p className="where">
           <strong>{plain(q.host) || "a page without an address"}</strong>
+          {q.inside && <> in a frame of <strong>{plain(q.inside)}</strong></>}
           {q.account ? <> as <strong>{plain(q.account)}</strong></> : " without an account"}
         </p>
         <h1>
           The agent {handoff ? "needs" : "wants to"}{" "}
           <span className={`kind kind-${q.kind}`}>{q.kind ? KINDS[q.kind] : "go on"}</span>
         </h1>
-        {!handoff && (
-          <p>
-            Step: {plain(q.action)}
-            {label && <> “<bdi>{plain(label)}</bdi>”</>}
-          </p>
-        )}
+        {!handoff && <p>Step: {plain(q.action)}</p>}
 
         {q.message && (
           <section className="said">
@@ -84,9 +81,10 @@ export function Question({ q, onOpen }: { q: Pending; onOpen?: () => void }) {
             </ul>
           </section>
         )}
-        {(context || fields.length > 0) && (
+        {(label || context || fields.length > 0) && (
           <section className="said">
-            <h2>The page says</h2>
+            <h2>From the page</h2>
+            {label && <p className="label" dir="auto">{plain(label)}</p>}
             {fields.length > 0 && (
               <dl>
                 {fields.map(([name, value], i) => (
@@ -125,9 +123,9 @@ export function Question({ q, onOpen }: { q: Pending; onOpen?: () => void }) {
             {handoff ? "I won't do this" : "Don't allow"}
           </button>
           {repeatable && (
-            <button disabled={off} onClick={() => answer("allow-session")}>
+            <Confirm disabled={off} ask="For the whole session?" yes="Allow all" no="Back" onYes={() => answer("allow-session")}>
               Allow all of this kind here
-            </button>
+            </Confirm>
           )}
           {handoff && onOpen && (
             <button disabled={off} onClick={onOpen}>Open the page</button>

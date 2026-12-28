@@ -28,7 +28,7 @@ export function Outcome({ of }: { of: { error: string | null; done: string | nul
 }
 
 /** A button that asks once more in place. */
-export function Confirm(p: { ask: string; yes: string; onYes: () => void; disabled?: boolean; children: ReactNode }) {
+export function Confirm(p: { ask: string; yes: string; no?: string; onYes: () => void; disabled?: boolean; children: ReactNode }) {
   const [asking, setAsking] = useState(false);
   if (!asking)
     return <button className="quiet" disabled={p.disabled} onClick={() => setAsking(true)}>{p.children}</button>;
@@ -36,7 +36,7 @@ export function Confirm(p: { ask: string; yes: string; onYes: () => void; disabl
     <span className="confirm">
       {p.ask}
       <button className="deny" onClick={() => { setAsking(false); p.onYes(); }}>{p.yes}</button>
-      <button className="quiet" onClick={() => setAsking(false)}>Keep</button>
+      <button className="quiet" onClick={() => setAsking(false)}>{p.no ?? "Keep"}</button>
     </span>
   );
 }

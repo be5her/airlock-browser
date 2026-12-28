@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::approvals::{FileInfo, Outcome, PageSays, Picture, Question};
 use crate::egress::Denial;
@@ -252,7 +253,14 @@ impl Session {
                 error = Some(e);
                 break;
             }
-            self.state.lock().consent.begin();
+            if self.state.lock().consent.asking.is_some()
+                && let Err(e) = self.answers_in().await
+            {
+                error = Some(e);
+                break;
+            }
+            let acts = !matches!(step.action.as_str(), "wait" | "scroll" | "ask_user");
+            self.state.lock().consent.begin(acts);
             self.set_dialog(step);
             // Later steps that only fill fields don't need a full settle between them.
             let quick = steps.get(done + 1).is_some_and(|next| {
@@ -314,45 +322,47 @@ impl Session {
         };
     }
 
-    /// Runs a step and sees to what came up on the way: a dialog that needs the
-    /// user's agreement, or requests that are waiting for it.
+    /// Runs a step and waits for the user if it raised a question on the way: a dialog,
+    /// or requests.
     async fn consented_step(self: &Arc<Self>, step: &Step, quick: bool) -> Result<()> {
-        self.step(step, quick).await?;
-        let asked = self.state.lock().consent.dialog.take();
-        if let Some((kind, message)) = asked {
-            let tab = self.active_tab()?;
-            let q = Question {
-                action: "Answer OK to a dialog".into(),
-                page: PageSays {
-                    label: message.clone(),
-                    ..Default::default()
-                },
-                ..self.question(&self.with_tab(tab, |t| t.url.clone())?)
-            };
-            self.consent(tab, kind, q, format!("dialog {message}"), None)
-                .await?;
-            // The dialog was turned down meanwhile, so the page is where it was.
-            self.set_dialog(step);
-            self.step(step, quick).await?;
-        }
-        let held = || self.state.lock().consent.held > 0;
-        if !held() {
-            return Ok(());
-        }
-        while held() {
-            if self.state.lock().consent.patience().is_zero() {
-                return Err(Error::new(
-                    Code::AwaitingUser,
-                    "the step was done, but a request it caused is waiting for the user's approval",
-                )
-                .hint("the request goes out as soon as the user agrees; do not repeat the step, use wait to look again"));
+        let done = self.step(step, quick).await;
+        if self.state.lock().consent.held > 0 {
+            self.answers_in().await?;
+            if let Ok(tab) = self.active_tab() {
+                self.after_action(tab, None).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if let Ok(tab) = self.active_tab() {
-            self.after_action(tab, None).await;
+        match self.state.lock().consent.refused.take() {
+            Some(e) => Err(e),
+            None => done,
         }
-        Ok(())
+    }
+
+    /// Waits until the user has answered what stops the page, for as long as this tool
+    /// call can.
+    async fn answers_in(&self) -> Result<()> {
+        loop {
+            let (held, dialog, left, what) = {
+                let c = &self.state.lock().consent;
+                let what = c.waiting.clone();
+                (c.held > 0, c.asking.is_some(), c.patience(), what)
+            };
+            if !held {
+                return Ok(());
+            }
+            if left.is_zero() {
+                return Err(if dialog {
+                    crate::session::dialog_is_up()
+                } else {
+                    Error::new(
+                        Code::AwaitingUser,
+                        format!("the step was done, but the page waits for the user to approve a request: {what}"),
+                    )
+                    .hint("the request goes out as soon as the user agrees; do not repeat the step, use wait to look again")
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
     }
 
     /// What kind of sensitive thing activating an element would be, if any.
@@ -362,8 +372,10 @@ impl Session {
             Some(mode) => guard::element(&e, mode),
             None if self.interactive => None,
             // Without an account there is little to lose except money.
-            None => guard::element(&e, airlock_vault::Guard::Sensitive)
-                .filter(|k| *k == Kind::Payment && facts["form"]["hasPayment"] == true),
+            None => guard::element(&e, airlock_vault::Guard::Sensitive).filter(|k| {
+                let card = facts["form"]["hasPayment"] == true || facts["payframe"] == true;
+                *k == Kind::Payment && card
+            }),
         }
     }
 
@@ -383,26 +395,35 @@ impl Session {
             } else {
                 format!("factsOf({n})")
             };
-            let f = self.page_call(tab, frame, &facts).await?;
-            let v = self.page_call(tab, frame, &format!("summary({n})")).await?;
+            // In one go, so that all of it belongs together.
+            let v = format!(
+                "(({{facts}}) => ({{facts, says: __airlock.summary({n}), at: [__airlock.doc, document.URL]}}))(__airlock.{facts})"
+            );
+            let v = self.page_eval(tab, frame, &v).await?;
             let says = PageSays {
-                label: f["facts"]["name"].as_str().unwrap_or_default().to_string(),
-                fields: serde_json::from_value(v["fields"].clone()).unwrap_or_default(),
-                context: v["context"].as_str().unwrap_or_default().to_string(),
+                label: v["facts"]["name"].as_str().unwrap_or_default().to_string(),
+                fields: serde_json::from_value(v["says"]["fields"].clone()).unwrap_or_default(),
+                context: v["says"]["context"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
             };
-            Ok((f["facts"]["form"]["action"].clone(), says))
+            let f = &v["facts"];
+            let place = json!([v["at"], f["href"], f["form"]["action"], f["form"]["method"]]);
+            Ok((place, says))
         };
-        // What the user agrees to: this element, with these contents. Fields that do
-        // not show may change by themselves.
-        let essence = |(to, p): &(Value, PageSays)| {
-            let shown = p.fields.iter().filter(|(k, _)| !k.ends_with("page)"));
-            json!([p.label, to, shown.collect::<Vec<_>>()]).to_string()
+        // What the user agrees to: this element here, with these contents around it.
+        // Only one-time codes that do not show may change by themselves.
+        let essence = |(place, p): &(Value, PageSays)| {
+            let lasting = |k: &str| !(k.ends_with("page)") && redact::is_one_time(k));
+            let fields: Vec<_> = p.fields.iter().filter(|(k, _)| lasting(k)).collect();
+            json!([frame, n, place, p.label, p.context, fields]).to_string()
         };
         let before = look().await?;
         let q = Question {
             action: action.into(),
             page: before.1.clone(),
-            ..self.question(&self.with_tab(tab, |t| t.url.clone())?)
+            ..self.question_in(tab, before.0[0][1].as_str())?
         };
         let key = format!("{kind:?} {action} {}", essence(&before));
         self.consent(tab, kind, q, key, spot).await?;
@@ -416,6 +437,20 @@ impl Session {
         Ok(())
     }
 
+    /// A question about something in a tab, whose document may be another site's frame.
+    fn question_in(&self, tab: u32, document: Option<&str>) -> Result<Question> {
+        let top = self.question(&self.with_tab(tab, |t| t.url.clone())?);
+        let own = self.question(document.unwrap_or_default());
+        // Frames without an address belong to the page around them.
+        if own.host.is_empty() || own.host == top.host {
+            return Ok(top);
+        }
+        Ok(Question {
+            inside: Some(top.host),
+            ..own
+        })
+    }
+
     /// Gets the user's agreement, or an error that tells the agent what to do.
     async fn consent(
         self: &Arc<Self>,
@@ -426,16 +461,9 @@ impl Session {
         spot: Option<(f64, f64)>,
     ) -> Result<()> {
         if self.guard() == Some(airlock_vault::Guard::ReadOnly) && kind != Kind::Handoff {
-            return Err(Error::new(
-                Code::ReadOnlyAccount,
-                format!(
-                    "this account is read-only, which rules out {}",
-                    kind.describe()
-                ),
-            )
-            .hint("the user can change that in the Airlock app"));
+            return Err(crate::session::read_only(kind));
         }
-        if self.state.lock().consent.step && !matches!(kind, Kind::Upload | Kind::Handoff) {
+        if self.state.lock().consent.granted(kind) {
             return Ok(());
         }
         let needed = !self.approvals.stands(&self.id, kind, &q.host)
@@ -451,32 +479,13 @@ impl Session {
             ..q
         };
         let wait = self.state.lock().consent.patience();
-        let what = kind.describe();
-        match self.approvals.ask(q, key, picture, wait).await {
-            Outcome::Allowed => {
-                self.agents_turn()?;
-                let mut st = self.state.lock();
-                st.consent.give(kind);
-                Ok(())
-            }
-            Outcome::Denied => Err(
-                Error::new(Code::Declined, format!("the user declined {what}")).hint(
-                    "do not try to reach the same result another way; ask the user how to go on",
-                ),
-            ),
-            Outcome::Unanswered => Err(Error::new(
-                Code::AwaitingUser,
-                format!("the user has not answered yet; nothing was done ({what})"),
-            )
-            .hint(
-                "the question is still open in Airlock: repeat exactly this step to keep waiting",
-            )),
-            Outcome::NobodyThere => Err(Error::new(
-                Code::ApprovalUnavailable,
-                format!("{what} needs the user's approval, and the Airlock app is not running"),
-            )
-            .hint("ask the user to open the Airlock app, then repeat the step")),
+        let got = self.approvals.ask(q, key, picture, wait).await;
+        if let Some(e) = crate::session::refusal(got, kind) {
+            return Err(e);
         }
+        self.agents_turn()?;
+        self.state.lock().consent.give(kind, tab);
+        Ok(())
     }
 
     async fn picture(self: &Arc<Self>, tab: u32, spot: Option<(f64, f64)>) -> Result<Picture> {
@@ -521,11 +530,13 @@ impl Session {
     }
 
     /// Copies files aside, so that what is uploaded is what the user agreed to.
-    async fn set_aside(&self, files: &[PathBuf]) -> Result<(Vec<FileInfo>, Vec<PathBuf>)> {
+    /// The last part of the result stands for their contents.
+    async fn set_aside(&self, files: &[PathBuf]) -> Result<(Vec<FileInfo>, Vec<PathBuf>, String)> {
         const MAX: u64 = 1 << 30;
         let ours = crate::config::data_dir();
         let files = files.to_vec();
-        let (dir, info, copies) = crate::account::blocking(move || {
+        let (dir, info, copies, digest) = crate::account::blocking(move || {
+            let mut digest = Sha256::new();
             let dir = tempfile::Builder::new()
                 .prefix("airlock-upload-")
                 .tempdir()?;
@@ -558,18 +569,20 @@ impl Session {
                 std::fs::create_dir(&to)?;
                 let to = to.join(real.file_name().ok_or_else(|| bad("has no name"))?);
                 let size = std::fs::copy(&real, &to).map_err(|_| bad("cannot be read"))?;
+                digest.update(size.to_le_bytes());
+                std::io::copy(&mut std::fs::File::open(&to)?, &mut digest)?;
                 // The user has to see where a link really leads.
                 let path = real.display().to_string();
                 let path = path.strip_prefix(r"\\?\").unwrap_or(&path).to_string();
                 info.push(FileInfo { path, size });
                 copies.push(to);
             }
-            Ok((dir, info, copies))
+            Ok((dir, info, copies, format!("{:x}", digest.finalize())))
         })
         .await
         .map_err(|e| Error::bad(e.message))?;
         self.state.lock().uploads.push(dir);
-        Ok((info, copies))
+        Ok((info, copies, digest))
     }
 
     async fn upload(self: &Arc<Self>, tab: u32, s: &Step, r: &FrameRef) -> Result<()> {
@@ -579,7 +592,19 @@ impl Session {
         let v = self
             .on_element(tab, s, r, &format!("factsOf({})", r.n))
             .await?;
-        let (info, copies) = self.set_aside(&s.files).await?;
+        if self.guard() == Some(airlock_vault::Guard::ReadOnly) {
+            return Err(crate::session::read_only(Kind::Upload));
+        }
+        let field = v["facts"]["type"] == "file";
+        if !field && let Some(kind) = self.sensitive(&v["facts"], false) {
+            // It is a button after all, whatever it is said to be.
+            self.agree(tab, "Click", &r.frame, r.n, kind, None).await?;
+        }
+        if !self.approvals.anybody_there() {
+            let nobody = crate::session::refusal(Outcome::NobodyThere, Kind::Upload);
+            return Err(nobody.expect("a refusal"));
+        }
+        let (info, copies, digest) = self.set_aside(&s.files).await?;
         let q = Question {
             action: "Upload files".into(),
             page: PageSays {
@@ -588,15 +613,17 @@ impl Session {
             },
             ..self.question(&self.with_tab(tab, |t| t.url.clone())?)
         };
-        let key = format!("upload {} {info:?}", q.url);
+        let key = format!("upload {} {} {} {info:?} {digest}", r.frame, r.n, q.url);
         let q = Question { files: info, ..q };
         if let Err(e) = self.consent(tab, Kind::Upload, q, key, None).await {
             self.state.lock().uploads.pop();
             return Err(e);
         }
-        if v["facts"]["type"] == "file" {
+        if field {
+            self.watch(tab, false);
             return self.set_files(tab, r, &copies).await;
         }
+        self.agents_turn()?;
         // A button that opens a file chooser.
         self.state.lock().chooser = Some(copies);
         let clicked = async {
@@ -627,8 +654,12 @@ impl Session {
             message: Some(clip(text, 2000)),
             ..self.question(&self.with_tab(tab, |t| t.url.clone())?)
         };
-        self.consent(tab, Kind::Handoff, q, format!("handoff {text}"), None)
-            .await
+        // What happens meanwhile is the user's doing.
+        self.state.lock().acting = false;
+        let done = self.consent(tab, Kind::Handoff, q, format!("handoff {text}"), None);
+        let done = done.await;
+        self.state.lock().acting = true;
+        done
     }
 
     async fn report(
@@ -842,6 +873,7 @@ impl Session {
             }
             "select" => {
                 let r = self.need_ref(tab, s).await?;
+                self.watch(tab, false);
                 let wanted = match (&s.values, &s.text) {
                     (Some(v), _) if !v.is_empty() => v.clone(),
                     (_, Some(t)) => vec![t.clone()],
@@ -891,7 +923,6 @@ impl Session {
                         .as_deref()
                         .ok_or_else(|| Error::bad("press needs key"))?,
                 )?;
-                let mut target = None;
                 let sid = match &s.target {
                     Some(_) => {
                         let r = self.need_ref(tab, s).await?;
@@ -901,12 +932,11 @@ impl Session {
                         if let Some(e) = page_error(&v, s.target.as_deref().unwrap_or_default()) {
                             return Err(e);
                         }
-                        target = Some(r.frame);
                         r.sid
                     }
                     None => self.tab_sid(tab)?,
                 };
-                self.check_press(tab, target, &chord).await?;
+                self.check_press(tab, &chord).await?;
                 self.press(tab, &sid, &chord).await?;
             }
             "scroll" => {
@@ -965,6 +995,11 @@ impl Session {
             "reload" => {
                 let sid = self.tab_sid(tab)?;
                 self.set_visual(s.visual);
+                if self.with_tab(tab, |t| t.posted)? {
+                    self.notice("this page was the answer to a form, so its address was opened again instead of sending the form twice");
+                    let url = self.with_tab(tab, |t| t.url.clone())?;
+                    return self.navigate_tab(tab, &parse_web_url(&url)?).await;
+                }
                 self.expect_navigation(tab)?;
                 self.cdp.call(Some(&sid), "Page.reload", json!({})).await?;
                 self.wait_for_page(tab).await;
@@ -1040,12 +1075,19 @@ impl Session {
     }
 
     fn set_visual(&self, visual: Option<bool>) {
-        let sids = {
+        {
             let mut st = self.state.lock();
             match visual {
                 Some(v) if v != st.visual => st.visual = v,
                 _ => return,
             }
+        }
+        self.update_resource_rules();
+    }
+
+    pub(crate) fn update_resource_rules(&self) {
+        let sids = {
+            let st = self.state.lock();
             // Frames of other sites have their own.
             let frames = st.tabs.values().flat_map(|t| t.frames.values());
             frames
@@ -1065,7 +1107,7 @@ impl Session {
         )?;
         if let Some(a) = self.pinned() {
             check_site(a, &url)?;
-            if let Some(kind) = guard::get(url.as_str()) {
+            if let Some(kind) = guard::get(url.as_str(), true) {
                 let q = Question {
                     action: "Open an address".into(),
                     page: PageSays {
@@ -1244,13 +1286,23 @@ impl Session {
 
     /// Sends input events and waits until the page has handled them.
     async fn input(&self, tab: u32, sid: &str, method: &str, events: Vec<Value>) -> Result<()> {
+        // The user may have taken over in the middle of a step. What is pressed is let go.
+        let lets_go = |e: &Value| matches!(e["type"].as_str(), Some("mouseReleased" | "keyUp"));
+        if !events.iter().all(lets_go) {
+            self.agents_turn()?;
+        }
         let limit = Duration::from_secs(5);
         let calls: Vec<_> = events
             .into_iter()
             .map(|e| self.cdp.call_with_timeout(Some(sid), method, e, limit))
             .collect();
         for c in calls {
-            match c.await {
+            let done = tokio::select! {
+                r = c => r,
+                // It is acknowledged only when the dialog it opened is closed.
+                () = self.dialog_asks(tab) => return Ok(()),
+            };
+            match done {
                 Ok(_) => {}
                 // The page navigated or closed before acknowledging.
                 Err(e) if e.is_context_lost() => return Ok(()),
@@ -1323,20 +1375,13 @@ impl Session {
     }
 
     /// Keys act on whatever has the focus, so that is what has to be judged.
-    async fn check_press(
-        self: &Arc<Self>,
-        tab: u32,
-        frame: Option<String>,
-        chord: &Chord,
-    ) -> Result<()> {
+    async fn check_press(self: &Arc<Self>, tab: u32, chord: &Chord) -> Result<()> {
         let (enter, space) = (chord.is("Enter"), chord.is(" "));
         if self.interactive || !(chord.types_text() || enter || space) {
             return Ok(());
         }
-        let frames = match frame {
-            Some(f) => vec![f],
-            None => self.with_tab(tab, |t| t.frames.keys().cloned().collect())?,
-        };
+        // All frames: the focus may not be where it was asked to go.
+        let frames: Vec<String> = self.with_tab(tab, |t| t.frames.keys().cloned().collect())?;
         for f in frames {
             if chord.types_text() {
                 self.refuse_password(tab, &f, "activeFacts()").await?;
@@ -1349,9 +1394,10 @@ impl Session {
             if !facts.is_object() {
                 continue;
             }
-            let presses = facts["submits"] == true
-                || matches!(facts["tag"].as_str(), Some("button" | "a" | "summary"))
-                || matches!(facts["role"].as_str(), Some(r) if r != "textbox" && r != "combobox" && r != "searchbox");
+            let presses = !(enter && facts["enters"] == true)
+                && (facts["submits"] == true
+                    || matches!(facts["tag"].as_str(), Some("button" | "a" | "summary"))
+                    || matches!(facts["role"].as_str(), Some(r) if r != "textbox" && r != "combobox" && r != "searchbox"));
             // Shift+Enter is a new line, and so is Enter while writing a form's text.
             let newline = facts["multiline"] == true
                 && (chord.shift() || facts["form"].is_object() && !chord.command());
@@ -1374,6 +1420,7 @@ impl Session {
         let f = self
             .on_element(tab, s, r, &format!("focusField({}, {})", r.n, !s.append))
             .await?;
+        let lines = f["facts"]["multiline"] == true;
         if f["direct"] == true {
             self.on_element(tab, s, r, &format!("setValue({}, {})", r.n, json!(text)))
                 .await?;
@@ -1389,7 +1436,7 @@ impl Session {
                 if f["empty"] != true && !s.append {
                     self.press(tab, &r.sid, &Chord::parse("Delete")?).await?;
                 }
-                self.type_keys(tab, &r.sid, text).await?;
+                self.type_keys(tab, &r.sid, text, lines).await?;
             } else {
                 self.watch(tab, false);
                 let ev = vec![json!({ "text": text })];
@@ -1399,20 +1446,16 @@ impl Session {
             let check = format!("checkTyped({}, {})", r.n, json!(text));
             let v = self.page_call(tab, &r.frame, &check).await?;
             if v["empty"] == true {
-                self.type_keys(tab, &r.sid, text).await?;
+                self.type_keys(tab, &r.sid, text, lines).await?;
             } else if v["matches"] == false && !s.append {
                 self.notice("the field reformatted or limited the text; check its value");
             }
         }
         if s.submit {
-            let v = self
-                .page_call(tab, &r.frame, &format!("factsOf({})", r.n))
-                .await?;
-            if let Some(kind) = self.sensitive(&v["facts"], true) {
-                self.agree(tab, "Press Enter", &r.frame, r.n, kind, None)
-                    .await?;
-            }
-            self.press(tab, &r.sid, &Chord::parse("Enter")?).await?;
+            // Typing may have moved the focus.
+            let enter = Chord::parse("Enter")?;
+            self.check_press(tab, &enter).await?;
+            self.press(tab, &r.sid, &enter).await?;
         }
         Ok(())
     }
@@ -1423,14 +1466,27 @@ impl Session {
             .await
     }
 
-    async fn type_keys(&self, tab: u32, sid: &str, text: &str) -> Result<()> {
+    /// Types `text` key by key. `lines` says that the field takes line breaks; in any
+    /// other they would submit the form, and a tab would go somewhere else.
+    async fn type_keys(
+        self: &Arc<Self>,
+        tab: u32,
+        sid: &str,
+        text: &str,
+        lines: bool,
+    ) -> Result<()> {
         for c in text.chars() {
-            // In a chat, Enter would send what is only being written.
             let key = match c {
-                '\n' if self.guard().is_some() => Chord::parse("Shift+Enter").ok(),
+                // In a chat, Enter would send what is only being written.
+                '\n' if lines => Chord::parse("Shift+Enter").ok(),
+                c if c.is_control() => None,
                 c => Chord::for_char(c),
             };
             if let Some(key) = key {
+                if matches!(c, ' ' | '\n') {
+                    // The page may have moved the focus to a button.
+                    self.check_press(tab, &key).await?;
+                }
                 self.press(tab, sid, &key).await?;
             }
         }

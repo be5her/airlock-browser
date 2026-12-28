@@ -78,7 +78,7 @@ impl Drop for BrowserProcess {
             let start = Instant::now();
             // Windows releases file locks a moment after a process dies. Whatever
             // is left after that is swept by the next launch.
-            while start.elapsed() < Duration::from_millis(500) {
+            while start.elapsed() < Duration::from_secs(2) {
                 if std::fs::remove_dir_all(&path).is_ok() || !path.exists() {
                     return;
                 }

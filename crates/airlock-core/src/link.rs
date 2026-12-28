@@ -10,9 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, split,
 };
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::engine::Engine;
@@ -235,39 +237,153 @@ pub async fn connect(dir: &Path) -> Option<impl Stream + use<>> {
     tokio::time::timeout(HELLO, joined).await.ok()?
 }
 
-/// Passes MCP between a client on `input`/`output` and a connected engine until
-/// either side ends. Returns whether it was the client that did.
-pub async fn relay(
-    stream: impl Stream,
-    mut input: impl AsyncRead + Unpin,
+/// The part of a message that tells where it belongs.
+#[derive(Deserialize)]
+struct Envelope {
+    id: Option<Value>,
+    method: Option<String>,
+}
+
+/// Passes MCP between a client on `input`/`output` and an engine until the client
+/// leaves. `connect` finds an engine; it is asked again for the next message when the
+/// one in use goes away.
+pub async fn relay<S: Stream>(
+    first: S,
+    connect: impl AsyncFn() -> Option<S>,
+    input: impl AsyncRead + Unpin + Send + 'static,
     mut output: impl AsyncWrite + Unpin,
-) -> bool {
-    let (mut r, mut w) = split(stream);
-    let mut client_left = false;
-    {
-        let up = async {
-            let _ = tokio::io::copy(&mut input, &mut w).await;
-            // In case the last line was cut short.
-            let _ = w.write_all(b"\n").await;
-            let _ = w.write_all(END.as_bytes()).await;
-            let _ = w.flush().await;
-        };
-        let down = async {
-            let mut buf = vec![0; 64 * 1024];
-            while let Ok(n @ 1..) = r.read(&mut buf).await {
-                if output.write_all(&buf[..n]).await.is_err() || output.flush().await.is_err() {
-                    break;
+) {
+    // Reading a line cannot be cancelled without losing some of it.
+    let (tx, mut lines) = mpsc::channel::<Vec<u8>>(16);
+    tokio::spawn(async move {
+        let mut input = BufReader::new(input);
+        loop {
+            let mut line = Vec::new();
+            match input.read_until(b'\n', &mut line).await {
+                Ok(1..) => {}
+                _ => return,
+            }
+            if !line.ends_with(b"\n") {
+                line.push(b'\n');
+            }
+            if tx.send(line).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut engine = Some(split(first)).map(|(r, w)| (BufReader::new(r), w));
+    // What a new engine has to be told before anything else.
+    let mut greeting: Vec<u8> = Vec::new();
+    let mut waiting: Vec<Value> = Vec::new();
+    loop {
+        let Some((from, to)) = &mut engine else {
+            let Some(line) = lines.recv().await else {
+                return;
+            };
+            let Ok(m) = serde_json::from_slice::<Envelope>(&line) else {
+                continue;
+            };
+            if let Some(s) = connect().await {
+                let (r, mut w) = split(s);
+                let mut r = BufReader::new(r);
+                let mut hello = Vec::new();
+                let greeted = async {
+                    if !greeting.is_empty() && m.method.as_deref() != Some("initialize") {
+                        w.write_all(&greeting).await?;
+                        w.flush().await?;
+                        // The client has had this answer.
+                        r.read_until(b'\n', &mut hello).await?;
+                        w.write_all(READY.as_bytes()).await?;
+                    }
+                    send(&mut w, &line).await
+                };
+                if let Ok(Ok(())) = tokio::time::timeout(HELLO, greeted).await {
+                    note(&line, m, &mut greeting, &mut waiting);
+                    engine = Some((r, w));
+                    continue;
                 }
             }
+            if let Some(id) = m.id.filter(|_| m.method.is_some())
+                && send(&mut output, &gone(&id)).await.is_err()
+            {
+                return;
+            }
+            continue;
         };
-        tokio::pin!(up, down);
-        tokio::select! {
-            () = &mut down => {}
-            () = &mut up => {
-                client_left = true;
-                down.await;
+        let mut from_engine = Vec::new();
+        let lost = tokio::select! {
+            line = lines.recv() => {
+                let Some(line) = line else {
+                    let _ = send(to, END.as_bytes()).await;
+                    let _ = tokio::io::copy_buf(from, &mut output).await;
+                    let _ = output.flush().await;
+                    return;
+                };
+                if let Ok(m) = serde_json::from_slice::<Envelope>(&line) {
+                    note(&line, m, &mut greeting, &mut waiting);
+                }
+                send(to, &line).await.is_err()
+            }
+            // Keeps what it has read when the other branch comes first.
+            r = from.fill_buf() => match r {
+                Ok(b) if !b.is_empty() => {
+                    from_engine.extend_from_slice(b);
+                    false
+                }
+                _ => true,
+            },
+        };
+        if !from_engine.is_empty() {
+            from.consume(from_engine.len());
+            // Complete the last line, so that messages stay whole.
+            let whole = from_engine.ends_with(b"\n")
+                || from.read_until(b'\n', &mut from_engine).await.is_ok();
+            if whole && from_engine.ends_with(b"\n") {
+                for l in from_engine.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                    if let Ok(Envelope {
+                        id: Some(id),
+                        method: None,
+                    }) = serde_json::from_slice(l)
+                    {
+                        waiting.retain(|w| *w != id);
+                    }
+                }
+                if send(&mut output, &from_engine).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        } else if !lost {
+            continue;
+        }
+        engine = None;
+        for id in waiting.drain(..) {
+            if send(&mut output, &gone(&id)).await.is_err() {
+                return;
             }
         }
     }
-    client_left
+}
+
+const READY: &str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+
+fn note(line: &[u8], m: Envelope, greeting: &mut Vec<u8>, waiting: &mut Vec<Value>) {
+    if m.method.as_deref() == Some("initialize") {
+        *greeting = line.to_vec();
+    }
+    if let (Some(id), Some(_)) = (m.id, m.method) {
+        waiting.push(id);
+    }
+}
+
+async fn send(to: &mut (impl AsyncWrite + Unpin), what: &[u8]) -> io::Result<()> {
+    to.write_all(what).await?;
+    to.flush().await
+}
+
+/// The answer to a request that nobody is there for any more.
+fn gone(id: &Value) -> Vec<u8> {
+    let text = "Airlock was closed or its settings changed, so its sessions have ended. What waited for the user was not done. Open a new session to go on.";
+    let e = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": text } });
+    format!("{e}\n").into_bytes()
 }

@@ -73,6 +73,7 @@ pub enum Error {
 pub trait KeyStore: Send + Sync {
     fn load(&self, vault_id: &str) -> Result<Option<Key>>;
     fn store(&self, vault_id: &str, key: &Key) -> Result<()>;
+    fn forget(&self, vault_id: &str) -> Result<()>;
 }
 
 /// Windows Credential Manager, macOS Keychain, or the Linux secret service.
@@ -104,6 +105,13 @@ impl KeyStore for OsKeyStore {
         Self::entry(vault_id)?
             .set_secret(&key[..])
             .map_err(|e| Error::KeyStore(e.to_string()))
+    }
+
+    fn forget(&self, vault_id: &str) -> Result<()> {
+        match Self::entry(vault_id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(Error::KeyStore(e.to_string())),
+        }
     }
 }
 
@@ -162,12 +170,21 @@ struct Index {
 struct Header {
     format: u32,
     id: String,
+    /// Name of the outer key in the key store, if it is not the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slot: Option<String>,
     /// The vault's key, sealed, as hex.
     #[serde(default)]
     key: String,
     /// Present when a passphrase is needed as well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kdf: Option<Kdf>,
+}
+
+impl Header {
+    fn slot(&self) -> &str {
+        self.slot.as_deref().unwrap_or(&self.id)
+    }
 }
 
 /// Argon2id parameters.
@@ -291,6 +308,7 @@ impl Vault {
                 keys.store(&id, &outer)?;
                 let h = Header {
                     kdf: None,
+                    slot: None,
                     format: FORMAT,
                     key: to_hex(&seal(&cipher(&outer), &aad(&id, "key"), &key[..])),
                     id: id.clone(),
@@ -323,15 +341,23 @@ impl Vault {
         let mut h = read_header(&path)?;
         // Whoever finds the app unlocked must not be able to lock the user out.
         unwrap_key(&h, &self.dir, keys, current)?;
-        let mut outer = keys
-            .load(&h.id)?
-            .ok_or_else(|| Error::KeyMissing(self.dir.clone()))?;
+        // A new outer key, so that a copy of the old header opens nothing: not even
+        // with the key store, and without the passphrase if there was none then. The
+        // old key goes last, since a crash in between must not lose both.
+        let old = h.slot().to_string();
+        let slot = format!("{}-{}", h.id, &random_id()[..8]);
+        let stored: Key = Zeroizing::new(rand::random());
+        let mut outer = stored.clone();
         h.kdf = new.map(|_| Kdf::fresh());
         if let (Some(kdf), Some(p)) = (&h.kdf, new) {
             outer = kdf.derive(&outer, p).ok_or(Error::WrongPassphrase)?;
         }
         h.key = to_hex(&seal(&cipher(&outer), &aad(&h.id, "key"), &self.key[..]));
-        write_atomic(&path, &serde_json::to_vec(&h).expect("serialisable"))
+        h.slot = Some(slot.clone());
+        keys.store(&slot, &stored)?;
+        let written = write_atomic(&path, &serde_json::to_vec(&h).expect("serialisable"));
+        let _ = keys.forget(if written.is_ok() { &old } else { &slot });
+        written
     }
 
     pub fn accounts(&self) -> Result<Vec<Account>> {
@@ -386,13 +412,13 @@ impl Vault {
         })
     }
 
-    /// Changes what an agent may do with an account. Fails while it is open.
-    pub fn set_guard(self: &Arc<Self>, alias: &str, guard: Guard) -> Result<()> {
-        let lease = self.lease(alias)?;
+    /// Changes what an agent may do with an account. A session that has it open has to
+    /// be told.
+    pub fn set_guard(&self, alias: &str, guard: Guard) -> Result<()> {
         self.edit(|ix| {
-            if let Some(a) = ix.accounts.iter_mut().find(|a| a.id == lease.account.id) {
-                a.guard = guard;
-            }
+            let mut all = ix.accounts.iter_mut();
+            let a = all.find(|a| a.alias.eq_ignore_ascii_case(alias));
+            a.ok_or_else(|| Error::NotFound(alias.to_string()))?.guard = guard;
             Ok(())
         })
     }
@@ -569,7 +595,7 @@ fn unwrap_key(
 ) -> Result<Key> {
     // Making a new key here would orphan every sealed account.
     let mut outer = keys
-        .load(&h.id)?
+        .load(h.slot())?
         .ok_or_else(|| Error::KeyMissing(dir.to_path_buf()))?;
     let wrong = || match &h.kdf {
         Some(_) => Error::WrongPassphrase,
@@ -691,6 +717,10 @@ mod tests {
             self.0.lock().unwrap().insert(id.into(), **key);
             Ok(())
         }
+        fn forget(&self, id: &str) -> Result<()> {
+            self.0.lock().unwrap().remove(id);
+            Ok(())
+        }
     }
 
     #[test]
@@ -702,8 +732,16 @@ mod tests {
         let short = v.set_passphrase(&keys, None, Some("short"));
         assert!(matches!(short, Err(Error::ShortPassphrase)));
         assert!(!Vault::is_locked(dir.path()).unwrap());
+        let header = dir.path().join("vault.json");
+        let before = fs::read(&header).unwrap();
         v.set_passphrase(&keys, None, Some("correct horse"))
             .unwrap();
+        // A copy of the vault from before the passphrase is of no use now.
+        let after = fs::read(&header).unwrap();
+        fs::write(&header, before).unwrap();
+        assert!(matches!(open(None), Err(Error::KeyMissing(_))));
+        fs::write(&header, after).unwrap();
+        assert_eq!(keys.0.lock().unwrap().len(), 1);
         // Whoever has it open already keeps working.
         assert_eq!(v.accounts().unwrap().len(), 1);
         assert!(Vault::is_locked(dir.path()).unwrap());

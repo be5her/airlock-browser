@@ -380,7 +380,11 @@
   };
 
   // What the policy layer needs to know about an element before touching it.
+  const PAYFRAMES = ['stripe.com', 'braintree', 'adyen.com', 'checkout.com', 'paypal.com', 'squarecdn.com', 'squareup.com', 'klarna', 'worldpay.com', 'mollie.com']
+    .map((h) => `iframe[src*="${h}"]`).join();
   const facts = (el) => {
+    // Whatever is inside a button is the button.
+    el = el.closest('button') || el;
     const f = el.form instanceof HTMLFormElement ? el.form : el.closest('form');
     const form = isForm(f) ? f : null;
     const submits = !!form && ((el.tagName === 'BUTTON' && el.type === 'submit') || (el.tagName === 'INPUT' && /^(submit|image)$/.test(el.type)));
@@ -410,9 +414,14 @@
       password: el.type === 'password' || seenPassword.has(el) || /(current|new)-password/i.test(attr(el, 'autocomplete') || ''),
       disabled: isDisabled(el),
       submits,
+      // Enter here presses the form's default button.
+      enters: !!form && (el.tagName === 'SELECT' || (el.tagName === 'INPUT' && !/^(submit|image|button|reset|file)$/.test(el.type))),
       href,
       // The link opens another page, instead of being a button in disguise.
-      elsewhere: !!href && /^https?:/.test(href) && href.split('#')[0] !== document.URL.split('#')[0],
+      elsewhere: !!href && /^https?:/.test(href) && href.split('#')[0] !== document.URL.split('#')[0]
+        && el.tagName !== 'BUTTON' && !el.closest('a[href]').hasAttribute('onclick'),
+      // Card fields often live in a frame of the payment service.
+      payframe: !!document.querySelector(PAYFRAMES),
       multiline: el.tagName === 'TEXTAREA' || el.isContentEditable,
       hint: clip(clean(`${attr(el, 'title') || ''} ${attr(el, 'data-testid') || ''} ${attr(el, 'name') || ''} ${attr(el, 'id') || ''} ${attr(el, 'class') || ''}`).trim(), 300),
       form: target,
@@ -422,6 +431,16 @@
   const defaultButton = (form) => {
     const b = [...elementsOf(form)].find((c) => (c.tagName === 'BUTTON' && c.type === 'submit') || (c.tagName === 'INPUT' && /^(submit|image)$/.test(c.type)));
     return b ? nameOf(b) || b.value || '' : '';
+  };
+
+  // Loads the pictures that were left out so far.
+  const showImages = () => {
+    for (const i of document.images) {
+      if (i.complete && !i.naturalWidth && (i.src || i.srcset)) {
+        if (attr(i, 'srcset')) i.srcset = i.srcset;
+        else i.src = i.src;
+      }
+    }
   };
 
   // What the user is shown when asked about a step: the form as it is filled in, or
@@ -447,8 +466,9 @@
         const hidden = tag === 'INPUT' && c.type === 'hidden';
         const name = clean(nameOf(c)).trim() || attr(c, 'name') || c.id || '';
         // Hidden fields are mostly plumbing, but one can change what happens.
-        if (hidden && String(v).length > 60) continue;
-        fields.push([clip(name, 80) + (hidden ? ' (not shown on the page)' : ''), isSecret(c) ? '(hidden)' : clip(clean(String(v)).trim(), 500)]);
+        const text = clean(String(v)).trim();
+        const long = hidden && text.length > 60 ? `${text.slice(0, 60)}\u2026 (${text.length} characters)` : clip(text, 500);
+        fields.push([clip(name, 80) + (hidden ? ' (not shown on the page)' : ''), isSecret(c) ? '(hidden)' : long]);
       }
     }
     return { fields, context: box && box !== f ? clip(clean(box.innerText || '').trim(), 500) : '' };
@@ -716,7 +736,7 @@
 
   globalThis.__airlock = {
     doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
-    scrollBy, reveal, hasText, textAround, quietFor, factsOf, summary, activeFacts, elementOf, seen, hop, detail, mask, unmask,
+    scrollBy, reveal, hasText, textAround, quietFor, factsOf, summary, showImages, activeFacts, elementOf, seen, hop, detail, mask, unmask,
   };
   return tagOfDoc;
 }

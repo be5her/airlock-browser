@@ -12,6 +12,7 @@ use base64::Engine as _;
 use futures_util::future::join_all;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use crate::account::Binding;
@@ -27,6 +28,8 @@ use crate::snapshot::{FrameSnap, PageView, clip};
 
 const INJECT: &str = include_str!("inject.js");
 const WATCH: &str = include_str!("watch.js");
+/// How long a request or a dialog waits for the user.
+const HELD: Duration = Duration::from_secs(5 * 60);
 const MAIN_WORLD: &str = include_str!("main_world.js");
 const WORLD: &str = "airlock";
 pub(crate) const MAX_DOWNLOADS: u32 = 10;
@@ -47,6 +50,8 @@ pub struct Session {
     pub(crate) state: Mutex<State>,
     /// Serialises agent operations; holds what the agent last saw of each tab.
     pub(crate) op: tokio::sync::Mutex<HashMap<u32, PageView>>,
+    /// Whoever holds it asks about an ordinary change; the others wait for the answer.
+    changes: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct State {
@@ -87,20 +92,35 @@ pub(crate) struct State {
     pub uploads: Vec<tempfile::TempDir>,
 }
 
+impl State {
+    /// Whether the session or the person steering it needs to see pictures.
+    fn shows_images(&self) -> bool {
+        self.visual || self.control.user
+    }
+}
+
 /// What the user has agreed to, as far as the current step is concerned.
 #[derive(Default)]
 pub(crate) struct Consent {
-    /// The step itself was approved, and so is what it leads to.
-    pub step: bool,
-    /// Approvals whose request may still come, as with programs that let one undo
-    /// sending.
-    due: Vec<(Kind, Instant)>,
+    /// What was agreed to for this step. It covers requests of the same kind.
+    granted: Vec<Kind>,
+    /// Kind and tab of a step that was agreed to and has made no request yet. Some
+    /// programs send only after a while, so that one can undo it.
+    late: Option<(Kind, u32, Instant)>,
     /// Counts steps.
     serial: u64,
-    /// Requests stopped until the user answers.
+    /// Requests and dialogs stopped until the user answers.
     pub held: u32,
-    /// Question of a dialog that was turned down because nobody agreed to it.
-    pub dialog: Option<(Kind, String)>,
+    /// The last of these requests.
+    pub waiting: String,
+    /// Digests of requests the user did not agree to.
+    denied: HashSet<[u8; 32]>,
+    /// Tab with a dialog that is open for as long as the user is being asked.
+    pub asking: Option<u32>,
+    /// Why a dialog was turned down.
+    pub refused: Option<Error>,
+    /// The user did not agree to an ordinary change in this step.
+    declined: bool,
     /// When the agent last did something.
     last_step: Option<Instant>,
     /// When the current tool call has to return, answered or not.
@@ -109,13 +129,20 @@ pub(crate) struct Consent {
 
 impl Consent {
     const LATE: Duration = Duration::from_secs(60);
+    /// Requests one session can have waiting for the user.
+    const MOST: u32 = 16;
 
-    pub fn begin(&mut self) {
-        self.step = false;
+    /// Starts a step. `acts` is false for those that only look.
+    pub fn begin(&mut self, acts: bool) {
+        self.granted.clear();
         self.serial += 1;
-        self.due.retain(|(_, t)| t.elapsed() < Self::LATE);
-        self.dialog = None;
-        self.last_step = Some(Instant::now());
+        self.refused = None;
+        self.declined = false;
+        if acts {
+            // Or what was agreed to for one button would pay for the next.
+            self.late = None;
+            self.last_step = Some(Instant::now());
+        }
     }
 
     /// How long the current tool call can still wait for the user.
@@ -126,22 +153,32 @@ impl Consent {
     }
 
     /// The user agreed to the current step.
-    pub fn give(&mut self, kind: Kind) {
-        self.step = true;
-        self.due.push((kind, Instant::now()));
+    pub fn give(&mut self, kind: Kind, tab: u32) {
+        if kind == Kind::Handoff {
+            return;
+        }
+        self.granted.push(kind);
+        if !matches!(kind, Kind::Upload | Kind::Change) {
+            self.late = Some((kind, tab, Instant::now()));
+        }
     }
 
-    /// Whether a request has been agreed to. It counts as the one that was expected,
-    /// so that an approval is good for one step and not for the next one like it.
-    fn covers(&mut self, kind: Kind) -> bool {
-        let due = self
-            .due
-            .iter()
-            .position(|(k, t)| *k == kind && t.elapsed() < Self::LATE);
-        if let Some(i) = due {
-            self.due.remove(i);
+    /// Whether the current step has been agreed to as this kind of thing. An ordinary
+    /// change is part of whatever was agreed to.
+    pub fn granted(&self, kind: Kind) -> bool {
+        self.granted.contains(&kind) || kind == Kind::Change && !self.granted.is_empty()
+    }
+
+    /// Whether a request has been agreed to: any number of the kind while the step
+    /// runs, or the one that comes later.
+    fn covers(&mut self, kind: Kind, tab: u32, acting: bool) -> bool {
+        let late = self
+            .late
+            .is_some_and(|(k, t, at)| k == kind && t == tab && at.elapsed() < Self::LATE);
+        if late {
+            self.late = None;
         }
-        self.step || due.is_some()
+        late || acting && self.granted(kind)
     }
 }
 
@@ -175,6 +212,10 @@ pub(crate) struct Tab {
     pub status: Option<u16>,
     /// The page's main thread stopped answering.
     pub hung: bool,
+    /// The page asked for a navigation that has not begun yet.
+    going: Option<Instant>,
+    /// The page is the answer to a form that was sent.
+    pub posted: bool,
     watch: Watch,
 }
 
@@ -346,6 +387,7 @@ impl Session {
                 uploads: Vec::new(),
             }),
             op: tokio::sync::Mutex::new(HashMap::new()),
+            changes: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -405,6 +447,8 @@ impl Session {
                         navigations: 0,
                         status: None,
                         hung: false,
+                        going: None,
+                        posted: false,
                         watch: Watch::new(3),
                     },
                 );
@@ -549,7 +593,7 @@ impl Session {
     /// of signed-in sessions are checked against the account's sites.
     pub(crate) fn apply_resource_rules(&self, sid: &str) {
         let mut types = Vec::new();
-        if !self.state.lock().visual {
+        if !self.state.lock().shows_images() {
             types.extend(["Image", "Media", "Font"]);
         }
         if self.pinned().is_some() {
@@ -572,7 +616,8 @@ impl Session {
     /// How closely the agent is watched. Sessions without an account have little to
     /// lose; there only payments are asked about.
     pub(crate) fn guard(&self) -> Option<airlock_vault::Guard> {
-        self.pinned().map(|a| a.guard)
+        self.pinned()?;
+        self.account.get().map(|b| b.guard())
     }
 
     /// The account whose sites limit where this session may go.
@@ -647,7 +692,7 @@ impl Session {
             );
         }
         match str_of(p, "resourceType") {
-            "Image" | "Media" | "Font" if !st.visual => {
+            "Image" | "Media" | "Font" if !st.shows_images() => {
                 self.cdp.send(
                     Some(sid),
                     "Fetch.failRequest",
@@ -709,34 +754,58 @@ impl Session {
         let Some(mode) = self.guard() else {
             return false;
         };
-        if st.control.user {
+        // What the user does themselves needs no question.
+        if st.control.user && !st.acting {
             return false;
         }
         let r = &p["request"];
-        let (method, url) = (str_of(r, "method"), str_of(r, "url"));
+        let url = str_of(r, "url");
+        let given = str_of(r, "method").to_uppercase();
+        let method = r["headers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .find(|(k, _)| {
+                let k = k.to_ascii_lowercase();
+                matches!(
+                    &*k,
+                    "x-http-method-override" | "x-method-override" | "x-http-method"
+                )
+            })
+            .and_then(|(_, v)| v.as_str())
+            .map_or(given, str::to_uppercase);
         let body = r["postData"].as_str();
-        let mut verdict = guard::request(method, url, body);
-        if verdict == guard::Write::No
-            && p["resourceType"] == "Document"
-            && let Some(k) = guard::get(url)
-        {
-            verdict = guard::Write::Sensitive(k);
-        }
+        let verdict = guard::request(&guard::Request {
+            method: &method,
+            url,
+            body,
+            opened: p["resourceType"] == "Document",
+        });
         let host = url::Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default();
         let own = self.pinned().is_some_and(|a| a.covers(&host));
-        // What a page does by itself, long after the agent last touched it.
+        // An answer is for exactly this request, whatever else goes to the address.
+        let mut digest = Sha256::new();
+        for part in [&*method, url, body.unwrap_or_default()] {
+            digest.update((part.len() as u64).to_le_bytes());
+            digest.update(part);
+        }
+        let digest: [u8; 32] = digest.finalize().into();
+        // Pages save and report things by themselves all the time. Only what is
+        // sensitive is asked about however long after the agent's last step.
         let agents = st.acting
             || st
                 .consent
                 .last_step
-                .is_some_and(|t| t.elapsed() < Consent::LATE);
+                .is_some_and(|t| t.elapsed() < Consent::LATE)
+            // Pages try again by themselves after a refusal.
+            || st.consent.denied.contains(&digest);
         let kind = match (verdict, mode) {
             (guard::Write::No, _) => return false,
             (_, Guard::ReadOnly) => None,
-            (guard::Write::Sensitive(k), _) if agents => Some(k),
+            (guard::Write::Sensitive(k), _) => Some(k),
             (guard::Write::Plain, Guard::EveryChange) if agents && own => Some(Kind::Change),
             _ => return false,
         };
@@ -754,15 +823,44 @@ impl Session {
             self.fail_request(sid, &id);
             return true;
         };
-        if st.consent.covers(kind) || self.approvals.stands(&self.id, kind, &host) {
+        let tab = st.sids.get(sid).copied().unwrap_or_default();
+        let acting = st.acting;
+        if st.consent.covers(kind, tab, acting) || self.approvals.stands(&self.id, kind, &host) {
             return false;
         }
+        if st.consent.held >= Consent::MOST {
+            push_notice(
+                &mut st,
+                "blocked a request: too many are waiting for the user".into(),
+                None,
+            );
+            drop(st);
+            self.fail_request(sid, &id);
+            return true;
+        }
         st.consent.held += 1;
+        st.consent.waiting = what.clone();
         let serial = st.consent.serial;
         drop(st);
         let fields = body.map(body_fields).unwrap_or_default();
+        let key = format!("request {kind:?} {digest:x?}");
         let (this, sid, url) = (self.clone(), sid.clone(), url.to_string());
         tokio::spawn(async move {
+            // Ordinary changes come in bunches, and one answer is enough for a bunch.
+            let _turn = match kind {
+                Kind::Change => Some(this.changes.lock().await),
+                _ => None,
+            };
+            let settled = {
+                let st = this.state.lock();
+                let same = st.consent.serial == serial;
+                (kind == Kind::Change && same)
+                    .then(|| match st.consent.granted(kind) {
+                        true => Some(Outcome::Allowed),
+                        false => st.consent.declined.then_some(Outcome::Denied),
+                    })
+                    .flatten()
+            };
             let q = Question {
                 kind: Some(kind),
                 action: "The page is about to send a request".into(),
@@ -774,30 +872,25 @@ impl Session {
                 ..this.question(&url)
             };
             // The request itself waits, so there is no hurry.
-            let wait = Duration::from_secs(5 * 60);
-            let got = this
-                .approvals
-                .ask(q, format!("request {what}"), None, wait)
-                .await;
+            let got = match settled {
+                Some(o) => o,
+                None => this.approvals.ask(q, key, None, HELD).await,
+            };
             {
                 let mut st = this.state.lock();
-                st.consent.held -= 1;
-                let refused = match got {
-                    Outcome::Allowed => {
-                        // One question for what a single step sets off.
-                        st.consent.step |= st.consent.serial == serial;
-                        None
+                if kind == Kind::Change && st.consent.serial == serial {
+                    match got {
+                        Outcome::Allowed => st.consent.give(kind, tab),
+                        _ => st.consent.declined = true,
                     }
-                    Outcome::Denied => Some("the user declined it".to_string()),
-                    Outcome::Unanswered => Some("the user did not answer".into()),
-                    Outcome::NobodyThere => Some(
-                        "it needs the user's approval; ask them to open the Airlock app".into(),
-                    ),
-                };
-                if let Some(why) = refused {
+                }
+                if let Some(e) = refusal(got, kind) {
+                    if st.consent.denied.len() < 1000 {
+                        st.consent.denied.insert(digest);
+                    }
                     push_notice(
                         &mut st,
-                        format!("blocked {}: {why}", kind.describe()),
+                        format!("blocked: {}", e.message),
                         Some(format!("blocked request: {what}")),
                     );
                 }
@@ -811,8 +904,65 @@ impl Session {
             } else {
                 this.fail_request(&sid, &id);
             }
+            this.answered(tab);
         });
         true
+    }
+
+    /// One thing less that waits for the user. What it stopped starts only now.
+    fn answered(&self, tab: u32) {
+        let mut st = self.state.lock();
+        st.consent.held -= 1;
+        if let Some(t) = st.tabs.get_mut(&tab) {
+            let now = Instant::now();
+            t.watch.since = now;
+            t.watch.open.values_mut().for_each(|p| p.since = now);
+        }
+    }
+
+    /// Leaves a dialog open until the user has decided about it.
+    fn ask_about_dialog(
+        self: &Arc<Self>,
+        st: &mut State,
+        sid: &Arc<str>,
+        tab: u32,
+        kind: Kind,
+        message: String,
+        text: Option<String>,
+    ) {
+        st.consent.held += 1;
+        st.consent.asking = Some(tab);
+        let page = st.tabs.get(&tab).map(|t| t.url.clone()).unwrap_or_default();
+        let (this, sid) = (self.clone(), sid.clone());
+        tokio::spawn(async move {
+            let q = Question {
+                kind: Some(kind),
+                action: "Answer OK to a dialog".into(),
+                page: PageSays {
+                    label: message.clone(),
+                    ..Default::default()
+                },
+                ..this.question(&page)
+            };
+            let key = format!("dialog {message}");
+            let got = this.approvals.ask(q, key, None, HELD).await;
+            let mut reply = json!({ "accept": got == Outcome::Allowed });
+            if let Some(t) = text {
+                reply["promptText"] = t.into();
+            }
+            {
+                let mut st = this.state.lock();
+                st.consent.asking = None;
+                match refusal(got, kind) {
+                    Some(e) => st.consent.refused = Some(e),
+                    // Agent steps wait for the dialog, so this is still its step.
+                    None => st.consent.give(kind, tab),
+                }
+            }
+            this.cdp
+                .send(Some(&sid), "Page.handleJavaScriptDialog", reply);
+            this.answered(tab);
+        });
     }
 
     fn fail_request(&self, sid: &str, id: &Value) {
@@ -833,7 +983,7 @@ impl Session {
             account: self.account.get().map(|b| b.account().alias.clone()),
             goal: self.state.lock().goal.clone(),
             host: host.unwrap_or_default(),
-            url: redact::url(url),
+            url: clip(&redact::url(url), 2000),
             ..Default::default()
         }
     }
@@ -997,7 +1147,13 @@ impl Session {
                     tab.dom_ready = true;
                 }
             }
+            "Page.frameRequestedNavigation"
+                if p["frameId"] == tab.main_frame.as_str() && p["disposition"] == "currentTab" =>
+            {
+                tab.going = Some(Instant::now());
+            }
             "Page.frameStartedLoading" if p["frameId"] == tab.main_frame.as_str() => {
+                tab.going = None;
                 tab.dom_ready = false;
                 tab.expecting = false;
             }
@@ -1033,12 +1189,19 @@ impl Session {
                 };
                 let sensitive = (self.guard().is_some() && kind != "alert")
                     .then(|| guard::dialog(str_of(p, "message")))
-                    .flatten()
-                    .filter(|_| !st.consent.step);
+                    .flatten();
+                let sensitive = sensitive.filter(|k| !st.consent.granted(*k));
                 let answer = match (answer, sensitive) {
-                    (DialogAnswer::Accept(_), Some(k)) if kind != "beforeunload" => {
-                        st.consent.dialog = Some((k, clip(str_of(p, "message"), 500)));
-                        DialogAnswer::Dismiss
+                    (DialogAnswer::Accept(text), Some(k)) if kind != "beforeunload" => {
+                        let message = clip(str_of(p, "message"), 500);
+                        if self.guard() == Some(airlock_vault::Guard::ReadOnly) {
+                            st.consent.refused = Some(read_only(k));
+                            DialogAnswer::Dismiss
+                        } else if st.consent.asking.is_none() {
+                            return self.ask_about_dialog(st, sid, tab_id, k, message, text);
+                        } else {
+                            DialogAnswer::Dismiss
+                        }
                     }
                     (a, _) => a,
                 };
@@ -1050,9 +1213,7 @@ impl Session {
                     "{kind} dialog {}",
                     if accept { "accepted" } else { "dismissed" }
                 );
-                if st.consent.dialog.is_some() {
-                    msg.push_str(" until the user agrees");
-                } else if !accept {
+                if !accept && st.consent.refused.is_none() {
                     msg.push_str(" (repeat the step with dialog=\"accept\" to accept it)");
                 }
                 let said = format!("{kind} dialog said {:?}", clip(str_of(p, "message"), 300));
@@ -1094,6 +1255,9 @@ impl Session {
                     let req = &p["request"];
                     let (method, url) = (str_of(req, "method"), str_of(req, "url"));
                     tab.watch.started(key.clone(), !tab.dom_ready, method, url);
+                    if kind == "Document" && p["frameId"] == tab.main_frame.as_str() {
+                        tab.posted = method == "POST";
+                    }
                 }
                 if matches!(kind, "XHR" | "Fetch") {
                     st.net.started(
@@ -1461,6 +1625,12 @@ impl Session {
                 };
                 self.eval_in(&sid, ctx, expr).await
             };
+            let res = async {
+                tokio::select! {
+                    r = res => Ok(r),
+                    () = self.dialog_asks(tab) => Err(dialog_is_up()),
+                }
+            };
             // Our own calls take milliseconds. Silence means the page is stuck in a
             // loop; once that is known, don't wait as long again.
             let hung = self.with_tab(tab, |t| t.hung)?;
@@ -1468,6 +1638,7 @@ impl Session {
             let Ok(res) = tokio::time::timeout(limit, res).await else {
                 return Err(self.unresponsive(tab));
             };
+            let res = res?;
             if hung {
                 let _ = self.with_tab(tab, |t| t.hung = false);
             }
@@ -1487,6 +1658,14 @@ impl Session {
     }
 
     /// Records that the page's main thread is stuck.
+    /// Returns once a dialog of the page waits for the user. Until it is answered the
+    /// page does nothing at all.
+    pub(crate) async fn dialog_asks(&self, tab: u32) {
+        while self.state.lock().consent.asking != Some(tab) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
     pub(crate) fn unresponsive(&self, tab: u32) -> Error {
         let _ = self.with_tab(tab, |t| t.hung = true);
         Error::new(Code::PageUnresponsive, "the page stopped responding")
@@ -1768,17 +1947,21 @@ impl Session {
             }
             let s = {
                 let mut st = self.state.lock();
+                // The user decides now how it goes on, and that can take a while.
+                let waiting = st.consent.held > 0;
                 match st.tabs.get_mut(&tab) {
                     None => S::Gone,
-                    Some(t) if t.crashed => S::Gone,
+                    Some(t) if t.crashed || waiting => S::Gone,
                     Some(t) => {
                         let patience = if t.dom_ready {
                             Duration::from_secs(3)
                         } else {
                             Duration::from_secs(15)
                         };
+                        let going = |t: Instant| t.elapsed() < Duration::from_secs(1);
                         if !t.ready
                             || !t.dom_ready
+                            || t.going.is_some_and(going)
                             || t.watch.busy(patience)
                             || t.watch
                                 .last_end
@@ -1835,6 +2018,9 @@ impl Session {
     /// Waits until the page has handled the input and everything it started then has
     /// been reported. On a busy computer that takes longer than any fixed window.
     async fn input_done(&self, tab: u32, frame: Option<&str>) {
+        if self.state.lock().consent.held > 0 {
+            return;
+        }
         let Ok(Some(frame)) = self.with_tab(tab, |t| {
             t.watch.held.then(|| match frame {
                 Some(f) if t.frames.contains_key(f) => f.to_string(),
@@ -1954,8 +2140,9 @@ fn body_fields(body: &str) -> Vec<(String, String)> {
             v => vec![("body".into(), clip(&v.to_string(), 2000))],
         };
     }
-    if body.contains('=') && !body.contains('\n') {
-        return url::form_urlencoded::parse(body.as_bytes())
+    if body.starts_with("--") || body.contains('=') && !body.contains('\n') {
+        return guard::fields(body)
+            .into_iter()
             .take(40)
             .map(|(k, v)| {
                 let hide = redact::is_secret_name(&k) || redact::looks_like_token(&v);
@@ -1976,6 +2163,43 @@ pub(crate) fn push_notice(st: &mut State, text: String, page: Option<String>) {
         st.notices.pop_front();
     }
     st.notices.push_back(Notice { text, page });
+}
+
+pub(crate) fn dialog_is_up() -> Error {
+    Error::new(
+        Code::AwaitingUser,
+        "a dialog of the page is waiting for the user's answer",
+    )
+    .hint("the page goes on when the user has answered; use wait, or look again later")
+}
+
+/// Why something is not done, for the agent. `None` if it may be.
+pub(crate) fn refusal(got: Outcome, kind: Kind) -> Option<Error> {
+    let what = kind.describe();
+    Some(match got {
+        Outcome::Allowed => return None,
+        Outcome::Denied => Error::new(Code::Declined, format!("the user declined {what}"))
+            .hint("do not try to reach the same result another way; ask the user how to go on"),
+        Outcome::Unanswered => Error::new(
+            Code::AwaitingUser,
+            format!("the user has not answered yet; nothing was done ({what})"),
+        )
+        .hint("the question is still open in Airlock: repeat exactly this step to keep waiting"),
+        Outcome::NobodyThere => Error::new(
+            Code::ApprovalUnavailable,
+            format!("{what} needs the user's approval, and the Airlock app is not running"),
+        )
+        .hint("ask the user to open the Airlock app, then repeat the step"),
+    })
+}
+
+pub(crate) fn read_only(kind: Kind) -> Error {
+    let what = kind.describe();
+    Error::new(
+        Code::ReadOnlyAccount,
+        format!("this account is read-only, which rules out {what}"),
+    )
+    .hint("the user can change that in the Airlock app")
 }
 
 fn lost(msg: &str) -> CdpError {

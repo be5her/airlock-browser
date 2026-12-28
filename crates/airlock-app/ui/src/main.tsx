@@ -80,7 +80,8 @@ function Home() {
             <h1>Questions</h1>
             {questions.length === 0 && <p className="empty">Nothing to answer.</p>}
             {questions.map((q) => (
-              <div className="card" key={q.id}>
+              // A card that moves up starts over, or a click could hit another question.
+              <div className="card" key={`${q.id} ${questions[0]?.id}`}>
                 <Question q={q} onOpen={() => setPage({ session: q.session })} />
               </div>
             ))}

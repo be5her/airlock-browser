@@ -18,6 +18,8 @@ use crate::guard::Kind;
 /// it any more. A repeated step finds either.
 const KEPT: Duration = Duration::from_secs(10 * 60);
 const ANSWER_KEPT: Duration = Duration::from_secs(2 * 60);
+/// Open questions of one session. Nobody reads more.
+const MOST: usize = 24;
 
 /// What the user is asked. Everything in `page` was written by the website.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -31,6 +33,8 @@ pub struct Question {
     /// What the agent is doing, in our words.
     pub action: String,
     pub host: String,
+    /// The site around it, when this is about a frame of another site.
+    pub inside: Option<String>,
     pub url: String,
     /// The agent's words, when it asks for something itself.
     pub message: Option<String>,
@@ -208,11 +212,8 @@ impl Approvals {
         e.answer.send_replace(Some(answer));
         let standing = (answer == Answer::AllowSession)
             .then(|| {
-                Some((
-                    e.question.session.clone(),
-                    e.question.kind?,
-                    e.question.host.clone(),
-                ))
+                let kind = e.question.kind.filter(|k| k.repeats())?;
+                Some((e.question.session.clone(), kind, e.question.host.clone()))
             })
             .flatten();
         st.standing.extend(standing);
@@ -223,8 +224,7 @@ impl Approvals {
 
     /// Whether the user has already agreed to this kind of thing here.
     pub fn stands(&self, session: &str, kind: Kind, host: &str) -> bool {
-        // Files and handoffs are different every time.
-        !matches!(kind, Kind::Upload | Kind::Handoff)
+        kind.repeats()
             && self
                 .inner
                 .lock()
@@ -250,13 +250,31 @@ impl Approvals {
         picture: Option<Picture>,
         patience: Duration,
     ) -> Outcome {
+        let until = Instant::now() + patience;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let ask = self.ask_once(question.clone(), key.clone(), picture.clone(), left);
+            if let Some(o) = ask.await {
+                return o;
+            }
+        }
+    }
+
+    /// `None` when the answer went to somebody else who asked the same.
+    async fn ask_once(
+        &self,
+        question: Question,
+        key: String,
+        picture: Option<Picture>,
+        patience: Duration,
+    ) -> Option<Outcome> {
         if let Some(k) = question.kind
             && self.stands(&question.session, k, &question.host)
         {
-            return Outcome::Allowed;
+            return Some(Outcome::Allowed);
         }
         if !self.anybody_there() {
-            return Outcome::NobodyThere;
+            return Some(Outcome::NobodyThere);
         }
         let (id, mut answer) = {
             let mut st = self.inner.lock();
@@ -266,6 +284,9 @@ impl Approvals {
                 .iter()
                 .find(|(_, e)| e.key == key && e.question.session == question.session)
                 .map(|(id, _)| *id);
+            if open.is_none() && !st.make_room(&question.session) {
+                return Some(Outcome::Denied);
+            }
             let id = open.unwrap_or_else(|| {
                 st.next += 1;
                 let id = st.next;
@@ -309,14 +330,14 @@ impl Approvals {
             Ok(Err(_)) => Some(Answer::Deny),
             Err(_) => None,
         };
-        if got.is_some() {
-            self.inner.lock().entries.remove(&id);
-        }
+        // Once means once, however many asked the same.
+        let mine = got.is_some() && self.inner.lock().entries.remove(&id).is_some();
         drop(waiting);
         match got {
-            Some(Answer::Deny) => Outcome::Denied,
-            Some(_) => Outcome::Allowed,
-            None => Outcome::Unanswered,
+            Some(Answer::Deny) => Some(Outcome::Denied),
+            Some(Answer::AllowOnce) if !mine => None,
+            Some(_) => Some(Outcome::Allowed),
+            None => Some(Outcome::Unanswered),
         }
     }
 
@@ -331,6 +352,20 @@ impl Approvals {
 }
 
 impl Inner {
+    /// Drops the oldest abandoned question if there are too many. Returns false if
+    /// all are being waited for.
+    fn make_room(&mut self, session: &str) -> bool {
+        let mut own = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.question.session == session);
+        if own.clone().count() < MOST {
+            return true;
+        }
+        let old = own.find(|(_, e)| e.waiting == 0).map(|(id, _)| *id);
+        old.is_some_and(|id| self.entries.remove(&id).is_some())
+    }
+
     fn expire(&mut self) {
         self.entries.retain(|_, e| {
             e.waiting > 0
@@ -381,6 +416,20 @@ mod tests {
         assert_eq!(ask(Kind::Send, SHORT).await, Outcome::Allowed);
         assert_eq!(ask(Kind::Send, SHORT).await, Outcome::Unanswered);
 
+        // One yes is for one of those who asked the same.
+        a.answer(a.pending()[0].id, Answer::Deny);
+        assert_eq!(ask(Kind::Send, SHORT).await, Outcome::Denied);
+        let (one, two, ()) = tokio::join!(
+            ask(Kind::Send, Duration::from_millis(200)),
+            ask(Kind::Send, Duration::from_millis(200)),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(a.answer(a.pending()[0].id, Answer::AllowOnce));
+            }
+        );
+        assert!([one, two].contains(&Outcome::Allowed), "{one:?} {two:?}");
+        assert!([one, two].contains(&Outcome::Unanswered), "{one:?} {two:?}");
+
         // For the session, but only this kind.
         assert!(a.answer(a.pending()[0].id, Answer::AllowSession));
         assert_eq!(ask(Kind::Send, SHORT).await, Outcome::Allowed);
@@ -388,6 +437,12 @@ mod tests {
         assert_eq!(ask(Kind::Payment, SHORT).await, Outcome::Unanswered);
         a.session_closed("s1");
         assert!(a.pending().is_empty() && !a.stands("s1", Kind::Send, "a.b"));
+        // A flood pushes out what nobody waits for any more.
+        for i in 0..100 {
+            a.ask(question(Kind::Send), format!("{i}"), None, Duration::ZERO)
+                .await;
+        }
+        assert_eq!(a.pending().len(), MOST);
         drop(l);
         assert_eq!(ask(Kind::Send, LONG).await, Outcome::NobodyThere);
     }

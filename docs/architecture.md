@@ -60,6 +60,8 @@ kept as well; `airlock account undo` goes back to it.
 The user signs in through the app or `airlock account add`, in a visible browser window no agent is
 connected to. An agent then opens a session by account name. It never handles a password,
 cookie or token.
+Until the user saves or closes the window, the new state is only in memory: cancelling
+keeps the login that was there.
 
 An account never gets a Chrome profile directory. Its state (cookies, localStorage,
 sessionStorage, IndexedDB) is imported into a fresh in-memory context and exported again
@@ -68,7 +70,9 @@ through an empty document that Airlock serves for the origin: no request is made
 of the site's code runs. The same mechanism will serve forking a session (phase 4).
 
 A passphrase is optional. The outer key is then derived from it and the credential store's
-key together (Argon2id), so neither is enough alone. The app asks for it once after each
+key together (Argon2id), so neither is enough alone. Setting, changing or
+removing it replaces the key in the credential store, so an old copy of the vault cannot be
+opened with the new one. The app asks for it once after each
 start; locking closes the open accounts and forgets the key.
 
 - **One user at a time.** A lock file held by the process prevents two sessions from
@@ -105,29 +109,54 @@ Airlock looks at a step twice, because each look has a blind spot:
   called anything.
 - **At the request.** In sessions with an account, every document, fetch, XHR and beacon
   request that changes data is held in the browser before it leaves (`Fetch` domain,
-  workers included) and judged by method, path, GraphQL operation or RPC name. A
-  "Continue" button that places an order is caught here.
+  workers included) and judged by method, address, GraphQL operations and the fields that
+  name an operation in the query or the body (JSON, form or multipart). A "Continue"
+  button that places an order is caught here. This also applies to requests the page makes
+  long after the agent's last step.
 
 A sensitive step waits for the user. The question goes to the app with the element, the
-form's content, the text around it and a picture. An answer covers that one step and the
-request it leads to; "all of this kind" covers one kind on one host until the session
-ends. After the answer the page is looked at again, and if the element or the form
-changed meanwhile, nothing is done. A tool call waits 45 seconds, since clients give up
-after a minute. The question stays, and the agent repeats the step to pick up the answer.
-If nobody can be asked, the answer is no.
+form's content, the text around it and a picture.
 
-Each account has a mode: ask before sensitive steps (default), ask before every change, or
-let no change through. Sessions without an account ask only about payments and uploads,
-because there is nothing of the user's to damage.
+**What an answer covers.** This element, in this document, with this text and these
+fields around it, and requests *of the same kind* while the step runs, or one such request
+in the same tab within a minute. If the button says "Send" and the page also deletes
+something, that is a second question. A request that is asked about by itself is allowed
+once, for this address and body; an identical one asks again. "All of this kind" covers
+one kind on one host until the session ends; payments, security settings, access and files
+are asked about every time. After the answer the page is
+looked at again, and if anything of the above changed, nothing is done.
 
-Files are copied before the user is asked, so what was approved is what is uploaded.
-Airlock's own data cannot be uploaded.
+**While waiting.** A tool call waits 45 seconds, since clients give up after a minute. The
+question stays, and the agent repeats the step to pick up the answer. Requests and page
+dialogs are held up to five minutes, so nothing runs twice. If nobody can be asked, or
+too many questions are open, the answer is no.
 
-The judgement is a set of rules, not understanding. It misses a sensitive step whose
-button and request both look harmless, and data sent over a WebSocket, which the browser
-does not let us hold: there only the first look applies. For accounts where that matters,
-use a stricter mode; read-only refuses every changing request, and still not WebSocket
-messages.
+Each account has a mode:
+
+| Mode | Asks about | Refuses |
+| --- | --- | --- |
+| `sensitive` (default) | sensitive steps and requests | |
+| `every-change` | also every changing request to the account's sites while the agent acts and for a minute after; pages save things by themselves all the time, so later ones only when sensitive | |
+| `read-only` | | every changing request, whoever starts it, except ones known to only look something up |
+
+Sessions without an account ask only about payments and uploads, because there is nothing
+of the user's to damage.
+
+Files are copied before the user is asked, so what was approved is what is uploaded, and
+the same file with other contents is a new question. Airlock's own data cannot be
+uploaded.
+
+**What it cannot do.** The judgement is a set of rules, not understanding, and a help
+against mistakes and injected instructions, not a wall against a site that wants to
+deceive. It misses:
+
+- a sensitive step whose button and request both look harmless;
+- operations named in a language or an encoding the rules do not know, such as persisted
+  GraphQL queries sent by hash, or binary bodies;
+- data sent over a WebSocket or WebRTC, which the browser does not let us hold. There only
+  the look at the element applies, in every mode.
+
+For accounts where that matters, use a stricter mode, or do that part yourself.
 
 ## The app and its agents
 
@@ -135,7 +164,9 @@ messages.
 socket elsewhere) with a random name and a token that stand in a file in the user's data
 directory. The channel carries the agent tools only. An agent cannot answer a question,
 unlock the vault or change a setting through it, and sees only sessions it opened itself.
-They are closed when it disconnects.
+They are closed when it disconnects. When the app closes or applies new settings,
+`airlock mcp` answers what was open with an error, and finds or starts the app again for
+the next call.
 
 The two windows load only the app's own files, under a content security policy without
 inline scripts or network access. Each may call only the commands it needs
@@ -144,7 +175,9 @@ own words, without characters that reorder or hide it. The buttons of a question
 for a moment after it appears, and none is focused.
 
 Watching a session streams the live page. Taking over passes the user's mouse and keyboard
-to that same page, so nothing is moved or reloaded, and agent steps are refused meanwhile.
+to that same page, so nothing is moved or reloaded, and agent steps are refused meanwhile;
+one that is running stops at its next click or key. Pictures load while the user steers.
+Allowing a step gives the page back.
 The account stays pinned to its sites, and what the user does themselves is not
 questioned. Closing the window gives the page back.
 

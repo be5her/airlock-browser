@@ -48,9 +48,16 @@ pub struct Overview {
 
 #[tauri::command]
 pub async fn overview(app: State<'_, App>) -> Answered<Overview> {
-    let mut problems = app.problems.lock().clone();
-    let locked = app.engine.vault_locked().await.unwrap_or(false);
-    let accounts = match app.engine.accounts().await {
+    let engine = app.engine();
+    let mut problems: Vec<_> = {
+        let p = app.problems.lock();
+        let all = [&p.settings, &p.link, &p.browser];
+        all.into_iter().flatten().cloned().collect()
+    };
+    let locked = engine.vault_locked().await.unwrap_or(false);
+    let dir = engine.config().vault.dir.clone();
+    let passphrase = tokio::task::spawn_blocking(move || Vault::is_locked(&dir)).await;
+    let accounts = match engine.accounts().await {
         Ok(a) => a,
         Err(e) if e.code == Code::VaultLocked => Vec::new(),
         Err(e) => {
@@ -58,13 +65,7 @@ pub async fn overview(app: State<'_, App>) -> Answered<Overview> {
             Vec::new()
         }
     };
-    let mut sessions: Vec<_> = app
-        .engine
-        .sessions()
-        .await
-        .iter()
-        .map(|s| s.info())
-        .collect();
+    let mut sessions: Vec<_> = engine.sessions().await.iter().map(|s| s.info()).collect();
     sessions.sort_by(|a, b| (a.idle_seconds, &a.id).cmp(&(b.idle_seconds, &b.id)));
     let cli = std::env::current_exe()
         .unwrap_or_default()
@@ -72,11 +73,11 @@ pub async fn overview(app: State<'_, App>) -> Answered<Overview> {
     let settings = app.settings.lock().clone();
     Ok(Overview {
         locked,
-        passphrase: Vault::is_locked(&app.engine.config().vault.dir).unwrap_or(false),
+        passphrase: matches!(passphrase, Ok(Ok(true))),
         accounts,
         sessions,
         signing_in: app.signing_in.lock().as_ref().map(|s| s.name.clone()),
-        stale: settings != app.applied,
+        stale: settings != app.running.lock().applied,
         settings,
         problems,
         cli_found: cli.is_file(),
@@ -97,13 +98,10 @@ pub fn picture(app: State<'_, App>, id: u64) -> Option<Picture> {
 /// Returns false when nobody asks that any more.
 #[tauri::command]
 pub async fn answer(app: State<'_, App>, id: u64, answer: Answer) -> Answered<bool> {
-    let handoff = app
-        .approvals
-        .pending()
-        .into_iter()
-        .find(|p| p.id == id && p.question.kind == Some(Kind::Handoff));
-    // The user is done with what they took the page over for.
-    if let Some(p) = handoff
+    let asked = app.approvals.pending().into_iter().find(|p| p.id == id);
+    let goes_on = |p: &Pending| answer != Answer::Deny || p.question.kind == Some(Kind::Handoff);
+    // The agent can only go on with a page that the user has given back.
+    if let Some(p) = asked.filter(goes_on)
         && let Ok(s) = session(&app, &p.question.session).await
     {
         s.give_back();
@@ -125,7 +123,7 @@ pub fn take_shown(app: State<'_, App>) -> Option<String> {
 }
 
 async fn session(app: &App, id: &str) -> Answered<Arc<Session>> {
-    app.engine
+    app.engine()
         .sessions()
         .await
         .into_iter()
@@ -143,6 +141,7 @@ pub async fn watch_session(
     let s = self::session(&app, &session).await?;
     let mut screen = s.screen();
     drop(s);
+    let id = frames.id();
     let task = tokio::spawn(async move {
         loop {
             let frame = screen.borrow_and_update().clone();
@@ -156,13 +155,17 @@ pub async fn watch_session(
             }
         }
     });
-    app.watch(Some(task.abort_handle()));
+    app.watch(Some((id, task.abort_handle())));
     Ok(())
 }
 
+/// Stops the pictures of one channel, and not those of a newer one.
 #[tauri::command]
-pub fn unwatch(app: State<'_, App>) {
-    app.watch(None);
+pub fn unwatch(app: State<'_, App>, channel: u32) {
+    let mut watching = app.watching.lock();
+    if let Some((_, task)) = watching.take_if(|(id, _)| *id == channel) {
+        task.abort();
+    }
 }
 
 #[tauri::command]
@@ -211,7 +214,7 @@ pub async fn choose_files(
 
 #[tauri::command]
 pub async fn close_session(app: State<'_, App>, session: String) -> Answered<()> {
-    app.engine.close_session(&session).await.map_err(say)
+    app.engine().close_session(&session).await.map_err(say)
 }
 
 /// Reserves the one sign-in that can run at a time. The result tells it when the user
@@ -252,7 +255,8 @@ pub async fn add_account(
 ) -> Answered<String> {
     let name = name.trim();
     let finish = begin(&app, name)?;
-    let added = app.engine.add_account(name, url.trim(), &sites, finish);
+    let engine = app.engine();
+    let added = engine.add_account(name, url.trim(), &sites, finish);
     let done = added.await;
     end(&app, name, done)
 }
@@ -260,7 +264,7 @@ pub async fn add_account(
 #[tauri::command]
 pub async fn sign_in(app: State<'_, App>, name: String) -> Answered<String> {
     let finish = begin(&app, &name)?;
-    let done = app.engine.sign_in(&name, None, finish).await;
+    let done = app.engine().sign_in(&name, None, finish).await;
     end(&app, &name, done)
 }
 
@@ -277,7 +281,7 @@ async fn change<T: Send + 'static>(
     app: &App,
     f: impl FnOnce(&Arc<Vault>) -> Result<T, airlock_core::vault::Error> + Send + 'static,
 ) -> Answered<T> {
-    let vault = app.engine.vault().await.map_err(say)?;
+    let vault = app.engine().vault().await.map_err(say)?;
     tokio::task::spawn_blocking(move || f(&vault))
         .await
         .map_err(|e| e.to_string())?
@@ -298,7 +302,7 @@ pub async fn set_sites(app: State<'_, App>, name: String, sites: Vec<String>) ->
 
 #[tauri::command]
 pub async fn set_guard(app: State<'_, App>, name: String, guard: Guard) -> Answered<()> {
-    change(&app, move |v| v.set_guard(&name, guard)).await
+    app.engine().set_guard(&name, guard).await.map_err(say)
 }
 
 /// Returns false when there is no earlier login.
@@ -314,21 +318,24 @@ pub async fn remove_account(app: State<'_, App>, name: String) -> Answered<()> {
 
 #[tauri::command]
 pub async fn unlock(app: State<'_, App>, passphrase: Zeroizing<String>) -> Answered<()> {
-    app.engine.unlock_vault(passphrase).await.map_err(say)
+    app.engine().unlock_vault(passphrase).await.map_err(say)
 }
 
 #[tauri::command]
 pub async fn lock(app: State<'_, App>) -> Answered<()> {
-    app.engine.lock_vault().await.map_err(say)
+    app.engine().lock_vault().await.map_err(say)
 }
 
 #[tauri::command]
 pub async fn set_passphrase(
+    handle: AppHandle,
     app: State<'_, App>,
     current: Option<Zeroizing<String>>,
     new: Option<Zeroizing<String>>,
 ) -> Answered<()> {
-    app.engine.set_passphrase(current, new).await.map_err(say)
+    let done = app.engine().set_passphrase(current, new).await;
+    crate::update_lock_item(&handle).await;
+    done.map_err(say)
 }
 
 #[tauri::command]
@@ -338,12 +345,12 @@ pub fn save_settings(app: State<'_, App>, settings: Settings) -> Answered<()> {
         .save(&data_dir())
         .map_err(|e| format!("The settings could not be saved: {e}"))?;
     *app.settings.lock() = settings;
+    app.problems.lock().settings = None;
     Ok(())
 }
 
+/// Starts the browser again with the saved settings, which ends the open sessions.
 #[tauri::command]
-pub async fn restart(handle: AppHandle, app: State<'_, App>) -> Answered<()> {
-    app.engine.shutdown().await;
-    handle.request_restart();
-    Ok(())
+pub async fn apply_settings(handle: AppHandle) {
+    crate::replace_engine(&handle).await;
 }

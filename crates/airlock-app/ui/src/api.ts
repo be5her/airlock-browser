@@ -19,6 +19,8 @@ export interface Pending {
   kind: Kind | null;
   action: string;
   host: string;
+  /** The site around it, for a frame of another site. */
+  inside: string | null;
   url: string;
   message: string | null;
   page: { label: string; fields: [string, string][]; context: string };
@@ -85,9 +87,11 @@ export const api = {
   watch: (session: string, onFrame: (f: Frame) => void) => {
     const frames = new Channel<Frame>();
     frames.onmessage = onFrame;
-    return invoke<void>("watch_session", { session, frames });
+    const started = invoke<void>("watch_session", { session, frames });
+    started.catch((e) => console.error(e));
+    /** Stops it, also when it has not quite started. */
+    return () => void started.then(() => invoke<void>("unwatch", { channel: frames.id }), () => {});
   },
-  unwatch: () => invoke<void>("unwatch"),
   takeOver: (session: string) => invoke<void>("take_over", { session }),
   giveBack: (session: string) => invoke<void>("give_back", { session }),
   input: (session: string, input: UserInput) => invoke<void>("send_input", { session, input }),
@@ -106,7 +110,7 @@ export const api = {
   setPassphrase: (current: string | null, next: string | null) =>
     invoke<void>("set_passphrase", { current, new: next }),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
-  restart: () => invoke<void>("restart"),
+  applySettings: () => invoke<void>("apply_settings"),
 };
 
 export function useEvent(name: string, run: () => void) {

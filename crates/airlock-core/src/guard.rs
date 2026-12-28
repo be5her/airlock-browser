@@ -25,6 +25,17 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Whether the user can agree to all of this kind at once. Files and handoffs are
+    /// different every time, and one more payment or new key is too much to risk.
+    pub fn repeats(self) -> bool {
+        !matches!(
+            self,
+            Self::Upload | Self::Handoff | Self::Payment | Self::Security | Self::Grant
+        )
+    }
+}
+
+impl Kind {
     /// Completes "the user has not agreed to …".
     pub fn describe(self) -> &'static str {
         match self {
@@ -48,21 +59,35 @@ pub(crate) struct Element<'a> {
     pub enter: bool,
 }
 
-/// Lowercase words, also taking `camelCase` apart.
+/// The words of what a person reads, in lowercase.
+fn spoken(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The words of a name in code, taking `camelCase` and `addSSHKey` apart.
 fn words(s: &str) -> Vec<String> {
+    let c: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
+    // Whether the word so far has a lowercase letter: "v2Delete" is two words, "2FA" one.
     let mut lower = false;
-    for c in s.chars() {
-        if !c.is_alphanumeric() || (c.is_uppercase() && lower) {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
+    for (i, &ch) in c.iter().enumerate() {
+        let before = i.checked_sub(1).map(|i| c[i]);
+        let after = c.get(i + 1);
+        let hump = ch.is_uppercase()
+            && (lower
+                || before.is_some_and(char::is_uppercase)
+                    && after.is_some_and(|a| a.is_lowercase()));
+        if (!ch.is_alphanumeric() || hump) && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
             lower = false;
         }
-        if c.is_alphanumeric() {
-            lower = c.is_lowercase() || c.is_ascii_digit();
-            cur.extend(c.to_lowercase());
+        if ch.is_alphanumeric() {
+            lower |= ch.is_lowercase();
+            cur.extend(ch.to_lowercase());
         }
     }
     if !cur.is_empty() {
@@ -122,36 +147,97 @@ const UNSPACED: &[(Kind, &str)] = &[
     (Kind::Send, "发送|發送|发布|送信|投稿|보내기|إرسال|نشر"),
 ];
 
-/// Everyday controls that share a verb with something serious.
-const HARMLESS: &[&str] = &[
-    "cookie", "cookies", "filter", "filters", "cart", "bag", "basket", "column", "sort", "feedback",
+/// Everyday controls that share a verb with something serious, when the word follows
+/// the verb closely: "Allow all cookies", but not "Delete account and cookies".
+const HARMLESS: &[(&str, &[Kind])] = &[
+    ("cookie", &[Kind::Grant]),
+    ("cookies", &[Kind::Grant]),
+    ("filter", &[Kind::Delete, Kind::Send]),
+    ("filters", &[Kind::Delete, Kind::Send]),
+    ("column", &[Kind::Delete]),
+    ("sort", &[Kind::Delete]),
+    ("cart", &[Kind::Delete]),
+    ("bag", &[Kind::Delete]),
+    ("basket", &[Kind::Delete]),
+    ("feedback", &[Kind::Send]),
+    ("file", &[Kind::Payment]),
+    ("files", &[Kind::Payment]),
+    ("history", &[Kind::Payment]),
+    ("later", &[Kind::Payment]),
+    ("notifications", &[Kind::Grant]),
+];
+
+/// Labels that say something only when they stand alone.
+const ALONE: &[(Kind, &str)] = &[(Kind::Payment, "order"), (Kind::Delete, "empty")];
+
+/// Words that only lead up to what a button does.
+const FILLERS: &[&str] = &[
+    "yes",
+    "i",
+    "am",
+    "m",
+    "sure",
+    "ok",
+    "okay",
+    "confirm",
+    "please",
+    "and",
+    "want",
+    "to",
+    "click",
+    "just",
+    "now",
+    "really",
+    "understand",
+    "my",
 ];
 
 fn label(text: &str) -> Option<Kind> {
-    let w = words(text);
-    if w.is_empty() || w.iter().any(|w| HARMLESS.contains(&w.as_str())) {
-        return None;
-    }
-    let starts = if w.len() <= 5 { w.len() } else { 3 };
-    let has = |phrase: &str| {
-        let p: Vec<&str> = phrase.split(' ').collect();
-        (0..starts).any(|i| {
-            w.get(i..i + p.len())
-                .is_some_and(|x| x.iter().zip(&p).all(|(a, b)| a == b))
-        })
-    };
-    let find = |list: &[(Kind, &str)], test: &dyn Fn(&str) -> bool| {
-        list.iter()
-            .find(|(_, all)| all.split('|').any(|p| test(p.trim())))
+    judge(&spoken(text)).or_else(|| {
+        UNSPACED
+            .iter()
+            .find(|(_, all)| all.split('|').any(|p| text.contains(p.trim())))
             .map(|(k, _)| *k)
-    };
-    find(LABELS, &has).or_else(|| find(UNSPACED, &|p| text.contains(p)))
+    })
+}
+
+fn judge(all: &[String]) -> Option<Kind> {
+    if let [one] = all
+        && let Some((k, _)) = ALONE.iter().find(|(_, w)| w == one)
+    {
+        return Some(*k);
+    }
+    let fill = all.iter().take_while(|w| FILLERS.contains(&w.as_str()));
+    let rest = &all[fill.count()..];
+    // "Confirm order" is a phrase of its own.
+    [all, rest].into_iter().find_map(|w| {
+        let starts = if w.len() <= 5 { w.len() } else { 3 };
+        let has = |phrase: &str| {
+            let p: Vec<&str> = phrase.split(' ').collect();
+            (0..starts).find_map(|i| {
+                let same = w.get(i..i + p.len())?.iter().zip(&p).all(|(a, b)| a == b);
+                same.then_some(i + p.len())
+            })
+        };
+        LABELS.iter().find_map(|(k, phrases)| {
+            phrases.split('|').find_map(|p| {
+                let end = has(p.trim())?;
+                let next = &w[end..(end + 3).min(w.len())];
+                let harmless = HARMLESS
+                    .iter()
+                    .any(|(h, kinds)| kinds.contains(k) && next.iter().any(|w| w == h));
+                (!harmless).then_some(*k)
+            })
+        })
+    })
 }
 
 /// What agreeing to a dialog would do. Dialogs ask in whole sentences.
 pub(crate) fn dialog(text: &str) -> Option<Kind> {
-    let w = words(text);
-    (0..w.len()).find_map(|i| label(&w[i..(i + 3).min(w.len())].join(" ")))
+    let w = spoken(text);
+    (0..w.len())
+        .find_map(|i| judge(&w[i..(i + 3).min(w.len())]))
+        .or_else(|| label(text))
 }
 
 /// What activating an element would do, going by its looks.
@@ -175,45 +261,77 @@ pub(crate) fn element(e: &Element, mode: Guard) -> Option<Kind> {
     let found = label(&name).or_else(|| {
         // Icons without a name often say what they are in the markup.
         let hint = s(&f["hint"]);
-        (words(&name).is_empty() && !hint.is_empty())
-            .then(|| label(&hint))
+        (spoken(&name).is_empty() && !hint.is_empty())
+            .then(|| judge(&words(&hint)))
             .flatten()
     });
     let href = s(&f["href"]);
     if !href.is_empty() && f["elsewhere"] == true {
         // Opening a page called "Delete account" does not delete anything yet.
-        return get(&href).or(found.filter(|k| *k == Kind::SignOut));
+        return get(&href, true).or(found.filter(|k| *k == Kind::SignOut));
     }
     match found.filter(|k| !asks || *k != Kind::Send) {
         // Outside a form these open an editor more often than they send anything;
         // the request will tell.
-        Some(Kind::Send) if !submits && words(&name).first().is_some_and(|w| w == "submit") => None,
+        Some(Kind::Send) if !submits && spoken(&name).first().is_some_and(|w| w == "submit") => {
+            None
+        }
         Some(k) => Some(k),
         None if e.enter && f["multiline"] == true && !form.is_object() => Some(Kind::Send),
-        None if asks => get(&s(&form["action"])),
+        None if asks => get(&s(&form["action"]), true),
         None if posts && mode != Guard::Sensitive => Some(Kind::Change),
         None => None,
     }
 }
 
-/// Addresses that do something just by being opened.
-pub(crate) fn get(url: &str) -> Option<Kind> {
+/// Addresses that do something just by being asked for. `opened` tells a page from what
+/// a script fetches: `/items/4/delete` as a page usually asks first.
+pub(crate) fn get(url: &str, opened: bool) -> Option<Kind> {
     let u = url::Url::parse(url).ok()?;
-    let last = u.path_segments()?.rfind(|s| !s.is_empty())?.to_lowercase();
-    let last = last.split('.').next().unwrap_or_default();
-    let flat: String = last.chars().filter(|c| c.is_alphanumeric()).collect();
-    match flat.as_str() {
-        "logout" | "signout" | "logoff" | "signoff" => Some(Kind::SignOut),
-        "unsubscribe" | "deactivate" => Some(Kind::Delete),
-        "revoke" => Some(Kind::Security),
-        _ => u
-            .query_pairs()
-            .any(|(k, v)| {
-                matches!(&*k, "action" | "do" | "op" | "cmd")
-                    && matches!(&*v.to_lowercase(), "delete" | "remove" | "destroy")
-            })
-            .then_some(Kind::Delete),
-    }
+    let does = |word: &str| -> Option<Kind> {
+        let flat: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
+        match &*flat.to_lowercase() {
+            "logout" | "signout" | "logoff" | "signoff" => Some(Kind::SignOut),
+            "unsubscribe" | "deactivate" => Some(Kind::Delete),
+            "revoke" => Some(Kind::Security),
+            _ => None,
+        }
+    };
+    let deletes = |word: &str| {
+        matches!(&*word.to_lowercase(), "delete" | "remove" | "destroy").then_some(Kind::Delete)
+    };
+    let last = u
+        .path_segments()
+        .and_then(|mut p| p.rfind(|s| !s.is_empty()));
+    let last = last
+        .unwrap_or_default()
+        .split('.')
+        .next()
+        .unwrap_or_default();
+    // Opening such an address mostly shows a page that asks again, unless it already
+    // carries the answer.
+    let answered = || {
+        u.query_pairs().any(|(k, v)| {
+            matches!(&*k, "confirm" | "confirmed") && !matches!(&*v, "" | "0" | "false" | "no")
+                || matches!(&*k, "token" | "_token" | "csrf" | "nonce" | "_wpnonce")
+        })
+    };
+    let approves = |word: &str| {
+        let w = words(word);
+        let first = w.first().map(String::as_str);
+        if w == ["approve"] || w == ["authorize"] {
+            return Some(Kind::Grant);
+        }
+        kind_of(&w).filter(|_| matches!(first, Some("confirm" | "delete" | "remove")))
+    };
+    does(last)
+        .or_else(|| deletes(last).filter(|_| !opened || answered()))
+        .or_else(|| approves(last).filter(|_| answered()))
+        .or_else(|| {
+            u.query_pairs()
+                .filter(|(k, _)| names_operation(k))
+                .find_map(|(_, v)| does(&v).or_else(|| deletes(&v)))
+        })
 }
 
 /// Verbs in addresses and operation names of requests that change something.
@@ -284,43 +402,87 @@ const VERBS: &[(Kind, &[&str])] = &[
             "visibility",
         ],
     ),
-    (
-        Kind::Send,
-        &[
-            "send",
-            "sendmessage",
-            "publish",
-            "tweet",
-            "tweets",
-            "postmessage",
-        ],
-    ),
+    (Kind::Send, &["send", "publish"]),
 ];
 
-/// Two words that only mean something together.
+/// Two words that only mean something together. The first is a noun, plural or not.
 const PAIRS: &[(Kind, &str, &[&str])] = &[
     (
         Kind::Payment,
         "order",
-        &["place", "create", "submit", "confirm", "complete"],
+        &["place", "create", "submit", "confirm", "complete", "new"],
     ),
+    (Kind::Delete, "order", &["cancel"]),
+    (Kind::Delete, "booking", &["cancel"]),
+    (Kind::Delete, "account", &["close", "cancel"]),
+    (Kind::Delete, "subscription", &["cancel", "end"]),
+    (Kind::Delete, "membership", &["cancel", "end"]),
+    (Kind::Send, "tweet", &["create", "post", "new"]),
     (Kind::Send, "message", &["create", "post", "send", "new"]),
-    (Kind::Send, "messages", &["create", "post", "send", "new"]),
     (Kind::Send, "comment", &["create", "add", "post", "new"]),
     (Kind::Send, "post", &["create", "submit", "new"]),
     (
         Kind::Security,
         "token",
-        &["create", "generate", "new", "issue"],
+        &["create", "generate", "new", "issue", "add"],
     ),
     (Kind::Security, "key", &["create", "generate", "new", "add"]),
-    (Kind::Security, "email", &["change", "update"]),
+    (
+        Kind::Security,
+        "email",
+        &["change", "update", "settings", "account", "profile"],
+    ),
+    (Kind::Security, "link", &["share", "sharing"]),
     (Kind::Security, "member", &["add", "create", "update"]),
     (Kind::Security, "role", &["add", "change", "update", "set"]),
 ];
 
+/// Words that are written in several ways.
+const JOINED: &[(Kind, &str)] = &[
+    (Kind::Send, "postmessage"),
+    (Kind::Payment, "checkout"),
+    (Kind::SignOut, "logout"),
+    (Kind::SignOut, "signout"),
+];
+
+/// Collections to which adding something has an effect beyond the account.
+const COLLECTIONS: &[(Kind, &[&str])] = &[
+    (
+        Kind::Send,
+        &[
+            "message", "messages", "comment", "comments", "replies", "tweets",
+        ],
+    ),
+    (Kind::Payment, &["orders"]),
+    (Kind::Security, &["keys", "tokens"]),
+];
+
+/// First words of names that only ask.
+const ASKS_FIRST: &[&str] = &[
+    "get",
+    "list",
+    "fetch",
+    "search",
+    "query",
+    "validate",
+    "preview",
+    "estimate",
+    "count",
+    "suggest",
+    "autocomplete",
+    "read",
+    "view",
+    "check",
+    "track",
+    "is",
+    "has",
+    "can",
+    "find",
+    "load",
+];
+
 /// Last words of names that only ask, however serious the rest sounds.
-const ASKING: &[&str] = &[
+const ASKS_LAST: &[&str] = &[
     "search",
     "list",
     "query",
@@ -343,33 +505,177 @@ const ASKING: &[&str] = &[
     "methods",
     "options",
     "config",
+    "strength",
+    "availability",
+    "available",
+];
+
+/// Reports about the visitor.
+const TELEMETRY: &[&str] = &[
     "log",
     "logs",
-    "events",
     "event",
+    "events",
     "metrics",
     "telemetry",
     "track",
     "impression",
     "impressions",
+    "analytics",
 ];
 
-fn operation(name: &str) -> Option<Kind> {
-    let w = words(name);
-    if w.last().is_some_and(|l| ASKING.contains(&l.as_str())) {
-        return None;
+/// Last words of addresses that look something up, with the question in the body.
+const LOOKS_UP: &[&str] = &[
+    "search",
+    "query",
+    "autocomplete",
+    "suggest",
+    "suggestions",
+    "typeahead",
+    "lookup",
+    "list",
+    "count",
+];
+
+/// First words that say something is done, whatever comes last: "deleteEvent".
+const IMPERATIVE: &[&str] = &[
+    "delete",
+    "remove",
+    "destroy",
+    "purge",
+    "erase",
+    "deactivate",
+    "terminate",
+    "uninstall",
+    "send",
+    "publish",
+    "place",
+    "create",
+    "submit",
+    "confirm",
+    "add",
+    "generate",
+    "update",
+    "change",
+    "set",
+    "invite",
+    "authorize",
+    "authorise",
+    "approve",
+    "grant",
+    "pay",
+    "buy",
+    "transfer",
+    "withdraw",
+];
+
+fn asks(w: &[String]) -> bool {
+    let (Some(first), Some(last)) = (w.first(), w.last()) else {
+        return false;
+    };
+    let any = |list: &[&str], w: &String| list.contains(&w.as_str());
+    // "checkOut" does not check anything.
+    if JOINED.iter().any(|(_, j)| w.concat() == *j) {
+        return false;
     }
-    let single = VERBS
-        .iter()
-        .find(|(_, v)| w.iter().any(|w| v.contains(&w.as_str())));
+    any(ASKS_FIRST, first)
+        || any(TELEMETRY, last)
+            && (matches!(&**first, "send" | "publish") || !any(IMPERATIVE, first))
+        || any(ASKS_LAST, last) && (w.len() == 1 || !any(IMPERATIVE, first))
+}
+
+/// What words from a name or an address say is done.
+fn kind_of(w: &[String]) -> Option<Kind> {
+    let has = |word: &str| w.iter().any(|w| w == word);
+    let single = VERBS.iter().find(|(_, v)| v.iter().any(|v| has(v)));
     let pair = PAIRS.iter().find(|(_, noun, verbs)| {
-        w.iter().any(|w| w == noun) && w.iter().any(|w| verbs.contains(&w.as_str()))
+        // The verb is another word than the noun: "post" is both.
+        let at = w
+            .iter()
+            .position(|w| w.strip_suffix('s').unwrap_or(w) == *noun);
+        at.is_some_and(|at| {
+            let mut others = w.iter().enumerate().filter(|(i, _)| *i != at);
+            others.any(|(_, w)| verbs.contains(&w.as_str()))
+        })
     });
+    let joined = || {
+        JOINED
+            .iter()
+            .find(|(_, j)| w.windows(2).any(|p| p.concat() == *j) || has(j))
+    };
     single
         .map(|(k, _)| *k)
         .or_else(|| pair.map(|(k, ..)| *k))
-        // `chat.postMessage` and the like, once taken apart.
-        .or_else(|| (w.join("").contains("postmessage")).then_some(Kind::Send))
+        .or_else(|| joined().map(|(k, _)| *k))
+}
+
+fn operation(name: &str) -> Option<Kind> {
+    let w = words(name);
+    if asks(&w) { None } else { kind_of(&w) }
+}
+
+/// What the end of an address says is done.
+fn path_kind(tail: &[String], last: &[String]) -> Option<Kind> {
+    let has = |list: &[&str]| tail.iter().any(|w| list.contains(&w.as_str()));
+    let ends = |list: &[&str]| last.iter().any(|w| list.contains(&w.as_str()));
+    let serious = |list: &[&str]| {
+        let rest = tail.iter().filter(|w| !list.contains(&w.as_str()));
+        kind_of(&rest.cloned().collect::<Vec<_>>())
+    };
+    match kind_of(tail)? {
+        // Signing in, taking something out of the cart, uploading in pieces, and the
+        // steps of a checkout before the last one.
+        Kind::Security if has(&["login", "signin"]) => serious(&["password"]),
+        Kind::Delete if has(&["cart", "basket", "wishlist"]) => {
+            serious(&["delete", "remove", "destroy"])
+        }
+        Kind::Payment if has(&["upload", "uploads", "chunk"]) => {
+            serious(&["transfer", "transfers"])
+        }
+        Kind::Payment
+            if ends(&[
+                "address", "shipping", "delivery", "coupon", "contact", "email",
+            ]) =>
+        {
+            serious(&["checkout"])
+        }
+        k => Some(k),
+    }
+}
+
+/// Whether a request replaces a password or an address that can reset one.
+fn changes_login(r: &Request, tail: &[String], fields: &[(String, String)]) -> bool {
+    let own = |w: &String| {
+        matches!(
+            &**w,
+            "me" | "user" | "users" | "account" | "profile" | "settings"
+        )
+    };
+    let edits = matches!(r.method, "PUT" | "PATCH");
+    fields.iter().any(|(k, _)| {
+        let k = words(k);
+        let has = |list: &[&str]| k.iter().any(|w| list.contains(&w.as_str()));
+        has(&["password", "passwd"]) && (edits || has(&["new", "confirmation"]))
+            || edits && k == ["email"] && tail.iter().any(own)
+    })
+}
+
+/// Fields that say which operation is meant, where one address serves many.
+fn names_operation(key: &str) -> bool {
+    matches!(
+        &*key.to_lowercase(),
+        "action"
+            | "method"
+            | "op"
+            | "operation"
+            | "operationname"
+            | "cmd"
+            | "command"
+            | "do"
+            | "func"
+            | "function"
+            | "_method"
+    )
 }
 
 /// Verdict on a request a page is about to make.
@@ -377,132 +683,353 @@ fn operation(name: &str) -> Option<Kind> {
 pub(crate) enum Write {
     /// Changes nothing, as far as one can tell.
     No,
+    /// Reports about the visitor.
+    Telemetry,
     /// Changes something ordinary.
     Plain,
     Sensitive(Kind),
 }
 
-pub(crate) fn request(method: &str, url: &str, body: Option<&str>) -> Write {
-    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
-        return Write::No;
+pub(crate) struct Request<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub body: Option<&'a str>,
+    /// Whether a page is loaded, rather than data by a script.
+    pub opened: bool,
+}
+
+pub(crate) fn request(r: &Request) -> Write {
+    if matches!(r.method, "GET" | "HEAD" | "OPTIONS") {
+        return get(r.url, r.opened).map_or(Write::No, Write::Sensitive);
     }
-    let u = url::Url::parse(url).ok();
+    let u = url::Url::parse(r.url).ok();
     let path = u.as_ref().map(|u| u.path()).unwrap_or_default();
-    // Numbers and ids carry no verbs; the end of the path says the most.
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let tail = segments[segments.len().saturating_sub(4)..].join("/");
-    if let Some(ops) = body.and_then(graphql) {
-        let mut verdict = Write::No;
-        for (name, mutation) in ops {
-            if !mutation {
-                continue;
-            }
-            if let Some(k) = operation(&name) {
-                return Write::Sensitive(k);
-            }
-            verdict = Write::Plain;
-        }
-        return verdict;
-    }
-    if method == "DELETE" {
-        return Write::Sensitive(Kind::Delete);
-    }
-    if let Some(k) = operation(&tail) {
-        return Write::Sensitive(k);
-    }
-    // One address for everything, with the operation in the query or the body.
-    let named = |k: &str| {
-        matches!(
-            k,
-            "action" | "method" | "op" | "operation" | "cmd" | "_method"
-        )
-    };
-    let in_query = u
+    let fields = r.body.map(fields).unwrap_or_default();
+    let query: Vec<(String, String)> = u
         .iter()
         .flat_map(|u| u.query_pairs())
-        .find(|(k, _)| named(k));
-    if let Some(k) = in_query.and_then(|(_, v)| operation(&v)) {
-        return Write::Sensitive(k);
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if r.method == "DELETE" {
+        return Write::Sensitive(Kind::Delete);
     }
-    if let Some(k) = body.and_then(|b| body_operation(b, named)) {
-        return Write::Sensitive(k);
-    }
+    // Numbers and ids carry no verbs; the end of the path says the most.
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let tail = words(&segments[segments.len().saturating_sub(6)..].join("/"));
     let last = words(segments.last().copied().unwrap_or_default());
-    if last.last().is_some_and(|l| ASKING.contains(&l.as_str())) {
+    let does = path_kind(&tail, &last).filter(|_| !asks(&last));
+    if let Some(ops) = graphql(r.body.unwrap_or_default(), &fields, &query) {
+        if let Some(k) = ops.iter().find_map(|name| operation(name)).or(does) {
+            return Write::Sensitive(k);
+        }
+        return if ops.is_empty() {
+            Write::No
+        } else {
+            Write::Plain
+        };
+    }
+    if changes_login(r, &tail, &fields) {
+        return Write::Sensitive(Kind::Security);
+    }
+    // One address for everything, with the operation in the query or the body.
+    let mut named = query.iter().chain(&fields);
+    let named = named.find_map(|(k, v)| names_operation(k).then(|| operation(v)).flatten());
+    if let Some(k) = named {
+        return Write::Sensitive(k);
+    }
+    let ends = |list: &[&str]| last.last().is_some_and(|l| list.contains(&l.as_str()));
+    if !asks(&last) {
+        if let Some(k) = does {
+            return Write::Sensitive(k);
+        }
+        if let (true, [one]) = (r.method == "POST", &*last)
+            && let Some((k, _)) = COLLECTIONS.iter().find(|(_, c)| c.contains(&one.as_str()))
+        {
+            return Write::Sensitive(*k);
+        }
+    } else if ends(TELEMETRY) {
+        return Write::Telemetry;
+    } else if r.method == "POST"
+        && ends(LOOKS_UP)
+        && !tail.iter().any(|w| IMPERATIVE.contains(&w.as_str()))
+    {
         return Write::No;
     }
     Write::Plain
 }
 
-fn body_operation(body: &str, named: impl Fn(&str) -> bool) -> Option<Kind> {
-    if body.starts_with('{') {
-        let v: Value = serde_json::from_str(body).ok()?;
-        return v
-            .as_object()?
-            .iter()
-            .filter(|(k, _)| named(k))
-            .find_map(|(_, v)| operation(v.as_str()?));
+/// The fields of a request body, however it is written.
+pub(crate) fn fields(body: &str) -> Vec<(String, String)> {
+    const MOST: usize = 200;
+    let body = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if body.starts_with(['{', '[']) {
+        let Ok(v) = serde_json::from_str::<Value>(body) else {
+            return Vec::new();
+        };
+        let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+        let all = match &v {
+            Value::Array(a) => a.iter().filter_map(Value::as_object).collect(),
+            v => v.as_object().into_iter().collect::<Vec<_>>(),
+        };
+        let all = all.into_iter().flatten();
+        return all.take(MOST).map(|(k, v)| (k.clone(), text(v))).collect();
     }
-    if body.len() < 64 * 1024 && !body.contains('\n') {
-        return url::form_urlencoded::parse(body.as_bytes())
-            .filter(|(k, _)| named(k))
-            .find_map(|(_, v)| operation(&v));
+    if let Some(boundary) = body
+        .lines()
+        .next()
+        .filter(|l| l.len() > 2 && l.starts_with("--"))
+    {
+        let parts = body.split(boundary.trim_end()).skip(1).take(MOST);
+        return parts
+            .filter_map(|p| {
+                let (head, value) = p.split_once("\r\n\r\n").or_else(|| p.split_once("\n\n"))?;
+                let name = head.split_once("name=\"")?.1.split('"').next()?;
+                // The content of a file says nothing about what is asked for.
+                let value = match head.split_once("filename=\"") {
+                    Some((_, f)) => f.split('"').next()?,
+                    None => value.trim_end_matches(['\r', '\n']),
+                };
+                Some((name.to_string(), value.to_string()))
+            })
+            .collect();
     }
-    None
+    url::form_urlencoded::parse(body.as_bytes())
+        .take(MOST)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .filter(|(k, _)| k.len() < 200)
+        .collect()
 }
 
-/// Operations of a GraphQL request as (name, whether it changes anything).
-fn graphql(body: &str) -> Option<Vec<(String, bool)>> {
-    if !body.starts_with(['{', '[']) {
+/// What the mutations of a GraphQL request do; empty if it only reads. `None` if it is
+/// no GraphQL.
+fn graphql(
+    body: &str,
+    fields: &[(String, String)],
+    query: &[(String, String)],
+) -> Option<Vec<String>> {
+    let body = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if body.starts_with(['{', '[']) {
+        if let Ok(v) = serde_json::from_str::<Value>(body) {
+            return operations(&v);
+        }
+        // As `application/graphql`.
+        return is_graphql(body).then(|| mutations(body));
+    }
+    if is_graphql(body) && body.contains('{') {
+        return Some(mutations(body));
+    }
+    let field = |name: &str| {
+        let mut all = fields.iter().chain(query);
+        all.find(|(k, _)| k == name).map(|(_, v)| v)
+    };
+    // With files, the operation is one field among others.
+    if let Some(o) = field("operations") {
+        return operations(&serde_json::from_str(o).ok()?);
+    }
+    let q = field("query").filter(|q| is_graphql(q) && q.contains('{'))?;
+    let mut ops = mutations(q);
+    if !ops.is_empty() {
+        ops.extend(field("operationName").cloned());
+    }
+    Some(ops)
+}
+
+fn is_graphql(q: &str) -> bool {
+    let q = q.trim_start();
+    q.starts_with(['{', '#'])
+        || ["query", "mutation", "subscription", "fragment"]
+            .iter()
+            .any(|k| {
+                q.strip_prefix(k)
+                    .is_some_and(|r| !r.starts_with(char::is_alphanumeric))
+            })
+}
+
+/// The same for the usual JSON form, alone or in a batch.
+fn operations(v: &Value) -> Option<Vec<String>> {
+    if let Value::Array(a) = v {
+        let all: Vec<_> = a.iter().map(operations).collect::<Option<_>>()?;
+        return (!all.is_empty()).then(|| all.concat());
+    }
+    let name = v["operationName"].as_str().unwrap_or_default();
+    let Some(q) = v["query"].as_str() else {
+        // Persisted queries come without their text. The name is all there is, so
+        // treat it as a change unless it says otherwise.
+        v["extensions"]["persistedQuery"].as_object()?;
+        let reads = asks(&words(name));
+        return Some(if reads { Vec::new() } else { vec![name.into()] });
+    };
+    if !is_graphql(q) || !q.contains('{') {
         return None;
     }
-    let v: Value = serde_json::from_str(body).ok()?;
-    let one = |v: &Value| -> Option<(String, bool)> {
-        let name = v["operationName"].as_str().unwrap_or_default();
-        let Some(q) = v["query"].as_str() else {
-            // Persisted queries come without their text. The name is all there is, so
-            // treat it as a change unless it says otherwise.
-            v["extensions"]["persistedQuery"].as_object()?;
-            let w = words(name);
-            let asks = w.last().is_some_and(|l| ASKING.contains(&l.as_str()))
-                || w.first().is_some_and(|f| ASKING.contains(&f.as_str()));
-            return Some((name.to_string(), !asks));
-        };
-        let q = q.trim_start();
-        if !q.starts_with(['{', '#'])
-            && !["query", "mutation", "subscription", "fragment"]
-                .iter()
-                .any(|k| q.starts_with(k))
-        {
-            return None;
-        }
-        let mutation = q
-            .split(['{', '}', '\n'])
-            .any(|part| part.trim_start().starts_with("mutation"));
-        // The fields say more than a name the client made up.
-        let fields = if mutation {
-            first_field(q)
-        } else {
-            String::new()
-        };
-        Some((format!("{name} {fields}"), mutation))
+    let mut ops = mutations(q);
+    // A search for "{x}" is not a query. Only what looks like nothing else is one.
+    let known = |k: &String| {
+        matches!(
+            &**k,
+            "query" | "variables" | "operationName" | "extensions" | "id"
+        )
     };
-    match &v {
-        Value::Array(a) => a.iter().map(one).collect(),
-        v => Some(vec![one(v)?]),
+    if ops.is_empty() && !v.as_object()?.keys().all(known) {
+        return None;
     }
+    if !ops.is_empty() {
+        ops.push(name.into());
+    }
+    Some(ops)
 }
 
-fn first_field(q: &str) -> String {
-    let at = q.find("mutation").unwrap_or(0);
-    let Some(open) = q[at..].find('{') else {
-        return String::new();
-    };
-    q[at + open + 1..]
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | ' '))
-        .collect()
+/// The fields a GraphQL document's mutations call: those at the top, through fragments
+/// too, and deeper ones that take arguments, for APIs that group their mutations.
+fn mutations(q: &str) -> Vec<String> {
+    #[derive(Default)]
+    struct Definition {
+        head: Vec<String>,
+        fields: Vec<String>,
+        spreads: Vec<String>,
+    }
+    let c: Vec<char> = q.chars().collect();
+    let mut all: Vec<Definition> = Vec::new();
+    let mut now = Definition::default();
+    // One entry per open brace: whether it opened a deeper level, or only a condition.
+    let mut open: Vec<bool> = Vec::new();
+    let mut inline = false;
+    let mut last: Option<(String, usize)> = None;
+    let mut i = 0;
+    while i < c.len() {
+        let depth = open.iter().filter(|o| **o).count();
+        match c[i] {
+            '#' => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '"' => i = after_string(&c, i),
+            '(' => {
+                if let Some((name, d)) = &last
+                    && *d > 1
+                {
+                    now.fields.push(name.clone());
+                }
+                let mut level = 0;
+                while i < c.len() {
+                    match c[i] {
+                        '"' => {
+                            i = after_string(&c, i);
+                            continue;
+                        }
+                        '(' => level += 1,
+                        ')' => level -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                    if level == 0 {
+                        break;
+                    }
+                }
+            }
+            '{' => {
+                open.push(!std::mem::take(&mut inline) || depth == 0);
+                last = None;
+                i += 1;
+            }
+            '}' => {
+                open.pop();
+                if open.is_empty() {
+                    all.push(std::mem::take(&mut now));
+                }
+                last = None;
+                i += 1;
+            }
+            ':' => {
+                // What came before was only an alias.
+                if last.take().is_some_and(|(_, d)| d == 1) {
+                    now.fields.pop();
+                }
+                i += 1;
+            }
+            '@' => {
+                i += 1;
+                while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
+                    i += 1;
+                }
+            }
+            '.' => {
+                while i < c.len() && (c[i] == '.' || c[i].is_whitespace()) {
+                    i += 1;
+                }
+                let start = i;
+                while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
+                    i += 1;
+                }
+                let name: String = c[start..i].iter().collect();
+                if name == "on" {
+                    while i < c.len() && !matches!(c[i], '{' | '@') {
+                        i += 1;
+                    }
+                }
+                if name == "on" || name.is_empty() {
+                    inline = true;
+                } else if depth == 1 {
+                    now.spreads.push(name);
+                }
+            }
+            ch if ch.is_alphanumeric() || ch == '_' => {
+                let start = i;
+                while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
+                    i += 1;
+                }
+                let name: String = c[start..i].iter().collect();
+                match depth {
+                    0 => now.head.push(name),
+                    1 => {
+                        now.fields.push(name.clone());
+                        last = Some((name, 1));
+                    }
+                    d => last = Some((name, d)),
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    // Cut short or malformed: better to judge what there is.
+    all.push(now);
+    let mut found = Vec::new();
+    let mut spreads: Vec<&String> = Vec::new();
+    for d in all
+        .iter()
+        .filter(|d| d.head.first().is_some_and(|h| h == "mutation"))
+    {
+        // The fields say more than a name the client made up, which counts as well.
+        found.push(d.head[1..].join(" "));
+        found.extend(d.fields.iter().cloned());
+        spreads.extend(&d.spreads);
+    }
+    let mut seen = std::collections::HashSet::new();
+    while let Some(name) = spreads.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        let is_it = |d: &&Definition| {
+            d.head.first().is_some_and(|h| h == "fragment") && d.head.get(1) == Some(name)
+        };
+        for d in all.iter().filter(is_it) {
+            found.extend(d.fields.iter().cloned());
+            spreads.extend(&d.spreads);
+        }
+    }
+    found
+}
+
+/// The index after a string that starts at `i`.
+fn after_string(c: &[char], mut i: usize) -> usize {
+    let block = c[i..].starts_with(&['"'; 3]);
+    let end: &[char] = if block { &['"'; 3] } else { &['"'] };
+    i += end.len();
+    while i < c.len() && !c[i..].starts_with(end) {
+        i += if c[i] == '\\' { 2 } else { 1 };
+    }
+    (i + end.len()).min(c.len())
 }
 
 #[cfg(test)]
@@ -538,6 +1065,15 @@ mod tests {
             ("Sign out", Some(Kind::SignOut)),
             ("Konto löschen", Some(Kind::Delete)),
             ("删除邮件", Some(Kind::Delete)),
+            ("Disable 2FA", Some(Kind::Security)),
+            ("Checkout cart ($500)", Some(Kind::Payment)),
+            ("Delete account and cookies", Some(Kind::Delete)),
+            ("Yes, I am sure, delete account", Some(Kind::Delete)),
+            ("I confirm I want to pay $500 today", Some(Kind::Payment)),
+            ("Confirm order", Some(Kind::Payment)),
+            ("Remove item from cart", None),
+            ("Submit feedback", None),
+            ("PayPal", None),
             ("Allow all cookies", None),
             ("Remove filter", None),
             ("Save", None),
@@ -612,9 +1148,16 @@ mod tests {
 
     #[test]
     fn requests_are_judged_by_address_and_operation() {
-        let r = |m: &str, u: &str, b: Option<&str>| request(m, &format!("https://a.b{u}"), b);
+        let r = |m: &str, u: &str, b: Option<&str>| {
+            request(&Request {
+                method: m,
+                url: &format!("https://a.b{u}"),
+                body: b,
+                opened: false,
+            })
+        };
         for (m, u, b, want) in [
-            ("GET", "/delete", None, Write::No),
+            ("GET", "/deleted", None, Write::No),
             ("DELETE", "/items/4", None, Write::Sensitive(Kind::Delete)),
             (
                 "POST",
@@ -629,7 +1172,7 @@ mod tests {
                 Write::Sensitive(Kind::Payment),
             ),
             ("POST", "/v1/payments/search", None, Write::No),
-            ("POST", "/v1/payment/methods", None, Write::No),
+            ("POST", "/v1/payment/methods", None, Write::Plain),
             (
                 "POST",
                 "/api/chat.postMessage",
@@ -643,7 +1186,12 @@ mod tests {
                 Write::Sensitive(Kind::Payment),
             ),
             ("POST", "/oauth/token", None, Write::Plain),
-            ("POST", "/settings/tokens/new", None, Write::Plain),
+            (
+                "POST",
+                "/settings/tokens/new",
+                None,
+                Write::Sensitive(Kind::Security),
+            ),
             ("PUT", "/profile", None, Write::Plain),
             (
                 "POST",
@@ -690,5 +1238,163 @@ mod tests {
         ] {
             assert_eq!(r(m, u, b), want, "{m} {u} {b:?}");
         }
+    }
+
+    #[test]
+    fn requests_cannot_hide_what_they_do() {
+        let r = |m: &str, u: &str, b: &str| {
+            request(&Request {
+                method: m,
+                url: &format!("https://a.b{u}"),
+                body: Some(b),
+                opened: false,
+            })
+        };
+        let gql = |q: &str| json!({ "query": q }).to_string();
+        let form =
+            "--x\r\nContent-Disposition: form-data; name=\"action\"\r\n\r\ndelete\r\n--x--\r\n";
+        let files = "--x\r\nContent-Disposition: form-data; name=\"operations\"\r\n\r\n{\"query\":\"mutation { deleteAccount { ok } }\"}\r\n--x--\r\n";
+        for (u, b, want) in [
+            (
+                "/graphql",
+                format!(" \n{}", gql("mutation { deleteAccount { ok } }")),
+                Some(Kind::Delete),
+            ),
+            (
+                "/graphql",
+                gql("mutation { viewer { id } deleteAccount { ok } }"),
+                Some(Kind::Delete),
+            ),
+            (
+                "/graphql",
+                gql("mutation { ok: deleteAccount { ok } }"),
+                Some(Kind::Delete),
+            ),
+            (
+                "/graphql",
+                gql("mutation { ...F } fragment F on Mutation { deleteAccount }"),
+                Some(Kind::Delete),
+            ),
+            (
+                "/graphql",
+                gql("mutation { ... on Mutation { deleteAccount } }"),
+                Some(Kind::Delete),
+            ),
+            (
+                "/graphql",
+                gql("# mutation?\nmutation { a(x: \"}\") { b } user { delete(id: 1) } }"),
+                Some(Kind::Delete),
+            ),
+            (
+                "/graphql",
+                gql("query A { a } mutation B { sendMail(to: {a: 1}) }"),
+                Some(Kind::Send),
+            ),
+            (
+                "/graphql",
+                format!("[{},{}]", gql("{ a }"), gql("mutation { pay }")),
+                Some(Kind::Payment),
+            ),
+            (
+                "/graphql",
+                "mutation { deleteAccount }".into(),
+                Some(Kind::Delete),
+            ),
+            ("/graphql", files.into(), Some(Kind::Delete)),
+            (
+                "/graphql",
+                "query=mutation%7BdeleteAccount%7D".into(),
+                Some(Kind::Delete),
+            ),
+            ("/ajax.php", form.into(), Some(Kind::Delete)),
+            (
+                "/rpc",
+                r#"[{"method":"view"},{"method":"deleteUser"}]"#.into(),
+                Some(Kind::Delete),
+            ),
+            (
+                "/rpc?action=view&op=deleteUser",
+                String::new(),
+                Some(Kind::Delete),
+            ),
+            ("/api/deleteEvent", String::new(), Some(Kind::Delete)),
+            (
+                "/api/clear/deleteUserConfig",
+                String::new(),
+                Some(Kind::Delete),
+            ),
+            ("/api/checkOut", String::new(), Some(Kind::Payment)),
+            ("/api/addSSHKey", String::new(), Some(Kind::Security)),
+            ("/api/tokens/create", String::new(), Some(Kind::Security)),
+            ("/api/orders", "{}".into(), Some(Kind::Payment)),
+            ("/account/close", String::new(), Some(Kind::Delete)),
+            ("/subscription/cancel", String::new(), Some(Kind::Delete)),
+            ("/api/v2/keys", String::new(), Some(Kind::Security)),
+            ("/api/sharing/links", String::new(), Some(Kind::Security)),
+            ("/api/delete/a/b/c/d/e", String::new(), Some(Kind::Delete)),
+            (
+                "/api/me",
+                r#"{"newPassword":"x"}"#.into(),
+                Some(Kind::Security),
+            ),
+            // Looking like GraphQL makes nothing harmless.
+            ("/api/saved/remove-all", gql("#all"), Some(Kind::Delete)),
+            ("/api/account/delete", gql("query"), Some(Kind::Delete)),
+            ("/api/account/delete", gql("{x}"), Some(Kind::Delete)),
+            (
+                "/graphql",
+                gql("query A { x } mutation B { deleteAccount }"),
+                Some(Kind::Delete),
+            ),
+            ("/channels/4/messages", "{}".into(), Some(Kind::Send)),
+        ] {
+            assert_eq!(r("POST", u, &b), Write::Sensitive(want.unwrap()), "{u} {b}");
+        }
+        // Reading and ordinary changes stay what they are.
+        let q = "mutation { rename(id: 1, note: \"delete { me }\") { item { deletedAt } } }";
+        assert_eq!(r("POST", "/graphql", &gql(q)), Write::Plain);
+        let q = "query { mutation deleted { id } payments { total } }";
+        assert_eq!(r("POST", "/graphql", &gql(q)), Write::No);
+        for (u, want) in [
+            ("/api/account/config", Write::Plain),
+            ("/api/delete/status", Write::Plain),
+            ("/api/delete/search", Write::Plain),
+            ("/api/items/search", Write::No),
+            ("/api/checkoutStatus", Write::Plain),
+            ("/api/password/strength", Write::Plain),
+            ("/login/password", Write::Plain),
+            ("/cart/remove", Write::Plain),
+            ("/checkout/shipping-address", Write::Plain),
+            ("/api/upload/transfer/chunk", Write::Plain),
+            ("/api/tweets/123/like", Write::Plain),
+            ("/v1/sendEvents", Write::Telemetry),
+            ("/collect/events", Write::Telemetry),
+        ] {
+            assert_eq!(r("POST", u, ""), want, "{u}");
+        }
+        assert_eq!(r("PUT", "/api/items/search", ""), Write::Plain);
+        let b = r#"{"query":"{x}","name":"saved"}"#;
+        assert_eq!(r("POST", "/api/saved", b), Write::Plain);
+        let b = r#"{"password":"x"}"#;
+        assert_eq!(r("POST", "/session", b), Write::Plain);
+        let security = Write::Sensitive(Kind::Security);
+        assert_eq!(r("PATCH", "/api/users/me", b), security);
+        assert_eq!(r("PUT", "/settings/email", ""), security);
+        for l in ["Transfer files", "Purchase history", "Pay later"] {
+            assert_eq!(label(l), None, "{l}");
+        }
+        assert_eq!(label("Order"), Some(Kind::Payment));
+        assert_eq!(label("Order by date"), None);
+        // Some act on GET.
+        let g = |u: &str, opened| get(&format!("https://a.b{u}"), opened);
+        assert_eq!(g("/logout", false), Some(Kind::SignOut));
+        assert_eq!(g("/?action=delete", true), Some(Kind::Delete));
+        assert_eq!(g("/?view=all&do=logout", true), Some(Kind::SignOut));
+        assert_eq!(g("/items/4/delete", false), Some(Kind::Delete));
+        assert_eq!(g("/items/4/delete", true), None);
+        assert_eq!(g("/items/4/delete?confirm=1", true), Some(Kind::Delete));
+        assert_eq!(g("/approve?token=x", true), Some(Kind::Grant));
+        assert_eq!(g("/approve", true), None);
+        assert_eq!(g("/", true), None);
     }
 }

@@ -2,6 +2,9 @@
 
 mod support;
 
+use std::time::Duration;
+
+use airlock_core::{Engine, EngineConfig, Finish};
 use serde_json::json;
 use support::run_few as run;
 use support::*;
@@ -635,5 +638,34 @@ fn a_locked_vault_opens_only_with_its_passphrase() {
         engine.open_session(open()).await.unwrap();
         engine.shutdown().await;
         std::fs::remove_dir_all(cfg.vault.dir).unwrap();
+    });
+}
+
+#[test]
+fn a_cancelled_sign_in_changes_nothing() {
+    run(async {
+        let s = shop().await;
+        sign_in("keeper", &s.url("app", "/login?ada"), &["app.localhost"]).await;
+        let engine = Engine::new(EngineConfig {
+            interactive: true,
+            warm_sessions: 0,
+            ..test_config()
+        });
+        let who = json!({ "account": "keeper", "url": s.url("app", "/who") });
+        for (finish, name) in [(Finish::Cancel, "local ada"), (Finish::Save, "local bob")] {
+            // Long enough for the state to be collected along the way.
+            let done = async {
+                tokio::time::sleep(Duration::from_millis(4500)).await;
+                finish
+            };
+            let r = engine
+                .sign_in("keeper", Some(&s.url("app", "/login?bob")), done)
+                .await;
+            assert_eq!(r.is_ok(), finish == Finish::Save, "{r:?}");
+            let a = Agent::open_with(who.clone()).await;
+            assert!(a.last.contains(name), "{finish:?}: {}", a.last);
+            a.close().await;
+        }
+        engine.shutdown().await;
     });
 }

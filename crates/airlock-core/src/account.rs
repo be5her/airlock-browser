@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use airlock_vault::{Account, Lease};
+use airlock_vault::{Account, Guard, Lease};
 use futures_util::future::join_all;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,10 @@ struct Unrestored {
 /// An account in use by a session.
 pub(crate) struct Binding {
     lease: Arc<Lease>,
+    /// The mode can change while the account is open.
+    guard: Mutex<Guard>,
+    /// Nothing is written while this is set, since the user may still cancel.
+    draft: AtomicBool,
     /// Locked for the length of a save.
     stored: Arc<tokio::sync::Mutex<Stored>>,
     unrestored: Mutex<Unrestored>,
@@ -128,6 +133,8 @@ impl Binding {
         .await?
         .ok_or_else(|| not_signed_in(&lease.account.alias))?;
         Ok(Self {
+            guard: Mutex::new(lease.account.guard),
+            draft: AtomicBool::new(false),
             lease,
             secrets: RwLock::new(secrets),
             taught: Mutex::new(0),
@@ -141,6 +148,26 @@ impl Binding {
     /// Lets others use the account again. Nothing is saved after this.
     pub fn release(&self) {
         self.lease.release();
+    }
+
+    pub fn guard(&self) -> Guard {
+        *self.guard.lock()
+    }
+
+    pub fn set_guard(&self, guard: Guard) {
+        *self.guard.lock() = guard;
+    }
+
+    /// Keeps what is saved in memory until this is called again with `false`.
+    pub fn set_draft(&self, on: bool) {
+        self.draft.store(on, Ordering::SeqCst);
+    }
+
+    /// Writes down what was saved so far, when the browser has nothing more to add.
+    pub async fn commit(&self) -> Result<()> {
+        self.set_draft(false);
+        let stored = self.stored.clone().lock_owned().await;
+        write(self, stored).await.map(drop)
     }
 
     pub fn account(&self) -> &Account {
@@ -409,21 +436,21 @@ impl Session {
     /// them is passed on.
     pub(crate) async fn refresh_secrets(&self) {
         let Some(b) = self.account.get() else { return };
-        let page = {
+        let mains: Vec<_> = {
             let st = self.state.lock();
-            let t = st.tabs.get(&st.active).filter(|t| !t.crashed && !t.hung);
-            t.map(|t| (st.active, t.main_frame.clone()))
+            let live = st.tabs.iter().filter(|(_, t)| !t.crashed && !t.hung);
+            live.map(|(id, t)| (*id, t.main_frame.clone())).collect()
         };
-        let dump = async {
-            let (tab, frame) = page?;
-            let expr = format!("({STORAGE}).dump(false)");
-            let v = self.page_eval(tab, &frame, &expr).await.ok()?;
+        let expr = format!("({STORAGE}).dump(false)");
+        let dumps = mains.iter().map(async |(tab, frame)| {
+            let v = self.page_eval(*tab, frame, &expr).await.ok()?;
             serde_json::from_str::<Dump>(v.as_str()?).ok()
-        };
-        let (cookies, dump) = tokio::join!(self.cookies(), dump);
+        });
+        let (cookies, dumps) = tokio::join!(self.cookies(), join_all(dumps));
         let cookies = b.covered(cookies.unwrap_or_default());
-        let pairs = dump
+        let pairs = dumps
             .iter()
+            .flatten()
             .flat_map(|d| d.local.iter().chain(&d.session))
             // Caches, not credentials, and slow to search.
             .filter(|(_, v)| v.len() <= 64 * 1024);
@@ -521,6 +548,9 @@ async fn write(
     b: &Binding,
     mut stored: OwnedMutexGuard<Stored>,
 ) -> Result<OwnedMutexGuard<Stored>> {
+    if b.draft.load(Ordering::SeqCst) {
+        return Ok(stored);
+    }
     let lease = b.lease.clone();
     blocking(move || {
         let raw = Zeroizing::new(serde_json::to_vec(&stored.0).unwrap_or_default());

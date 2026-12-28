@@ -15,6 +15,9 @@ impl KeyStore for FixedKey {
     fn store(&self, _: &str, _: &Key) -> Result<()> {
         Ok(())
     }
+    fn forget(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[tokio::main]

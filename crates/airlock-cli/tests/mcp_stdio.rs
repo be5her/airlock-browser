@@ -155,3 +155,62 @@ fn hands_over_to_the_app() {
     assert!(!file.exists());
     rt.block_on(engine.shutdown());
 }
+
+/// The app may close and come back while an agent is connected.
+#[test]
+fn finds_the_app_again() {
+    let home = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let engine = rt.block_on(async { Engine::new(EngineConfig::default()) });
+    let _in = rt.enter();
+    let host = link::host(engine.clone(), home.path()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_airlock"))
+        .arg("mcp")
+        .env("AIRLOCK_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let mut from = BufReader::new(child.stdout.take().unwrap());
+    let mut hear = move || {
+        let mut l = String::new();
+        from.read_line(&mut l).unwrap();
+        serde_json::from_str::<Value>(&l).unwrap()
+    };
+    let init = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } } });
+    let call = |id: u32, name: &str, a: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": a } });
+    writeln!(to, "{init}").unwrap();
+    assert_eq!(hear()["id"], 0);
+    writeln!(to, "{}", call(1, "open_session", json!({}))).unwrap();
+    let r = hear()["result"]["content"][0]["text"].to_string();
+    let sid = r
+        .split("session: ")
+        .nth(1)
+        .unwrap()
+        .split("\\n")
+        .next()
+        .unwrap()
+        .to_string();
+
+    // It goes away in the middle of a call, which gets an answer all the same.
+    let long = json!({ "session": sid, "steps": [{ "action": "wait", "ms": 20000 }] });
+    writeln!(to, "{}", call(2, "act", long)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    drop(host);
+    let r = hear();
+    assert!(
+        r["id"] == 2 && r["error"]["message"].as_str().unwrap().contains("ended"),
+        "{r}"
+    );
+
+    // Nobody is there, and then somebody is.
+    let host = link::host(engine.clone(), home.path()).unwrap();
+    writeln!(to, "{}", call(3, "list_sessions", json!({}))).unwrap();
+    let r = hear();
+    assert!(r["id"] == 3 && r["result"].is_object(), "{r}");
+    drop(to);
+    assert!(child.wait().unwrap().success());
+    drop(host);
+    rt.block_on(engine.shutdown());
+}

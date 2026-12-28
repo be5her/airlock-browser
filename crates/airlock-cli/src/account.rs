@@ -194,6 +194,9 @@ async fn passphrase(engine: &Arc<Engine>, remove: bool) -> Result<()> {
         let p = ask_passphrase("Current passphrase: ")?;
         engine.unlock_vault(p.clone()).await?;
         Some(p)
+    } else if remove {
+        println!("There is no passphrase.");
+        return Ok(());
     } else {
         None
     };

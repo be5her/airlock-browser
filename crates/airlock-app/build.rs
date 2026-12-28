@@ -36,7 +36,7 @@ fn main() {
         "lock",
         "set_passphrase",
         "save_settings",
-        "restart",
+        "apply_settings",
     ]);
     tauri_build::try_build(Attributes::new().app_manifest(commands)).expect("tauri configuration");
 }

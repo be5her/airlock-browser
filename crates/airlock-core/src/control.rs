@@ -176,9 +176,33 @@ impl Session {
     }
 
     /// Hands the page to the user. The agent's next step fails until it is given back.
-    pub fn take_control(&self) -> Result<()> {
+    pub fn take_control(self: &Arc<Self>) -> Result<()> {
         self.active_tab()?;
-        self.state.lock().control.user = true;
+        let blind = {
+            let mut st = self.state.lock();
+            let already = std::mem::replace(&mut st.control.user, true);
+            !already && !st.visual
+        };
+        if blind {
+            // A person needs the pictures, for a captcha if for nothing else.
+            self.update_resource_rules();
+            let frames: Vec<_> = {
+                let st = self.state.lock();
+                let tab = st.tabs.get(&st.active);
+                let frames = tab.into_iter().flat_map(|t| t.frames.keys().cloned());
+                frames.map(|f| (st.active, f)).collect()
+            };
+            let this = self.clone();
+            tokio::spawn(async move {
+                let show = |(tab, f): (u32, String)| {
+                    let this = this.clone();
+                    async move {
+                        let _ = this.page_eval(tab, &f, "__airlock.showImages()").await;
+                    }
+                };
+                futures_util::future::join_all(frames.into_iter().map(show)).await;
+            });
+        }
         Ok(())
     }
 
@@ -204,6 +228,7 @@ impl Session {
                 json!({ "accept": false }),
             );
         }
+        self.update_resource_rules();
         self.save_account_soon();
     }
 

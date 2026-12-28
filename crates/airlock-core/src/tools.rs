@@ -13,6 +13,7 @@ use crate::action::{Observation, ObserveOptions, Step, parse_web_url};
 use crate::engine::{Engine, OpenOptions};
 use crate::error::{Code, Error, Result};
 use crate::session::Session;
+use crate::snapshot::clip;
 
 pub const INSTRUCTIONS: &str = "\
 Airlock is a browser built for agents. Open a session, then alternate act and observe.
@@ -305,7 +306,10 @@ impl Toolbox {
         let s = self
             .engine
             .open_session(OpenOptions {
-                goal: a.goal,
+                goal: clip(
+                    &a.goal.split_whitespace().collect::<Vec<_>>().join(" "),
+                    200,
+                ),
                 visual: a.visual,
                 account: a.account,
                 url: url.clone(),
@@ -333,6 +337,7 @@ impl Toolbox {
                 let e = failed.map_or_else(|e| e, |r| r.error.expect("checked above"));
                 let out = scrubbed(&s, Err(e)).await;
                 let _ = self.engine.close_session(&s.id).await;
+                self.mine.lock().remove(&s.id);
                 return Ok(out);
             }
         };

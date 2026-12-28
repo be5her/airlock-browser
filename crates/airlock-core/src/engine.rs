@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use airlock_cdp::{BrowserProcess, Cdp, Event, LaunchOptions};
-use airlock_vault::{Account, Lease, Vault};
+use airlock_vault::{Account, Guard, Lease, Vault};
 use futures_util::future::join_all;
 use parking_lot::Mutex;
 use rand::Rng;
@@ -42,6 +42,8 @@ pub struct Engine {
     /// Accounts are opened one at a time, so that a second caller finds the first
     /// one's session instead of a half-open one.
     opening: tokio::sync::Mutex<()>,
+    /// The engine whose window the user is signing in with.
+    signing: Mutex<Weak<Engine>>,
 }
 
 struct Browser {
@@ -74,17 +76,31 @@ impl Engine {
         Self::with_vault(cfg, Arc::default())
     }
 
+    /// An engine with other settings that takes the place of this one, once this one is
+    /// shut down. The vault stays unlocked and open questions stay where they are.
+    pub fn rebuilt(&self, cfg: EngineConfig) -> Arc<Self> {
+        let cfg = EngineConfig {
+            approvals: self.cfg.approvals.clone(),
+            vault: self.cfg.vault.clone(),
+            ..cfg
+        };
+        Self::with_vault(cfg, self.vault.clone())
+    }
+
     /// An engine for the user themselves, with visible windows and the same vault.
     pub(crate) fn interactive(&self) -> Arc<Self> {
         let cfg = EngineConfig {
             interactive: true,
-            headless: false,
+            // Tests sign in without a window.
+            headless: self.cfg.interactive && self.cfg.headless,
             warm_sessions: 0,
             block_trackers: false,
             max_tabs: 100,
             ..self.cfg.clone()
         };
-        Self::with_vault(cfg, self.vault.clone())
+        let engine = Self::with_vault(cfg, self.vault.clone());
+        *self.signing.lock() = Arc::downgrade(&engine);
+        engine
     }
 
     fn with_vault(cfg: EngineConfig, vault: Arc<Mutex<Option<Arc<Vault>>>>) -> Arc<Self> {
@@ -94,6 +110,7 @@ impl Engine {
             launches: AtomicU64::new(0),
             vault,
             opening: tokio::sync::Mutex::new(()),
+            signing: Mutex::default(),
         });
         tokio::spawn(reap_idle(Arc::downgrade(&engine)));
         engine
@@ -171,6 +188,7 @@ impl Engine {
     pub async fn lock_vault(self: &Arc<Self>) -> Result<()> {
         // Nobody may open an account in between.
         let _one = self.opening.lock().await;
+        self.end_signing_in().await;
         let open = self.sessions().await;
         let signed_in = open.iter().filter(|s| s.account.get().is_some());
         join_all(signed_in.map(|s| self.close_session(&s.id))).await;
@@ -179,6 +197,20 @@ impl Engine {
     }
 
     /// Sets, changes or removes the vault's passphrase.
+    /// Changes what agents may do with an account, also in the session that has it open.
+    pub async fn set_guard(self: &Arc<Self>, name: &str, guard: Guard) -> Result<()> {
+        let (vault, alias) = (self.vault().await?, name.to_string());
+        blocking(move || vault.set_guard(&alias, guard)).await?;
+        for s in self.sessions().await {
+            if let Some(b) = s.account.get()
+                && b.account().alias.eq_ignore_ascii_case(name)
+            {
+                b.set_guard(guard);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn set_passphrase(
         self: &Arc<Self>,
         current: Option<Zeroizing<String>>,
@@ -365,7 +397,16 @@ impl Engine {
     }
 
     /// Closes the browser and everything in it.
+    /// Closes the window for signing in and keeps what was done in it.
+    async fn end_signing_in(&self) {
+        let engine = self.signing.lock().upgrade();
+        if let Some(e) = engine {
+            Box::pin(e.shutdown()).await;
+        }
+    }
+
     pub async fn shutdown(&self) {
+        self.end_signing_in().await;
         let b = self.browser.lock().await.take();
         if let Some(b) = b {
             b.warm.lock().clear();

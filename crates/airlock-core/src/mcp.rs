@@ -15,7 +15,8 @@ use crate::tools::{INSTRUCTIONS, Toolbox};
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_MESSAGE: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_CALLS: usize = 32;
-const DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long answers may still take after the client has said its last word.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(20);
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;

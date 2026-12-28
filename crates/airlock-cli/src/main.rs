@@ -114,11 +114,8 @@ async fn main() -> ExitCode {
                         "airlock: the app is running, so its settings apply, not these options"
                     );
                 }
-                let left = link::relay(s, tokio::io::stdin(), tokio::io::stdout()).await;
-                if !left {
-                    eprintln!("airlock: the Airlock app was closed");
-                }
-                std::process::exit(if left { 0 } else { 1 });
+                link::relay(s, app, tokio::io::stdin(), tokio::io::stdout()).await;
+                std::process::exit(0);
             }
             let engine = Engine::new(a.into());
             let tools = Arc::new(Toolbox::new(engine.clone()));

@@ -22,6 +22,7 @@ base64.workspace = true
 similar.workspace = true
 futures-util.workspace = true
 rand.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]

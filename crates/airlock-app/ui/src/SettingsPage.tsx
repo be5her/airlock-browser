@@ -106,8 +106,10 @@ function Browser({ o, refresh }: { o: Overview; refresh: () => void }) {
         <button disabled={task.busy}>Save</button>
         {o.stale && (
           <>
-            <button type="button" className="primary" onClick={() => void task.run(api.restart)}>Restart Airlock</button>
-            <span className="fine">Changes apply after a restart, which ends open sessions.</span>
+            <button type="button" className="primary" disabled={task.busy} onClick={() => void task.run(api.applySettings).then(refresh)}>
+              Apply now
+            </button>
+            <span className="fine">The browser starts again, which ends open sessions.</span>
           </>
         )}
       </div>

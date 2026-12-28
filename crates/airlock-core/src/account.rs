@@ -16,6 +16,7 @@ use tokio::sync::OwnedMutexGuard;
 use zeroize::Zeroizing;
 
 use crate::error::{Code, Error, Result};
+use crate::relogin::Attempts;
 use crate::secrets::Secrets;
 use crate::session::Session;
 
@@ -26,14 +27,14 @@ const MAX_ORIGINS: usize = 24;
 /// Cookie of a site that cannot exist, present for as long as the jar is intact.
 const MARKER: &str = "airlock-marker";
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct StorageState {
+pub(crate) struct StorageState {
     cookies: Vec<Value>,
     origins: BTreeMap<String, OriginState>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct OriginState {
     local: Vec<(String, String)>,
@@ -62,7 +63,12 @@ struct Unrestored {
 
 /// An account in use by a session.
 pub(crate) struct Binding {
-    lease: Arc<Lease>,
+    pub lease: Arc<Lease>,
+    /// A copy to look around with. It cannot change anything, and is never saved.
+    pub snapshot: bool,
+    /// Host a login is stored for. It can be added while the account is open.
+    login: Mutex<Option<String>>,
+    pub attempts: Arc<Attempts>,
     /// The mode can change while the account is open.
     guard: Mutex<Guard>,
     /// Nothing is written while this is set, since the user may still cancel.
@@ -97,7 +103,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 impl Binding {
     /// Reads the account's state. `interactive` says that the user is about to sign
     /// in, which also mends an account whose state is lost.
-    pub async fn new(lease: Lease, interactive: bool) -> Result<Self> {
+    pub async fn new(lease: Lease, interactive: bool, attempts: Arc<Attempts>) -> Result<Self> {
         let lease = Arc::new(lease);
         let l = lease.clone();
         // Reading it and picking out the credentials takes a while when there is much.
@@ -120,19 +126,53 @@ impl Binding {
             };
             // The sites may have changed since.
             state.origins.retain(|o, _| covers_origin(&l.account, o));
-            let mut secrets = Secrets::default();
-            let areas = state.origins.values();
-            secrets.learn(
-                &state.cookies,
-                entries(areas.flat_map(|o| o.local.iter().chain(&o.session))),
-                state.origins.values().map(|o| &o.idb),
-            );
+            let secrets = credentials(&state);
             let hash = raw.map_or(0, |r| digest(&r));
             Ok(Some(((state, hash), secrets)))
         })
         .await?
         .ok_or_else(|| not_signed_in(&lease.account.alias))?;
-        Ok(Self {
+        Ok(Self::with(lease, false, stored, secrets, attempts))
+    }
+
+    /// A copy of an account's state: the one given, or else the one last saved.
+    pub async fn snapshot(
+        lease: Lease,
+        state: Option<StorageState>,
+        attempts: Arc<Attempts>,
+    ) -> Result<Self> {
+        let Some(state) = state else {
+            let b = Self::new(lease, false, attempts).await?;
+            return Ok(Self {
+                snapshot: true,
+                ..b
+            });
+        };
+        let (state, secrets) = blocking(move || {
+            let secrets = credentials(&state);
+            Ok((state, secrets))
+        })
+        .await?;
+        Ok(Self::with(
+            Arc::new(lease),
+            true,
+            (state, 0),
+            secrets,
+            attempts,
+        ))
+    }
+
+    fn with(
+        lease: Arc<Lease>,
+        snapshot: bool,
+        stored: Stored,
+        secrets: Secrets,
+        attempts: Arc<Attempts>,
+    ) -> Self {
+        Self {
+            snapshot,
+            login: Mutex::new(lease.account.login.clone()),
+            attempts,
             guard: Mutex::new(lease.account.guard),
             draft: AtomicBool::new(false),
             lease,
@@ -142,7 +182,29 @@ impl Binding {
             unrestored: Mutex::default(),
             saved_at: Mutex::new(Instant::now()),
             visited: Mutex::default(),
-        })
+        }
+    }
+
+    /// What was last read from the browser.
+    pub async fn state(&self) -> StorageState {
+        self.stored.lock().await.0.clone()
+    }
+
+    pub fn has_login(&self) -> bool {
+        self.login.lock().is_some()
+    }
+
+    pub fn login_host(&self) -> Option<String> {
+        self.login.lock().clone()
+    }
+
+    pub fn set_login_host(&self, host: Option<String>) {
+        *self.login.lock() = host;
+    }
+
+    /// Hides something from whatever is said about this session.
+    pub fn hide(&self, secret: &str) {
+        self.secrets.write().hide(secret);
     }
 
     /// Lets others use the account again. Nothing is saved after this.
@@ -151,6 +213,9 @@ impl Binding {
     }
 
     pub fn guard(&self) -> Guard {
+        if self.snapshot {
+            return Guard::ReadOnly;
+        }
         *self.guard.lock()
     }
 
@@ -204,6 +269,17 @@ impl Binding {
         });
         cookies
     }
+}
+
+fn credentials(state: &StorageState) -> Secrets {
+    let mut secrets = Secrets::default();
+    let areas = state.origins.values();
+    secrets.learn(
+        &state.cookies,
+        entries(areas.flat_map(|o| o.local.iter().chain(&o.session))),
+        state.origins.values().map(|o| &o.idb),
+    );
+    secrets
 }
 
 fn entries<'a>(
@@ -344,7 +420,7 @@ impl Session {
     /// Writes the account's current state to the vault. `last` also collects what
     /// is slow to read; use it when the session is about to end.
     pub async fn save_account(self: &Arc<Self>, last: bool) -> Result<()> {
-        let Some(b) = self.account.get() else {
+        let Some(b) = self.account.get().filter(|b| !b.snapshot) else {
             return Ok(());
         };
         let mut stored = b.stored.clone().lock_owned().await;

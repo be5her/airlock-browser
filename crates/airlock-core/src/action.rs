@@ -452,7 +452,7 @@ impl Session {
     }
 
     /// Gets the user's agreement, or an error that tells the agent what to do.
-    async fn consent(
+    pub(crate) async fn consent(
         self: &Arc<Self>,
         tab: u32,
         kind: Kind,
@@ -896,6 +896,9 @@ impl Session {
             "ask_user" => {
                 self.ask_user(tab, s).await?;
             }
+            "sign_in" => {
+                self.sign_in_again(tab).await?;
+            }
             "check" => {
                 let r = self.need_ref(tab, s).await?;
                 let want = s.checked.unwrap_or(true);
@@ -1023,7 +1026,7 @@ impl Session {
             }
             other => {
                 return Err(Error::bad(format!("unknown action {other:?}")).hint(
-                    "actions: navigate click type select check press hover scroll wait upload ask_user back forward reload switch_tab close_tab",
+                    "actions: navigate click type select check press hover scroll wait upload ask_user sign_in back forward reload switch_tab close_tab",
                 ));
             }
         }
@@ -1049,7 +1052,7 @@ impl Session {
         }
     }
 
-    async fn wait_for_page(&self, tab: u32) {
+    pub(crate) async fn wait_for_page(&self, tab: u32) {
         if self.settle(tab, None, NAV_CAP).await.timed_out {
             self.notice("the page is still loading");
         }
@@ -1133,10 +1136,11 @@ impl Session {
             Err(e) if e.code == Code::TabNotFound => self.new_tab().await?,
             Err(e) => return Err(e),
         };
-        self.navigate_tab(tab, &url).await
+        self.navigate_tab(tab, &url).await?;
+        self.sign_in_if_asked(tab, &url).await
     }
 
-    async fn navigate_tab(&self, tab: u32, url: &url::Url) -> Result<()> {
+    pub(crate) async fn navigate_tab(&self, tab: u32, url: &url::Url) -> Result<()> {
         let sid = self.tab_sid(tab)?;
         let mark = self.egress.denial_mark();
         if let Some(h) = url.host_str() {
@@ -1460,7 +1464,7 @@ impl Session {
         Ok(())
     }
 
-    async fn press(&self, tab: u32, sid: &str, chord: &Chord) -> Result<()> {
+    pub(crate) async fn press(&self, tab: u32, sid: &str, chord: &Chord) -> Result<()> {
         self.watch(tab, false);
         self.input(tab, sid, "Input.dispatchKeyEvent", chord.events().to_vec())
             .await

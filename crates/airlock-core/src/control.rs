@@ -71,6 +71,8 @@ pub struct SessionInfo {
     pub id: String,
     pub account: Option<String>,
     pub goal: String,
+    /// It works on a copy of the account that cannot change anything.
+    pub copy: bool,
     pub tabs: Vec<TabInfo>,
     /// The user is in control.
     pub user: bool,
@@ -143,6 +145,7 @@ impl Session {
             id: self.id.clone(),
             account: self.account.get().map(|b| b.account().alias.clone()),
             goal: st.goal.clone(),
+            copy: self.account.get().is_some_and(|b| b.snapshot),
             tabs: st
                 .tabs
                 .iter()

@@ -22,8 +22,9 @@ Refs stay valid until their page navigates.
 act returns what changed, so you rarely need observe after it. Batch steps that do not depend on \
 seeing the result, such as filling a form.
 To work in one of the user's accounts, pick it from list_accounts and pass it to open_session. \
-You never need a password: if an account turns out to be signed out, close its session and ask the \
-user to run `airlock account login NAME`.
+You never need a password: if an account turns out to be signed out, use the sign_in action, which \
+enters the login the user stored without showing it to you. If there is none, use ask_user. \
+To only read in an account, for example in several places at once, open it with read_only.
 Steps that pay, delete, send, grant access and the like wait for the user's approval in the Airlock \
 app. If the user declines, stop and ask; if they have not answered yet, repeat exactly the same step. \
 When only the user can continue (a captcha, a code from their phone, a password), use the ask_user \
@@ -83,6 +84,8 @@ impl ToolOutput {
 struct OpenArgs {
     url: Option<String>,
     account: Option<String>,
+    #[serde(default)]
+    read_only: bool,
     #[serde(default)]
     goal: String,
     #[serde(default)]
@@ -178,6 +181,7 @@ impl Toolbox {
                     "properties": {
                         "url": { "type": "string", "description": "http(s) address to load" },
                         "account": { "type": "string", "description": "Name from list_accounts. The session is signed in and limited to that account's sites; url defaults to its start page." },
+                        "read_only": { "type": "boolean", "description": "With account: work on a copy that cannot change anything. Opens even while the account is in use, as often as you like, so several pages can be read at once." },
                         "goal": { "type": "string", "description": "What this session is for, in a few words" },
                         "visual": { "type": "boolean", "description": "Load images, media and fonts. Slower; only for screenshots or image content. Can be changed later with navigate or reload." }
                     },
@@ -221,7 +225,7 @@ impl Toolbox {
                                 "properties": {
                                     "action": {
                                         "type": "string",
-                                        "enum": ["navigate", "click", "type", "select", "check", "press", "hover", "scroll", "wait", "back", "forward", "reload", "switch_tab", "close_tab", "upload", "ask_user"]
+                                        "enum": ["navigate", "click", "type", "select", "check", "press", "hover", "scroll", "wait", "back", "forward", "reload", "switch_tab", "close_tab", "upload", "ask_user", "sign_in"]
                                     },
                                     "ref": { "type": "string", "description": "Element ref such as \"kqx12\". Required for click, type, select, check, hover, upload; optional for press and scroll." },
                                     "text": { "type": "string", "description": "type: replaces the field's content. wait: text to wait for. With dialog=accept: the prompt answer. ask_user: what the user should do." },
@@ -312,6 +316,7 @@ impl Toolbox {
                 ),
                 visual: a.visual,
                 account: a.account,
+                read_only: a.read_only,
                 url: url.clone(),
             })
             .await?;
@@ -394,7 +399,11 @@ impl Toolbox {
                     Some(_) => "",
                     None => " (not signed in yet)",
                 };
-                format!("{}: {}{state}", a.alias, a.sites.join(", "))
+                let login = match a.login {
+                    Some(_) => " (sign_in works)",
+                    None => "",
+                };
+                format!("{}: {}{state}{login}", a.alias, a.sites.join(", "))
             })
             .collect();
         Ok(ToolOutput::text(lines.join("\n")))

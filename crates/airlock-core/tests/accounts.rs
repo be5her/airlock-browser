@@ -669,3 +669,194 @@ fn a_cancelled_sign_in_changes_nothing() {
         engine.shutdown().await;
     });
 }
+
+#[test]
+fn copies_of_an_account_can_look_but_not_touch() {
+    run(async {
+        let s = site(|r| match r.path.split('?').next().unwrap() {
+            "/login" => html("<script>localStorage.who = 'ada'; document.cookie = 'k=1; path=/'</script>signed in"),
+            "/set" => html("<script>localStorage.who = 'changed'; document.cookie = 'k=2; path=/'</script>set"),
+            "/" => html(
+                r#"<p id=o></p><script>o.textContent = localStorage.who + ' ' + document.cookie;
+                const go = (m, u) => fetch(u, { method: m }).then(() => o.textContent += ' done', () => o.textContent += ' refused');
+                </script><button onclick="go('POST', '/api/save')">Save</button><button onclick="go('POST', '/api/search')">Search</button>"#,
+            ),
+            _ => typed("text/plain", "x"),
+        })
+        .await;
+        sign_in("forked", &s.url("app", "/login"), &["app.localhost"]).await;
+        let home = s.url("app", "/");
+        let copy = json!({ "account": "forked", "url": home, "read_only": true });
+
+        // Copies need nobody's leave, and neither does the account next to them.
+        let mut early = Agent::open_with(copy.clone()).await;
+        assert!(early.last.contains("ada k=1"), "{}", early.last);
+        let mut a =
+            Agent::open_with(json!({ "account": "forked", "url": s.url("app", "/set") })).await;
+        // A copy shows the account as it is now, not as it was saved.
+        let (mut b, c) = tokio::join!(
+            Agent::open_with(copy.clone()),
+            Agent::open_with(copy.clone())
+        );
+        for x in [&b, &c] {
+            assert!(x.last.contains("changed k=2"), "{}", x.last);
+        }
+        let steps = json!([{ "action": "click", "ref": b.find("\"Save\"") }, { "action": "wait", "text": "refused" }]);
+        b.act(steps).await;
+        assert!(b.last.contains("read-only"), "{}", b.last);
+        assert_eq!(s.hits("/api/save").len(), 0);
+        b.page().await;
+        let steps = json!([{ "action": "click", "ref": b.find("\"Search\"") }, { "action": "wait", "text": "done" }]);
+        b.act(steps).await;
+
+        // What happens in a copy stays there.
+        early
+            .act(json!([{ "action": "navigate", "url": s.url("app", "/set") }]))
+            .await;
+        early.close().await;
+        a.act(json!([{ "action": "navigate", "url": home }])).await;
+        assert!(a.last.contains("changed k=2"));
+        for x in [a, b, c] {
+            x.close().await;
+        }
+        let r = tools()
+            .await
+            .call("open_session", json!({ "read_only": true }))
+            .await
+            .unwrap();
+        assert!(r.is_error, "a copy of nothing");
+    });
+}
+
+/// A site that signs people in with a name, a password and a code, in as many steps.
+async fn guarded_site() -> Site {
+    site(|r| {
+        let signed_in = r.headers.contains("sid=good");
+        let ok = |p: &str| p.to_string();
+        match (&*r.method, r.path.split('?').next().unwrap()) {
+            (_, "/home") if signed_in => html("Welcome back <a href=/out>x</a>"),
+            (_, "/deep") if signed_in => html("Deep page"),
+            ("GET", "/home" | "/deep") => html("").status(302).header("Location", "/login"),
+            (_, "/out") => html("bye").header("Set-Cookie", "sid=; Max-Age=0; Path=/"),
+            (_, "/begin") => html("<script>localStorage.x = 1; document.cookie = 'sid=old; path=/'</script>signed in"),
+            ("GET", "/login") => html(&ok(
+                "<title>Sign in</title><form method=post action=/login><input name=email type=email><button>Next</button></form>",
+            )),
+            ("POST", "/login") if r.body.contains("pass") && !r.body.contains("pass=s3cret%26word") => html(
+                "<title>Sign in</title>Wrong password<form method=post action=/login><input type=password name=pass><button>Sign in</button></form>",
+            ),
+            ("POST", "/login") if r.body.contains("pass") => html(
+                "<form id=f method=post action=/code><input name=otp maxlength=6 inputmode=numeric autocomplete=one-time-code><button>Verify</button></form>",
+            ),
+            ("POST", "/login") => html(&format!(
+                "<title>Sign in</title><p>{}</p><form method=post action=/login><input type=password name=pass><button>Sign in</button></form>",
+                r.body
+            )),
+            ("POST", "/code") => html("").status(302).header("Location", "/home").header("Set-Cookie", "sid=good; Path=/; HttpOnly"),
+            (_, "/evil") => html(
+                "<title>Sign in</title><form method=post action=\"http://other.localhost/steal\"><input name=email type=email><input type=password name=pass><button>Go</button></form>",
+            ),
+            (_, "/sudo") => html("<form method=post action=/login><input type=password name=pass><button>Confirm</button></form>"),
+            (_, "/echo") => html("your password is s3cret&amp;word"),
+            _ => html("?"),
+        }
+    })
+    .await
+}
+
+#[test]
+fn expired_logins_are_renewed_without_the_agent_seeing_them() {
+    use airlock_core::vault::Login;
+    run(async {
+        let s = guarded_site().await;
+        sign_in("again", &s.url("app", "/begin"), &["app.localhost"]).await;
+        let engine = tools().await.engine().clone();
+        let login = |password: &str, url: &str| Login {
+            url: s.url("app", url),
+            user: "ada@example.com".into(),
+            password: password.into(),
+            totp: Some("GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ".into()),
+        };
+        // Nowhere else than on the account's own sites, and not in the open.
+        for bad in ["http://example.com/login", "https://example.com/login"] {
+            let mut l = login("x", "/");
+            l.url = bad.into();
+            assert!(engine.set_login("again", Some(l)).await.is_err(), "{bad}");
+        }
+        let open = |path: &str| json!({ "account": "again", "url": s.url("app", path) });
+
+        // Without a stored login the agent is told whom to ask.
+        let mut a = Agent::open_with(open("/deep")).await;
+        a.try_act(json!([{ "action": "sign_in" }])).await;
+        assert!(
+            a.last.contains("USER_ONLY") && a.last.contains("ask_user"),
+            "{}",
+            a.last
+        );
+
+        // A wrong one is tried once and never again.
+        engine
+            .set_login("again", Some(login("wrong", "/login")))
+            .await
+            .unwrap();
+        a.try_act(json!([{ "action": "sign_in" }])).await;
+        assert!(a.last.contains("did not accept"), "{}", a.last);
+        let tries = |s: &Site| {
+            s.hits("/login")
+                .iter()
+                .filter(|h| h.body.contains("pass"))
+                .count()
+        };
+        assert_eq!(tries(&s), 1);
+        a.try_act(json!([{ "action": "sign_in" }])).await;
+        assert!(a.last.contains("not tried again"), "{}", a.last);
+        assert_eq!(tries(&s), 1);
+
+        // The right one works on the way to a page, and what the agent sees of it is
+        // the page.
+        engine
+            .set_login("again", Some(login("s3cret&word", "/login")))
+            .await
+            .unwrap();
+        a.act(json!([{ "action": "navigate", "url": s.url("app", "/deep") }]))
+            .await;
+        assert!(
+            a.last.contains("Deep page") && a.last.contains("signed in again"),
+            "{}",
+            a.last
+        );
+        let code = s.hits("/code")[0].body.clone();
+        assert!(code.starts_with("otp=") && code.len() == 10, "{code}");
+        a.act(json!([{ "action": "navigate", "url": s.url("app", "/echo") }]))
+            .await;
+        assert!(
+            a.last.contains("(hidden)") && !a.last.contains("s3cret"),
+            "{}",
+            a.last
+        );
+
+        // It was saved, so the next session starts signed in.
+        a.close().await;
+        let mut a = Agent::open_with(open("/deep")).await;
+        assert!(
+            a.last.contains("Deep page") && !a.last.contains("again"),
+            "{}",
+            a.last
+        );
+
+        // A page that would send it elsewhere gets nothing, nor does one that only
+        // wants the password: that is for the user to decide, who is not there.
+        for (path, why) in [("/evil", "another site"), ("/sudo", "APPROVAL_UNAVAILABLE")] {
+            engine
+                .set_login("again", Some(login("s3cret&word", path)))
+                .await
+                .unwrap();
+            a.act(json!([{ "action": "navigate", "url": s.url("app", "/echo") }]))
+                .await;
+            a.try_act(json!([{ "action": "sign_in" }])).await;
+            assert!(a.last.contains(why), "{path}: {}", a.last);
+        }
+        assert!(s.hits("/steal").is_empty());
+        a.close().await;
+    });
+}

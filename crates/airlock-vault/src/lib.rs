@@ -5,6 +5,7 @@
 //! - `index`: sealed list of accounts.
 //! - `accounts/<id>`: sealed browser state of one account.
 //! - `accounts/<id>.prev`: the same from before the last session that changed it.
+//! - `accounts/<id>.login`: sealed name and password, if the user stored them.
 //! - `accounts/<id>.lock`: held by whichever process has the account open.
 //!
 //! Everything sealed uses XChaCha20-Poly1305 with a fresh random nonce. The vault id
@@ -27,7 +28,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 pub use site::{covers, parse_site, site_of};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const FORMAT: u32 = 1;
 const MAGIC: &[u8; 4] = b"ALK1";
@@ -141,6 +142,21 @@ pub struct Account {
     pub saved: Option<u64>,
     #[serde(default)]
     pub guard: Guard,
+    /// Host for which a name and password are stored.
+    #[serde(default)]
+    pub login: Option<String>,
+}
+
+/// What signs an account in again. Kept apart from the account list, so that it is
+/// only in memory while it is used.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct Login {
+    /// The page that asks for it. It is given to no other host.
+    pub url: String,
+    pub user: String,
+    pub password: String,
+    /// Key of an authenticator app.
+    pub totp: Option<String>,
 }
 
 impl Account {
@@ -383,6 +399,7 @@ impl Vault {
             created: now(),
             saved: None,
             guard: Guard::default(),
+            login: None,
         };
         self.edit(|ix| {
             if ix
@@ -423,6 +440,40 @@ impl Vault {
         })
     }
 
+    /// Stores what signs an account in again, or forgets it. `host` is that of the
+    /// login's address.
+    pub fn set_login(&self, alias: &str, login: Option<(&str, &Login)>) -> Result<()> {
+        self.edit(|ix| {
+            let mut all = ix.accounts.iter_mut();
+            let a = all.find(|a| a.alias.eq_ignore_ascii_case(alias));
+            let a = a.ok_or_else(|| Error::NotFound(alias.to_string()))?;
+            let path = self.login_path(&a.id);
+            match login {
+                Some((host, l)) => {
+                    if !a.covers(host) {
+                        let why = "the account is not for this site".to_string();
+                        return Err(Error::BadSite(host.to_string(), why));
+                    }
+                    let raw = Zeroizing::new(serde_json::to_vec(l).expect("serialisable"));
+                    self.write_sealed(&path, &format!("{}/login", a.id), &raw)?;
+                }
+                None => remove_if_there(&path)?,
+            }
+            a.login = login.map(|(host, _)| host.to_string());
+            Ok(())
+        })
+    }
+
+    /// An account for reading only, whoever has it open.
+    pub fn peek(self: &Arc<Self>, alias: &str) -> Result<Lease> {
+        Ok(Lease {
+            account: self.account(alias)?,
+            vault: self.clone(),
+            kept: AtomicBool::new(false),
+            lock: Mutex::new(None),
+        })
+    }
+
     /// Deletes an account and its stored state. Fails while it is open.
     pub fn remove(self: &Arc<Self>, alias: &str) -> Result<()> {
         let lease = self.lease(alias)?;
@@ -433,6 +484,7 @@ impl Vault {
         })?;
         remove_if_there(&self.state_path(id))?;
         remove_if_there(&self.previous_path(id))?;
+        remove_if_there(&self.login_path(id))?;
         let lock = self.lock_path(id);
         drop(lease);
         let _ = remove_if_there(&lock);
@@ -499,6 +551,10 @@ impl Vault {
         self.dir.join("accounts").join(format!("{id}.prev"))
     }
 
+    fn login_path(&self, id: &str) -> PathBuf {
+        self.dir.join("accounts").join(format!("{id}.login"))
+    }
+
     fn lock_path(&self, id: &str) -> PathBuf {
         self.dir.join("accounts").join(format!("{id}.lock"))
     }
@@ -544,6 +600,17 @@ impl Lease {
     pub fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let id = &self.account.id;
         self.vault.read_sealed(&self.vault.state_path(id), id)
+    }
+
+    /// The stored name and password.
+    pub fn login(&self) -> Result<Option<Login>> {
+        let id = &self.account.id;
+        let path = self.vault.login_path(id);
+        let raw = self.vault.read_sealed(&path, &format!("{id}/login"))?;
+        raw.map(|r| {
+            serde_json::from_slice(&r).map_err(|_| Error::Damaged(path.display().to_string()))
+        })
+        .transpose()
     }
 
     /// Frees the account for others now, whoever still holds a reference to this.

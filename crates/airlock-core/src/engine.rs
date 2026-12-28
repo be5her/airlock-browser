@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use airlock_cdp::{BrowserProcess, Cdp, Event, LaunchOptions};
-use airlock_vault::{Account, Guard, Lease, Vault};
+use airlock_vault::{Account, Guard, Lease, Login, Vault};
 use futures_util::future::join_all;
 use parking_lot::Mutex;
 use rand::Rng;
@@ -19,6 +19,7 @@ use crate::account::{Binding, blocking};
 use crate::config::EngineConfig;
 use crate::egress::{Egress, EgressPolicy};
 use crate::error::{Code, Error, Result};
+use crate::relogin::Attempts;
 use crate::session::Session;
 
 #[derive(Debug, Clone, Default)]
@@ -28,6 +29,9 @@ pub struct OpenOptions {
     pub visual: bool,
     /// Sign in with this stored account.
     pub account: Option<String>,
+    /// Work on a copy of the account that cannot change anything. Any number of them
+    /// can be open, next to the one session that has the account itself.
+    pub read_only: bool,
     /// Where the session will go first. Checked against the account's sites before
     /// any work is done; opening does not navigate.
     pub url: Option<url::Url>,
@@ -44,6 +48,8 @@ pub struct Engine {
     opening: tokio::sync::Mutex<()>,
     /// The engine whose window the user is signing in with.
     signing: Mutex<Weak<Engine>>,
+    /// How often accounts were signed in with a stored login.
+    attempts: Arc<Attempts>,
 }
 
 struct Browser {
@@ -111,6 +117,7 @@ impl Engine {
             vault,
             opening: tokio::sync::Mutex::new(()),
             signing: Mutex::default(),
+            attempts: Arc::default(),
         });
         tokio::spawn(reap_idle(Arc::downgrade(&engine)));
         engine
@@ -211,6 +218,43 @@ impl Engine {
         Ok(())
     }
 
+    /// Stores what signs an account in again when its login has expired, or forgets it.
+    pub async fn set_login(self: &Arc<Self>, name: &str, login: Option<Login>) -> Result<()> {
+        let host = match &login {
+            Some(l) => {
+                let url = crate::action::parse_web_url(&l.url)?;
+                let host = url.host_str().unwrap_or_default().to_string();
+                let local = host == "localhost"
+                    || host.ends_with(".localhost")
+                    || self.cfg.private_hosts.contains(&host);
+                if url.scheme() != "https" && !local {
+                    return Err(Error::bad(
+                        "the address has to start with https, or the password could be read on its way",
+                    ));
+                }
+                if l.user.trim().is_empty() || l.password.is_empty() {
+                    return Err(Error::bad("a name and a password are needed"));
+                }
+                if let Some(t) = &l.totp {
+                    crate::totp::Totp::parse(t)?;
+                }
+                Some(host)
+            }
+            None => None,
+        };
+        let vault = self.vault().await?;
+        let (alias, to) = (name.to_string(), host.clone());
+        blocking(move || vault.set_login(&alias, to.as_deref().zip(login.as_ref()))).await?;
+        for s in self.sessions().await {
+            if let Some(b) = s.account.get()
+                && b.account().alias.eq_ignore_ascii_case(name)
+            {
+                b.set_login_host(host.clone());
+            }
+        }
+        Ok(())
+    }
+
     pub async fn set_passphrase(
         self: &Arc<Self>,
         current: Option<Zeroizing<String>>,
@@ -238,7 +282,7 @@ impl Engine {
 
     async fn lease(self: &Arc<Self>, alias: &str) -> Result<Lease> {
         let using = |s: &Arc<Session>| {
-            let b = s.account.get();
+            let b = s.account.get().filter(|b| !b.snapshot);
             b.is_some_and(|b| b.account().alias.eq_ignore_ascii_case(alias))
         };
         // One that is closing frees the account as soon as it is saved.
@@ -259,7 +303,7 @@ impl Engine {
                     Code::AccountInUse,
                     format!("account {alias:?} is already open as session {}", s.id),
                 )
-                .hint("use that session, or close it first"));
+                .hint("use that session, or close it first; to only look around, open a copy with read_only"));
             }
         }
         let v = self.vault().await.inspect_err(|e| {
@@ -273,6 +317,30 @@ impl Engine {
             return Err(crate::account::not_signed_in(alias));
         }
         Ok(lease)
+    }
+
+    /// A copy of an account as it is now.
+    async fn copy(self: &Arc<Self>, alias: &str) -> Result<Binding> {
+        let v = self.vault().await.inspect_err(|e| {
+            if e.code == Code::VaultLocked {
+                self.cfg.approvals.locked_out();
+            }
+        })?;
+        let name = alias.to_string();
+        let lease = blocking(move || v.peek(&name)).await?;
+        let open = self.sessions().await.into_iter().find(|s| {
+            let b = s.account.get().filter(|b| !b.snapshot);
+            b.is_some_and(|b| b.account().id == lease.account.id)
+        });
+        let state = match open {
+            Some(s) => {
+                // It may have moved on since the last save.
+                let _ = s.save_account(false).await;
+                Some(s.account.get().expect("checked").state().await)
+            }
+            None => None,
+        };
+        Binding::snapshot(lease, state, self.attempts.clone()).await
     }
 
     pub async fn open_session(self: &Arc<Self>, opts: OpenOptions) -> Result<Arc<Session>> {
@@ -291,18 +359,26 @@ impl Engine {
     }
 
     async fn open(self: &Arc<Self>, opts: OpenOptions) -> Result<Arc<Session>> {
+        if opts.read_only && opts.account.is_none() {
+            return Err(Error::bad("read_only needs an account"));
+        }
         let _one = match opts.account {
-            Some(_) => Some(self.opening.lock().await),
-            None => None,
+            Some(_) if !opts.read_only => Some(self.opening.lock().await),
+            _ => None,
         };
         let b = self.browser().await?;
         let binding = match &opts.account {
             Some(alias) => {
-                let lease = self.lease(alias).await?;
+                let binding = if opts.read_only {
+                    self.copy(alias).await?
+                } else {
+                    let lease = self.lease(alias).await?;
+                    Binding::new(lease, self.cfg.interactive, self.attempts.clone()).await?
+                };
                 if let Some(u) = opts.url.as_ref().filter(|_| !self.cfg.interactive) {
-                    crate::action::check_site(&lease.account, u)?;
+                    crate::action::check_site(binding.account(), u)?;
                 }
-                Some(Binding::new(lease, self.cfg.interactive).await?)
+                Some(binding)
             }
             None => None,
         };

@@ -115,6 +115,8 @@ pub(crate) struct Consent {
     pub waiting: String,
     /// Digests of requests the user did not agree to.
     denied: HashSet<[u8; 32]>,
+    /// The stored login is being entered.
+    pub signing_in: bool,
     /// Tab with a dialog that is open for as long as the user is being asked.
     pub asking: Option<u32>,
     /// Why a dialog was turned down.
@@ -216,6 +218,8 @@ pub(crate) struct Tab {
     going: Option<Instant>,
     /// The page is the answer to a form that was sent.
     pub posted: bool,
+    /// Requests that may have carried a form.
+    pub posts: u32,
     watch: Watch,
 }
 
@@ -449,6 +453,7 @@ impl Session {
                         hung: false,
                         going: None,
                         posted: false,
+                        posts: 0,
                         watch: Watch::new(3),
                     },
                 );
@@ -802,6 +807,13 @@ impl Session {
                 .is_some_and(|t| t.elapsed() < Consent::LATE)
             // Pages try again by themselves after a refusal.
             || st.consent.denied.contains(&digest);
+        let serious = matches!(
+            verdict,
+            guard::Write::Sensitive(Kind::Payment | Kind::Delete | Kind::Send)
+        );
+        if st.consent.signing_in && own && !serious {
+            return false;
+        }
         let kind = match (verdict, mode) {
             (guard::Write::No, _) => return false,
             (_, Guard::ReadOnly) => None,
@@ -1255,6 +1267,7 @@ impl Session {
                     let req = &p["request"];
                     let (method, url) = (str_of(req, "method"), str_of(req, "url"));
                     tab.watch.started(key.clone(), !tab.dom_ready, method, url);
+                    tab.posts += u32::from(kind == "Document" || method != "GET");
                     if kind == "Document" && p["frameId"] == tab.main_frame.as_str() {
                         tab.posted = method == "POST";
                     }

@@ -433,6 +433,76 @@
     return b ? nameOf(b) || b.value || '' : '';
   };
 
+  // What a sign-in page asks for. Only the top document is asked.
+  const loginForm = () => {
+    const inputs = [];
+    const buttons = [];
+    const look = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (el.tagName === 'INPUT') inputs.push(el);
+        else if (el.tagName === 'BUTTON' || attr(el, 'role') === 'button') buttons.push(el);
+        if (el.shadowRoot) look(el.shadowRoot);
+      }
+    };
+    look(document);
+    const usable = (el) => {
+      const r = rectOf(el);
+      return r.width > 4 && r.height > 4 && !isDisabled(el) && !el.readOnly && getComputedStyle(el).visibility === 'visible';
+    };
+    const auto = (el) => (attr(el, 'autocomplete') || '').toLowerCase();
+    const about = (el) => `${attr(el, 'name') || ''} ${el.id} ${attr(el, 'placeholder') || ''} ${nameOf(el)}`;
+    const all = inputs.filter(usable);
+    const text = all.filter((el) => /^(text|email|tel|number|url|)$/.test(el.type) || el.type === 'password');
+    const short = text.filter((el) => el.maxLength === 1);
+    const isCode = (el) => auto(el).includes('one-time-code')
+      || (/otp|2fa|mfa|two.?factor|one.?time|verification|authenticat|security.?code|passcode|\bcode\b/i.test(about(el)) && !/zip|post|promo|coupon|country|area/i.test(about(el))
+        && ((el.maxLength > 0 && el.maxLength <= 10) || el.inputMode === 'numeric' || /^(tel|number)$/.test(el.type)));
+    const out = (stage, more) => ({ stage, host: location.hostname, ...more });
+    const button = (form, field) => {
+      const near = buttons.filter((b) => usable(b) && (form ? b.form === form || form.contains(b) : true));
+      const b = near.find((b) => b.type === 'submit' && b.form)
+        || near.find((b) => /^(log|sign).?(in|on)\b|^(next|continue|submit|verify|confirm|anmelden|weiter|suivant|continuar|siguiente|avanti)\b/i.test(nameOf(b).trim()));
+      return b && b !== field ? idOf(b) : 0;
+    };
+    const passwords = text.filter((el) => el.type === 'password' && !isCode(el) && el.maxLength !== 1);
+    if (passwords.length > 1 || passwords.some((el) => auto(el).includes('new-password'))) return out('other');
+    if (passwords.length) {
+      const p = passwords[0];
+      const before = text.filter((el) => el !== p && el.form === p.form && !isCode(el) && (p.compareDocumentPosition(el) & 2));
+      const u = before.find((el) => /username|email/.test(auto(el))) || before.at(-1);
+      return u ? out('both', { user: idOf(u), password: idOf(p), button: button(p.form, p) })
+        : out('password', { password: idOf(p), button: button(p.form, p) });
+    }
+    const code = short.length >= 6 && short.length <= 8 ? short : text.filter(isCode).slice(0, 1);
+    if (code.length) return out('code', { code: code.map(idOf), button: button(code[0].form, code[0]) });
+    const page = `${location.pathname} ${text[0]?.form ? attr(text[0].form, 'action') || '' : ''} ${document.title}`;
+    const u = text.find((el) => auto(el).includes('username'))
+      || (/log.?in|sign.?in|log.?on|auth|sso|session|anmeld|connexion|acceso/i.test(page)
+        && text.find((el) => el.type === 'email' || /user|login|identifier|e-?mail|account.?(name|id)/i.test(about(el))));
+    return u ? out('user', { user: idOf(u), button: button(u.form, u) }) : out('none');
+  };
+
+  // Checks the place and fills the field in one go, so that nothing can come between.
+  const fillLogin = (n, value, secret, place) => {
+    const el = resolve(n);
+    if (!el || !el.isConnected) return { err: 'the field is gone' };
+    if (location.origin !== place.origin) return { err: 'the page is not the one it is for' };
+    if (secret && el.type !== 'password' && !loginForm().code?.includes(n)) return { err: 'the field would show it' };
+    if (el.form instanceof HTMLFormElement) {
+      let to;
+      try { to = new URL(attr(el.form, 'action') || document.URL, document.baseURI); } catch { return { err: 'the form leads nowhere' }; }
+      const ours = place.sites.some((s) => to.hostname === s || to.hostname.endsWith(`.${s}`));
+      if (!ours || (to.protocol !== location.protocol && to.protocol !== 'https:')) return { err: 'the form sends it to another site' };
+    }
+    if (secret) seenPassword.add(el);
+    el.focus();
+    el.value = value;
+    fire(el, 'input');
+    fire(el, 'change');
+    return el.value === value ? { ok: true } : { err: 'the field did not take it' };
+  };
+  const pressLogin = (n) => { resolve(n)?.click(); return {}; };
+
   // Loads the pictures that were left out so far.
   const showImages = () => {
     for (const i of document.images) {
@@ -736,7 +806,7 @@
 
   globalThis.__airlock = {
     doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
-    scrollBy, reveal, hasText, textAround, quietFor, factsOf, summary, showImages, activeFacts, elementOf, seen, hop, detail, mask, unmask,
+    scrollBy, reveal, hasText, textAround, quietFor, factsOf, summary, showImages, loginForm, fillLogin, pressLogin, activeFacts, elementOf, seen, hop, detail, mask, unmask,
   };
   return tagOfDoc;
 }

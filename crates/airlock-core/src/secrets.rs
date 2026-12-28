@@ -27,6 +27,8 @@ pub(crate) struct Secrets {
     index: Option<(AhoCorasick, Vec<Vec<String>>)>,
     /// What is being learnt comes from one of the usual places.
     main: bool,
+    /// Hidden wherever they appear, whatever they look like. Longest first.
+    exact: Vec<String>,
 }
 
 impl Secrets {
@@ -55,6 +57,29 @@ impl Secrets {
         if self.known.len() != before {
             self.reindex();
         }
+    }
+
+    /// Hides something the user stored, such as a password.
+    pub fn hide(&mut self, v: &str) {
+        let encoded: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
+        let quoted = Value::from(v).to_string();
+        let html = v
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;");
+        for s in [
+            v,
+            &encoded,
+            &encoded.replace('+', "%20"),
+            &quoted[1..quoted.len() - 1],
+            &html,
+        ] {
+            // Shorter ones would blank out half a page.
+            if s.len() >= 4 && !self.exact.iter().any(|e| e == s) {
+                self.exact.push(s.to_string());
+            }
+        }
+        self.exact.sort_by_key(|s| std::cmp::Reverse(s.len()));
     }
 
     fn value(&mut self, v: &str, sensitive: bool) {
@@ -121,15 +146,20 @@ impl Secrets {
     /// The beginnings of the known credentials, the likeliest ones first.
     pub fn prefixes(&self) -> Vec<&str> {
         let mut seen = BTreeSet::new();
-        [true, false]
+        let found = [true, false]
             .into_iter()
             .flat_map(|main| self.known.iter().filter(move |(_, m)| **m == main))
-            .map(|(s, _)| &s[..PREFIX])
-            .filter(|p| seen.insert(*p))
-            .collect()
+            .map(|(s, _)| &s[..PREFIX]);
+        let exact = self.exact.iter().map(String::as_str);
+        exact.chain(found).filter(|p| seen.insert(*p)).collect()
     }
 
-    pub fn scrub(&self, text: String) -> String {
+    pub fn scrub(&self, mut text: String) -> String {
+        for e in &self.exact {
+            if text.contains(e.as_str()) {
+                text = text.replace(e.as_str(), HIDDEN);
+            }
+        }
         let Some((ac, groups)) = &self.index else {
             return text;
         };
@@ -254,6 +284,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_stored_password_is_hidden_in_every_wrapping() {
+        let mut s = Secrets::default();
+        s.hide("p&ss \"wörd\"");
+        for t in [
+            "it is p&ss \"wörd\"!",
+            r#"{"password":"p&ss \"wörd\""}"#,
+            "password=p%26ss+%22w%C3%B6rd%22&x=1",
+            "password=p%26ss%20%22w%C3%B6rd%22",
+            "<b>p&amp;ss &quot;wörd&quot;</b>",
+        ] {
+            let shown = s.scrub(t.into());
+            assert!(
+                shown.contains(HIDDEN) && !shown.contains("wörd") && !shown.contains("w%C3"),
+                "{shown}"
+            );
+        }
+    }
 
     #[test]
     fn a_full_store_does_not_crowd_out_cookies() {

@@ -18,11 +18,13 @@ pub mod link;
 pub mod mcp;
 mod network;
 mod redact;
+mod relogin;
 mod secrets;
 mod session;
 mod sign_in;
 mod snapshot;
 mod tools;
+mod totp;
 
 pub use action::{ActOutcome, Observation, ObserveMode, ObserveOptions, Step, parse_web_url};
 pub use airlock_vault as vault;

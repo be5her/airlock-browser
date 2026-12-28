@@ -11,7 +11,7 @@ use airlock_core::{Engine, EngineConfig, OpenOptions, Step, ToolOutput, Toolbox,
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 
 static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
@@ -28,6 +28,13 @@ pub fn run<F: Future<Output = ()> + Send + 'static>(f: F) {
             .expect("test timed out")
             .unwrap()
     });
+}
+
+/// For tests that start browsers of their own. More at once only slow each other down.
+pub fn run_few<F: Future<Output = ()> + Send + 'static>(f: F) {
+    static TURNS: Semaphore = Semaphore::const_new(4);
+    let _turn = RT.block_on(TURNS.acquire()).unwrap();
+    run(f);
 }
 
 #[derive(Clone, Debug)]
@@ -285,7 +292,10 @@ impl Agent {
     }
 
     pub async fn open_with(args: Value) -> Self {
-        let tools = tools().await;
+        Self::open_in(tools().await, args).await
+    }
+
+    pub async fn open_in(tools: Arc<Toolbox>, args: Value) -> Self {
         let out = tools.call("open_session", args).await.unwrap();
         let text = out.as_text();
         let session = text

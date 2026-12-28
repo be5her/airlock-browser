@@ -394,9 +394,13 @@
         action,
         method: (own('method') || 'get').toLowerCase(),
         hasPassword: controls.some((c) => c.type === 'password' || seenPassword.has(c)),
-        hasPayment: controls.some((c) => /\bcc-/.test(attr(c, 'autocomplete') || '')),
+        hasPayment: controls.some((c) => /\bcc-/.test(attr(c, 'autocomplete') || '') || /card.?number|cvv|cvc/i.test(`${attr(c, 'name')} ${c.id} ${attr(c, 'placeholder')}`)),
+        submit: clip(clean(defaultButton(form)).trim(), 200),
+        // No address of its own: a script takes it from here.
+        scripted: !own('action'),
       };
     }
+    const href = el.closest('a[href]')?.href || null;
     return {
       role: roleOf(el) || el.tagName.toLowerCase(),
       name: clip(clean(nameOf(el)).trim(), 200),
@@ -406,9 +410,48 @@
       password: el.type === 'password' || seenPassword.has(el) || /(current|new)-password/i.test(attr(el, 'autocomplete') || ''),
       disabled: isDisabled(el),
       submits,
-      href: el.closest('a[href]')?.href || null,
+      href,
+      // The link opens another page, instead of being a button in disguise.
+      elsewhere: !!href && /^https?:/.test(href) && href.split('#')[0] !== document.URL.split('#')[0],
+      multiline: el.tagName === 'TEXTAREA' || el.isContentEditable,
+      hint: clip(clean(`${attr(el, 'title') || ''} ${attr(el, 'data-testid') || ''} ${attr(el, 'name') || ''} ${attr(el, 'id') || ''} ${attr(el, 'class') || ''}`).trim(), 300),
       form: target,
     };
+  };
+
+  const defaultButton = (form) => {
+    const b = [...elementsOf(form)].find((c) => (c.tagName === 'BUTTON' && c.type === 'submit') || (c.tagName === 'INPUT' && /^(submit|image)$/.test(c.type)));
+    return b ? nameOf(b) || b.value || '' : '';
+  };
+
+  // What the user is shown when asked about a step: the form as it is filled in, or
+  // else the surroundings of the element.
+  const summary = (n) => {
+    const el = n ? resolve(n) : deepActive();
+    if (!el) return { fields: [], context: '' };
+    const f = el.form instanceof HTMLFormElement ? el.form : el.closest('form');
+    const box = (isForm(f) && f) || el.closest('[role=dialog],[role=alertdialog],dialog,tr,[role=row],li,article,fieldset');
+    const fields = [];
+    if (box) {
+      const all = isForm(box) ? [...elementsOf(box), ...box.querySelectorAll('[contenteditable=""],[contenteditable=true]')] : box.querySelectorAll('input,select,textarea,[contenteditable=""],[contenteditable=true]');
+      for (const c of all) {
+        if (fields.length >= 40) break;
+        const tag = c.tagName;
+        if (tag === 'BUTTON' || tag === 'FIELDSET' || tag === 'OUTPUT' || tag === 'OBJECT') continue;
+        if (tag === 'INPUT' && /^(submit|button|image|reset)$/.test(c.type)) continue;
+        if (/^(checkbox|radio)$/.test(c.type) && !c.checked) continue;
+        const v = tag === 'SELECT' ? [...c.selectedOptions].map((o) => o.label).join(', ')
+          : c.type === 'file' ? [...c.files].map((x) => x.name).join(', ')
+            : /^(checkbox|radio)$/.test(c.type) ? 'yes' : c.isContentEditable ? c.innerText : c.value;
+        if (!v) continue;
+        const hidden = tag === 'INPUT' && c.type === 'hidden';
+        const name = clean(nameOf(c)).trim() || attr(c, 'name') || c.id || '';
+        // Hidden fields are mostly plumbing, but one can change what happens.
+        if (hidden && String(v).length > 60) continue;
+        fields.push([clip(name, 80) + (hidden ? ' (not shown on the page)' : ''), isSecret(c) ? '(hidden)' : clip(clean(String(v)).trim(), 500)]);
+      }
+    }
+    return { fields, context: box && box !== f ? clip(clean(box.innerText || '').trim(), 500) : '' };
   };
 
   const point = async (n) => {
@@ -673,7 +716,7 @@
 
   globalThis.__airlock = {
     doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
-    scrollBy, reveal, hasText, textAround, quietFor, factsOf, activeFacts, elementOf, seen, hop, detail, mask, unmask,
+    scrollBy, reveal, hasText, textAround, quietFor, factsOf, summary, activeFacts, elementOf, seen, hop, detail, mask, unmask,
   };
   return tagOfDoc;
 }

@@ -3,12 +3,13 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+use airlock_core::{Engine, EngineConfig, link};
 use serde_json::{Value, json};
 
 #[test]
 fn speaks_mcp_over_stdio() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_airlock"))
-        .arg("mcp")
+        .args(["mcp", "--standalone"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -76,7 +77,7 @@ fn speaks_mcp_over_stdio() {
 #[test]
 fn answers_requests_already_sent_when_stdin_closes() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_airlock"))
-        .arg("mcp")
+        .args(["mcp", "--standalone"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -87,4 +88,70 @@ fn answers_requests_already_sent_when_stdin_closes() {
     drop(stdin);
     let out = child.wait_with_output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("session: s"));
+}
+
+/// With the app running, `airlock mcp` only passes messages on to it.
+#[test]
+fn hands_over_to_the_app() {
+    let home = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let engine = rt.block_on(async { Engine::new(EngineConfig::default()) });
+    let host = {
+        let _in = rt.enter();
+        link::host(engine.clone(), home.path()).unwrap()
+    };
+    let talk = |lines: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_airlock"))
+            .arg("mcp")
+            .env("AIRLOCK_HOME", home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(lines.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let call = |id: u32, name: &str| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": {} } });
+    let out = talk(&format!("{}\n", call(1, "open_session")));
+    assert!(out.contains("session: s"), "{out}");
+    // It ran here, and what the client opened went with it.
+    rt.block_on(async {
+        assert!(engine.config().headless);
+        for _ in 0..100 {
+            if engine.sessions().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the session outlived its client");
+    });
+
+    // Clients do not see each other's sessions.
+    let s = rt
+        .block_on(engine.open_session(Default::default()))
+        .unwrap();
+    let out = talk(&format!("{}\n", call(2, "list_sessions")));
+    assert!(
+        out.contains("no open sessions") && !out.contains(&s.id),
+        "{out}"
+    );
+
+    // Without the token nobody gets in.
+    let file = home.path().join("app.json");
+    let address = std::fs::read_to_string(&file).unwrap();
+    let token = address.split("\"token\":\"").nth(1).unwrap()[..32].to_string();
+    std::fs::write(&file, address.replace(&token, &"0".repeat(32))).unwrap();
+    assert!(rt.block_on(link::connect(home.path())).is_none());
+    std::fs::write(&file, address).unwrap();
+    assert!(rt.block_on(link::connect(home.path())).is_some());
+    drop(host);
+    assert!(!file.exists());
+    rt.block_on(engine.shutdown());
 }

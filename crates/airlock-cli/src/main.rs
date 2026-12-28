@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use airlock_core::{Engine, EngineConfig, Toolbox, mcp};
+use airlock_core::{Engine, EngineConfig, Toolbox, data_dir, link, mcp};
 use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
@@ -47,6 +47,35 @@ struct EngineArgs {
     /// Let trackers and ads load.
     #[arg(long)]
     allow_trackers: bool,
+    /// Do not use the Airlock app. Nothing sensitive can be approved then.
+    #[arg(long)]
+    standalone: bool,
+}
+
+/// Finds the running app, or starts it in the background if it is installed.
+async fn app() -> Option<impl link::Stream> {
+    let dir = data_dir();
+    if let Some(s) = link::connect(&dir).await {
+        return Some(s);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let app = exe.with_file_name(format!("airlock-app{}", std::env::consts::EXE_SUFFIX));
+    if !app.is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(app);
+    cmd.arg("--background")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn().ok()?;
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if let Some(s) = link::connect(&dir).await {
+            return Some(s);
+        }
+    }
+    None
 }
 
 impl From<EngineArgs> for EngineConfig {
@@ -76,6 +105,21 @@ async fn main() -> ExitCode {
         .init();
     match Cli::parse().command {
         Command::Mcp(a) => {
+            if !a.standalone
+                && let Some(s) = app().await
+            {
+                if a.chrome.is_some() || a.headed || a.allow_trackers || !a.private_hosts.is_empty()
+                {
+                    eprintln!(
+                        "airlock: the app is running, so its settings apply, not these options"
+                    );
+                }
+                let left = link::relay(s, tokio::io::stdin(), tokio::io::stdout()).await;
+                if !left {
+                    eprintln!("airlock: the Airlock app was closed");
+                }
+                std::process::exit(if left { 0 } else { 1 });
+            }
             let engine = Engine::new(a.into());
             let tools = Arc::new(Toolbox::new(engine.clone()));
             let served = tokio::select! {

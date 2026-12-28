@@ -3,11 +3,31 @@
 
 use std::io::BufRead;
 use std::sync::Arc;
-use std::time::Duration;
 
-use airlock_core::vault::{Vault, covers, parse_site, site_of};
-use airlock_core::{Code, Engine, EngineConfig, Error, OpenOptions, Result, Step, parse_web_url};
-use clap::Subcommand;
+use airlock_core::vault::{Guard, Vault, parse_site};
+use airlock_core::{Code, Engine, EngineConfig, Error, Finish, Result, SignedIn, sites_for};
+use clap::{Subcommand, ValueEnum};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum GuardArg {
+    /// Ask before anything sensitive.
+    Sensitive,
+    /// Ask before anything that changes data.
+    EveryChange,
+    /// Let nothing through that changes data.
+    ReadOnly,
+}
+
+impl From<GuardArg> for Guard {
+    fn from(g: GuardArg) -> Self {
+        match g {
+            GuardArg::Sensitive => Guard::Sensitive,
+            GuardArg::EveryChange => Guard::EveryChange,
+            GuardArg::ReadOnly => Guard::ReadOnly,
+        }
+    }
+}
 
 #[derive(Subcommand)]
 pub enum AccountCommand {
@@ -34,6 +54,13 @@ pub enum AccountCommand {
         #[arg(value_name = "DOMAIN")]
         sites: Vec<String>,
     },
+    /// Choose how much an agent may do with an account on its own.
+    Guard { name: String, mode: GuardArg },
+    /// Protect all accounts with a passphrase, change it, or remove it.
+    Passphrase {
+        #[arg(long)]
+        remove: bool,
+    },
     /// Go back to the login from before the last session that changed it.
     Undo { name: String },
     /// List stored accounts.
@@ -43,40 +70,25 @@ pub enum AccountCommand {
 }
 
 pub async fn run(cmd: AccountCommand, cfg: EngineConfig) -> Result<()> {
-    let engine = Engine::new(EngineConfig {
-        interactive: true,
-        headless: false,
-        warm_sessions: 0,
-        block_trackers: false,
-        max_tabs: 100,
-        ..cfg
-    });
+    let engine = Engine::new(cfg);
+    if !matches!(cmd, AccountCommand::Passphrase { .. }) {
+        unlock(&engine).await?;
+    }
     match cmd {
+        AccountCommand::Guard { name, mode } => {
+            existing(&engine).await?.set_guard(&name, mode.into())?;
+        }
+        AccountCommand::Passphrase { remove } => passphrase(&engine, remove).await?,
         AccountCommand::Add { name, url, sites } => {
-            let url = parse_web_url(&url)?;
-            let host = url.host_str().unwrap_or_default();
-            let sites = if sites.is_empty() {
-                vec![site_of(&parse_site(host)?)]
-            } else {
-                parse_sites(&sites)?
-            };
-            if !covers(&sites, host) {
-                return Err(Error::new(
-                    Code::BadRequest,
-                    format!("--site has to include the site of the address, {host}"),
-                ));
-            }
-            let vault = engine.vault().await?;
-            vault.add(&name, url.as_str(), sites.clone())?;
-            println!("Account {name:?} can be used on: {}", sites.join(", "));
-            if let Err(e) = sign_in(&engine, &name, url.as_str()).await {
-                let _ = vault.remove(&name);
-                return Err(e);
-            }
+            let (_, all) = sites_for(&url, &sites)?;
+            println!("Account {name:?} can be used on: {}", all.join(", "));
+            let done = engine.add_account(&name, &url, &sites, finish()).await?;
+            report(&name, done);
         }
         AccountCommand::Login { name, url } => {
-            let home = existing(&engine).await?.account(&name)?.home;
-            sign_in(&engine, &name, &url.unwrap_or(home)).await?;
+            existing(&engine).await?;
+            let done = engine.sign_in(&name, url.as_deref(), finish()).await?;
+            report(&name, done);
         }
         AccountCommand::Sites { name, sites } => {
             let vault = existing(&engine).await?;
@@ -129,33 +141,10 @@ async fn existing(engine: &Arc<Engine>) -> Result<Arc<Vault>> {
     engine.vault().await
 }
 
-async fn sign_in(engine: &Arc<Engine>, name: &str, url: &str) -> Result<()> {
-    let s = engine
-        .open_session(OpenOptions {
-            account: Some(name.into()),
-            ..Default::default()
-        })
-        .await?;
+/// Runs a sign-in until the user presses Enter or closes the window.
+async fn finish() -> Finish {
     println!("Sign in in the browser window, then press Enter here or close the window.");
-    let go = Step {
-        action: "navigate".into(),
-        url: Some(url.into()),
-        ..Default::default()
-    };
-    // The user can still go elsewhere in the window, so a failed load is no reason
-    // to stop.
-    let page = s.clone();
-    let load = tokio::spawn(async move {
-        let failed = match page.act(&[go], None).await {
-            Ok(r) => r.error,
-            Err(e) => Some(e),
-        };
-        if let Some(e) = failed {
-            eprintln!("The page did not load: {}", e.message);
-        }
-    });
-
-    let (enter, mut entered) = tokio::sync::oneshot::channel();
+    let (enter, entered) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
         // At end of input nobody can press Enter; wait for the window instead.
@@ -165,48 +154,66 @@ async fn sign_in(engine: &Arc<Engine>, name: &str, url: &str) -> Result<()> {
             std::mem::forget(enter);
         }
     });
-    let mut saved = false;
-    let mut tick = tokio::time::interval(Duration::from_secs(3));
-    tick.tick().await;
-    loop {
-        tokio::select! {
-            _ = &mut entered => break,
-            _ = tokio::signal::ctrl_c() => {
-                engine.shutdown().await;
-                return Err(Error::new(Code::BadRequest, "cancelled"));
-            }
-            _ = tick.tick() => {
-                if s.is_empty() || engine.session(&s.id).await.is_err() {
-                    break;
-                }
-                // The window can disappear at any moment; have the latest state safe.
-                saved |= s.save_account(false).await.is_ok();
-            }
+    tokio::select! {
+        _ = entered => Finish::Save,
+        _ = tokio::signal::ctrl_c() => Finish::Cancel,
+    }
+}
+
+fn report(name: &str, done: SignedIn) {
+    match done {
+        SignedIn::Saved => {
+            println!("Saved. An agent can now open a session with account {name:?}.");
         }
+        SignedIn::Nothing => println!(
+            "The account's sites stored nothing in the browser, so this is probably not signed in. If the login lives on another site, give all of them with: airlock account sites {name} DOMAIN..."
+        ),
+        SignedIn::Partly(why) => eprintln!(
+            "The browser went away before everything was saved ({why}). If the account turns out not to be signed in, repeat this and press Enter while the window is still open."
+        ),
     }
-    load.abort();
-    let complete = s.save_account(true).await;
-    saved |= complete.is_ok();
-    engine.shutdown().await;
-    if !saved {
-        return Err(Error::new(
-            Code::VaultUnavailable,
-            "the login could not be saved; please try again",
-        ));
+}
+
+/// Asks for the vault's passphrase if it has one.
+async fn unlock(engine: &Arc<Engine>) -> Result<()> {
+    if engine.vault_locked().await? {
+        engine.unlock_vault(ask_passphrase("Passphrase: ")?).await?;
     }
-    if let Err(e) = complete {
-        eprintln!(
-            "The browser went away before everything was saved ({}). If the account turns out not to be signed in, repeat this and press Enter while the window is still open.",
-            e.message
-        );
-        return Ok(());
-    }
-    if s.account_is_empty().await {
-        println!(
-            "The account's sites stored nothing in the browser, so this is probably not signed in. If the login lives on another site, add it with: airlock account sites {name} DOMAIN..."
-        );
-        return Ok(());
-    }
-    println!("Saved. An agent can now open a session with account {name:?}.");
+    Ok(())
+}
+
+fn ask_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
+    rpassword::prompt_password(prompt)
+        .map(Zeroizing::new)
+        .map_err(|e| Error::new(Code::BadRequest, format!("no passphrase: {e}")))
+}
+
+async fn passphrase(engine: &Arc<Engine>, remove: bool) -> Result<()> {
+    let dir = &engine.config().vault.dir;
+    let current = if Vault::is_locked(dir)? {
+        let p = ask_passphrase("Current passphrase: ")?;
+        engine.unlock_vault(p.clone()).await?;
+        Some(p)
+    } else {
+        None
+    };
+    let new = if remove {
+        None
+    } else {
+        let p = ask_passphrase("New passphrase: ")?;
+        if ask_passphrase("Again: ")? != p {
+            return Err(Error::new(Code::BadRequest, "those were not the same"));
+        }
+        Some(p)
+    };
+    engine.set_passphrase(current, new).await?;
+    println!(
+        "{}",
+        if remove {
+            "Removed."
+        } else {
+            "Set. There is no way to recover it."
+        }
+    );
     Ok(())
 }

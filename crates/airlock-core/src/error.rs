@@ -33,6 +33,17 @@ pub enum Code {
     AccountNotSignedIn,
     /// Something only the user may do.
     UserOnly,
+    /// The user said no.
+    Declined,
+    /// The user has not answered yet.
+    AwaitingUser,
+    /// Nobody is there to answer.
+    ApprovalUnavailable,
+    /// The account's settings rule it out.
+    ReadOnlyAccount,
+    /// The user is working in the page right now.
+    UserInControl,
+    VaultLocked,
     VaultUnavailable,
     Internal,
 }
@@ -120,6 +131,8 @@ impl From<airlock_vault::Error> for Error {
             V::NotFound(_) => Code::AccountNotFound,
             V::InUse(_) => Code::AccountInUse,
             V::Exists(_) | V::BadAlias(_) | V::BadSite(..) => Code::BadRequest,
+            V::Locked => Code::VaultLocked,
+            V::WrongPassphrase | V::ShortPassphrase => Code::BadRequest,
             _ => Code::VaultUnavailable,
         };
         let hint = match code {
@@ -127,6 +140,7 @@ impl From<airlock_vault::Error> for Error {
             Code::AccountInUse => Some(
                 "another Airlock process is using it; it is free again when that one closes it",
             ),
+            Code::VaultLocked => Some("ask the user to unlock it in the Airlock app"),
             _ => None,
         };
         Self {

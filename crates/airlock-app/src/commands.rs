@@ -1,0 +1,349 @@
+//! What the windows can ask for. `capabilities/` says which window may ask for what.
+
+use std::sync::Arc;
+
+use airlock_core::approvals::{Answer, Pending, Picture};
+use airlock_core::vault::{Account, Guard, Vault, parse_site};
+use airlock_core::{
+    Code, Error, Finish, Kind, ScreenFrame, Session, SessionInfo, SignedIn, UserInput, data_dir,
+};
+use serde::Serialize;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+use tokio::sync::oneshot;
+use zeroize::Zeroizing;
+
+use crate::App;
+use crate::settings::Settings;
+
+type Answered<T> = Result<T, String>;
+
+/// Hints are written for agents, so only the message is shown.
+fn say(e: Error) -> String {
+    let mut m = e.message;
+    if let Some(c) = m.get(..1) {
+        m = c.to_uppercase() + &m[1..];
+    }
+    m
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overview {
+    locked: bool,
+    /// Whether opening the vault takes a passphrase.
+    passphrase: bool,
+    accounts: Vec<Account>,
+    sessions: Vec<SessionInfo>,
+    signing_in: Option<String>,
+    settings: Settings,
+    /// Settings were changed but not applied yet.
+    stale: bool,
+    problems: Vec<String>,
+    /// Path of the command-line tool that agents start.
+    cli: String,
+    cli_found: bool,
+}
+
+#[tauri::command]
+pub async fn overview(app: State<'_, App>) -> Answered<Overview> {
+    let mut problems = app.problems.lock().clone();
+    let locked = app.engine.vault_locked().await.unwrap_or(false);
+    let accounts = match app.engine.accounts().await {
+        Ok(a) => a,
+        Err(e) if e.code == Code::VaultLocked => Vec::new(),
+        Err(e) => {
+            problems.push(say(e));
+            Vec::new()
+        }
+    };
+    let mut sessions: Vec<_> = app
+        .engine
+        .sessions()
+        .await
+        .iter()
+        .map(|s| s.info())
+        .collect();
+    sessions.sort_by(|a, b| (a.idle_seconds, &a.id).cmp(&(b.idle_seconds, &b.id)));
+    let cli = std::env::current_exe()
+        .unwrap_or_default()
+        .with_file_name(format!("airlock{}", std::env::consts::EXE_SUFFIX));
+    let settings = app.settings.lock().clone();
+    Ok(Overview {
+        locked,
+        passphrase: Vault::is_locked(&app.engine.config().vault.dir).unwrap_or(false),
+        accounts,
+        sessions,
+        signing_in: app.signing_in.lock().as_ref().map(|s| s.name.clone()),
+        stale: settings != app.applied,
+        settings,
+        problems,
+        cli_found: cli.is_file(),
+        cli: cli.display().to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn pending(app: State<'_, App>) -> Vec<Pending> {
+    app.approvals.pending()
+}
+
+#[tauri::command]
+pub fn picture(app: State<'_, App>, id: u64) -> Option<Picture> {
+    app.approvals.picture(id)
+}
+
+/// Returns false when nobody asks that any more.
+#[tauri::command]
+pub async fn answer(app: State<'_, App>, id: u64, answer: Answer) -> Answered<bool> {
+    let handoff = app
+        .approvals
+        .pending()
+        .into_iter()
+        .find(|p| p.id == id && p.question.kind == Some(Kind::Handoff));
+    // The user is done with what they took the page over for.
+    if let Some(p) = handoff
+        && let Ok(s) = session(&app, &p.question.session).await
+    {
+        s.give_back();
+    }
+    Ok(app.approvals.answer(id, answer))
+}
+
+/// Opens a session in the main window.
+#[tauri::command]
+pub fn show_session(handle: AppHandle, app: State<'_, App>, session: String) {
+    *app.shown.lock() = Some(session);
+    crate::show_main(&handle);
+}
+
+/// The session the main window should open, once.
+#[tauri::command]
+pub fn take_shown(app: State<'_, App>) -> Option<String> {
+    app.shown.lock().take()
+}
+
+async fn session(app: &App, id: &str) -> Answered<Arc<Session>> {
+    app.engine
+        .sessions()
+        .await
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| "This session has ended".into())
+}
+
+/// Sends pictures of a session until another one is watched.
+#[tauri::command]
+pub async fn watch_session(
+    app: State<'_, App>,
+    session: String,
+    frames: Channel<Arc<ScreenFrame>>,
+) -> Answered<()> {
+    let s = self::session(&app, &session).await?;
+    let mut screen = s.screen();
+    drop(s);
+    let task = tokio::spawn(async move {
+        loop {
+            let frame = screen.borrow_and_update().clone();
+            if let Some(f) = frame
+                && frames.send(f).is_err()
+            {
+                return;
+            }
+            if screen.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    app.watch(Some(task.abort_handle()));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn unwatch(app: State<'_, App>) {
+    app.watch(None);
+}
+
+#[tauri::command]
+pub async fn take_over(app: State<'_, App>, session: String) -> Answered<()> {
+    let s = self::session(&app, &session).await?;
+    s.take_control().map_err(say)
+}
+
+#[tauri::command]
+pub async fn give_back(app: State<'_, App>, session: String) -> Answered<()> {
+    self::session(&app, &session).await?.give_back();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_input(app: State<'_, App>, session: String, input: UserInput) -> Answered<()> {
+    // Paths come from the file dialog only.
+    if matches!(input, UserInput::Files { .. }) {
+        return Err("Choose files with the dialog".into());
+    }
+    let s = self::session(&app, &session).await?;
+    s.user_input(input).await.map_err(say)
+}
+
+/// Asks the user for the files a page wants.
+#[tauri::command]
+pub async fn choose_files(
+    window: WebviewWindow,
+    app: State<'_, App>,
+    session: String,
+) -> Answered<()> {
+    let s = self::session(&app, &session).await?;
+    let (tx, rx) = oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .pick_files(move |files| drop(tx.send(files)));
+    let files = rx.await.ok().flatten().unwrap_or_default();
+    let paths = files
+        .into_iter()
+        .filter_map(|f| f.into_path().ok())
+        .collect();
+    s.user_input(UserInput::Files { paths }).await.map_err(say)
+}
+
+#[tauri::command]
+pub async fn close_session(app: State<'_, App>, session: String) -> Answered<()> {
+    app.engine.close_session(&session).await.map_err(say)
+}
+
+/// Reserves the one sign-in that can run at a time. The result tells it when the user
+/// is done.
+fn begin(app: &App, name: &str) -> Answered<impl Future<Output = Finish> + use<>> {
+    let mut slot = app.signing_in.lock();
+    if let Some(s) = &*slot {
+        return Err(format!("Finish signing in to {:?} first", s.name));
+    }
+    let (tx, rx) = oneshot::channel();
+    *slot = Some(crate::SigningIn {
+        name: name.into(),
+        finish: Some(tx),
+    });
+    Ok(async { rx.await.unwrap_or(Finish::Cancel) })
+}
+
+fn end(app: &App, name: &str, done: Result<SignedIn, Error>) -> Answered<String> {
+    *app.signing_in.lock() = None;
+    match done {
+        Ok(SignedIn::Saved) => Ok(format!("Saved. Agents can now use {name:?}.")),
+        Ok(SignedIn::Nothing) => Ok(format!(
+            "The sites of {name:?} stored nothing in the browser, so you are probably not signed in. If the login lives on another site, add that site to the account."
+        )),
+        Ok(SignedIn::Partly(why)) => Ok(format!(
+            "The browser closed before everything was saved ({why}). If {name:?} turns out not to be signed in, sign in again and press Save while the window is still open."
+        )),
+        Err(e) => Err(say(e)),
+    }
+}
+
+#[tauri::command]
+pub async fn add_account(
+    app: State<'_, App>,
+    name: String,
+    url: String,
+    sites: Vec<String>,
+) -> Answered<String> {
+    let name = name.trim();
+    let finish = begin(&app, name)?;
+    let added = app.engine.add_account(name, url.trim(), &sites, finish);
+    let done = added.await;
+    end(&app, name, done)
+}
+
+#[tauri::command]
+pub async fn sign_in(app: State<'_, App>, name: String) -> Answered<String> {
+    let finish = begin(&app, &name)?;
+    let done = app.engine.sign_in(&name, None, finish).await;
+    end(&app, &name, done)
+}
+
+#[tauri::command]
+pub fn finish_sign_in(app: State<'_, App>, save: bool) {
+    let mut slot = app.signing_in.lock();
+    if let Some(tx) = slot.as_mut().and_then(|s| s.finish.take()) {
+        let _ = tx.send(if save { Finish::Save } else { Finish::Cancel });
+    }
+}
+
+/// Changes something about an account, away from the async threads.
+async fn change<T: Send + 'static>(
+    app: &App,
+    f: impl FnOnce(&Arc<Vault>) -> Result<T, airlock_core::vault::Error> + Send + 'static,
+) -> Answered<T> {
+    let vault = app.engine.vault().await.map_err(say)?;
+    tokio::task::spawn_blocking(move || f(&vault))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| say(e.into()))
+}
+
+#[tauri::command]
+pub async fn set_sites(app: State<'_, App>, name: String, sites: Vec<String>) -> Answered<()> {
+    change(&app, move |v| {
+        let sites = sites
+            .iter()
+            .map(|s| parse_site(s))
+            .collect::<Result<_, _>>()?;
+        v.set_sites(&name, sites)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_guard(app: State<'_, App>, name: String, guard: Guard) -> Answered<()> {
+    change(&app, move |v| v.set_guard(&name, guard)).await
+}
+
+/// Returns false when there is no earlier login.
+#[tauri::command]
+pub async fn undo_account(app: State<'_, App>, name: String) -> Answered<bool> {
+    change(&app, move |v| v.undo(&name)).await
+}
+
+#[tauri::command]
+pub async fn remove_account(app: State<'_, App>, name: String) -> Answered<()> {
+    change(&app, move |v| v.remove(&name)).await
+}
+
+#[tauri::command]
+pub async fn unlock(app: State<'_, App>, passphrase: Zeroizing<String>) -> Answered<()> {
+    app.engine.unlock_vault(passphrase).await.map_err(say)
+}
+
+#[tauri::command]
+pub async fn lock(app: State<'_, App>) -> Answered<()> {
+    app.engine.lock_vault().await.map_err(say)
+}
+
+#[tauri::command]
+pub async fn set_passphrase(
+    app: State<'_, App>,
+    current: Option<Zeroizing<String>>,
+    new: Option<Zeroizing<String>>,
+) -> Answered<()> {
+    app.engine.set_passphrase(current, new).await.map_err(say)
+}
+
+#[tauri::command]
+pub fn save_settings(app: State<'_, App>, settings: Settings) -> Answered<()> {
+    let settings = settings.checked()?;
+    settings
+        .save(&data_dir())
+        .map_err(|e| format!("The settings could not be saved: {e}"))?;
+    *app.settings.lock() = settings;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn restart(handle: AppHandle, app: State<'_, App>) -> Answered<()> {
+    app.engine.shutdown().await;
+    handle.request_restart();
+    Ok(())
+}

@@ -8,6 +8,8 @@
 - `airlock-core`: sessions, snapshots, actions, egress guard, tools, MCP server.
 - `airlock-vault`: encrypted account store.
 - `airlock-cli`: the `airlock` binary.
+- `airlock-app`: the desktop app (Tauri, React). It hosts the engine that all agents
+  share, and is the only place where questions are answered.
 
 ## A session
 
@@ -55,7 +57,7 @@ that the outer protection can change without rewriting every account. Account na
 sites are sealed too. The state from before the last session that changed an account is
 kept as well; `airlock account undo` goes back to it.
 
-The user signs in through `airlock account add`, in a visible browser window no agent is
+The user signs in through the app or `airlock account add`, in a visible browser window no agent is
 connected to. An agent then opens a session by account name. It never handles a password,
 cookie or token.
 
@@ -63,8 +65,11 @@ An account never gets a Chrome profile directory. Its state (cookies, localStora
 sessionStorage, IndexedDB) is imported into a fresh in-memory context and exported again
 while in use and on close, so Chrome never writes a login to disk. Storage is moved
 through an empty document that Airlock serves for the origin: no request is made and none
-of the site's code runs. The same mechanism will serve handing a session to the user in a
-visible window (phase 3) and forking one (phase 4).
+of the site's code runs. The same mechanism will serve forking a session (phase 4).
+
+A passphrase is optional. The outer key is then derived from it and the credential store's
+key together (Argon2id), so neither is enough alone. The app asks for it once after each
+start; locking closes the open accounts and forgets the key.
 
 - **One user at a time.** A lock file held by the process prevents two sessions from
   rotating the same tokens.
@@ -90,18 +95,70 @@ service workers, caches, and storage partitioned under another site. Object stor
 do not fit into 8 MB per origin, or hold more than 5000 records, keep the last copy that
 did. Someone who can write the vault's files can put an older copy of an account back.
 
+## Sensitive steps
+
+Airlock looks at a step twice, because each look has a blind spot:
+
+- **Before the click.** What an element is called, what its form asks for and where it
+  leads: "Delete", "Place order", card fields. Pressing Enter in a form counts as its
+  default button. This works in many languages and on every site, but a button can be
+  called anything.
+- **At the request.** In sessions with an account, every document, fetch, XHR and beacon
+  request that changes data is held in the browser before it leaves (`Fetch` domain,
+  workers included) and judged by method, path, GraphQL operation or RPC name. A
+  "Continue" button that places an order is caught here.
+
+A sensitive step waits for the user. The question goes to the app with the element, the
+form's content, the text around it and a picture. An answer covers that one step and the
+request it leads to; "all of this kind" covers one kind on one host until the session
+ends. After the answer the page is looked at again, and if the element or the form
+changed meanwhile, nothing is done. A tool call waits 45 seconds, since clients give up
+after a minute. The question stays, and the agent repeats the step to pick up the answer.
+If nobody can be asked, the answer is no.
+
+Each account has a mode: ask before sensitive steps (default), ask before every change, or
+let no change through. Sessions without an account ask only about payments and uploads,
+because there is nothing of the user's to damage.
+
+Files are copied before the user is asked, so what was approved is what is uploaded.
+Airlock's own data cannot be uploaded.
+
+The judgement is a set of rules, not understanding. It misses a sensitive step whose
+button and request both look harmless, and data sent over a WebSocket, which the browser
+does not let us hold: there only the first look applies. For accounts where that matters,
+use a stricter mode; read-only refuses every changing request, and still not WebSocket
+messages.
+
+## The app and its agents
+
+`airlock mcp` passes messages between its client and the app, over a named pipe (a Unix
+socket elsewhere) with a random name and a token that stand in a file in the user's data
+directory. The channel carries the agent tools only. An agent cannot answer a question,
+unlock the vault or change a setting through it, and sees only sessions it opened itself.
+They are closed when it disconnects.
+
+The two windows load only the app's own files, under a content security policy without
+inline scripts or network access. Each may call only the commands it needs
+(`capabilities/`). Text from pages and agents is shown as text, set apart from Airlock's
+own words, without characters that reorder or hide it. The buttons of a question stay off
+for a moment after it appears, and none is focused.
+
+Watching a session streams the live page. Taking over passes the user's mouse and keyboard
+to that same page, so nothing is moved or reloaded, and agent steps are refused meanwhile.
+The account stays pinned to its sites, and what the user does themselves is not
+questioned. Closing the window gives the page back.
+
 ## Threat model
 
 Trusted: the Airlock process, the browser binary, the user's OS account.
 Untrusted: every web page, and the agent, which may be acting on injected instructions.
 
 Not defended against: anything already running as the same user, which can ask the
-credential store for the key just as Airlock does (this includes an agent that has a
-shell), browser zero-days, and a site attacking its own users.
+credential store for the key just as Airlock does unless there is a passphrase, or press
+the app's buttons (this includes an agent that has a shell or controls the desktop), browser zero-days, and a site attacking its own users.
 
 Airlock keeps credentials from the agent, not content. What an agent reads in one session
 it can repeat in another; only the credentials themselves are out of its reach.
 
-Known limits, addressed later: no gate on sensitive actions (phase 3), and an expired login
-needs the user to sign in again (phase 4).
+Known limit, addressed later: an expired login needs the user to sign in again (phase 4).
 A system-wide HTTP proxy setting is not honoured; traffic goes out directly.

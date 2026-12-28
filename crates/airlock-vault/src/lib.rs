@@ -11,7 +11,8 @@
 //! and the file's own name are authenticated along with it, so files cannot be swapped
 //! between accounts or vaults. The key is random and is itself kept in `vault.json`,
 //! sealed with another one that lives in the operating system's credential store. What
-//! protects the vault can therefore change without rewriting every file.
+//! protects the vault can therefore change without rewriting every file. With a
+//! passphrase that other key is derived from both, so neither is enough alone.
 
 mod site;
 
@@ -31,6 +32,7 @@ use zeroize::Zeroizing;
 const FORMAT: u32 = 1;
 const MAGIC: &[u8; 4] = b"ALK1";
 const NONCE: usize = 24;
+pub const MIN_PASSPHRASE: usize = 8;
 
 pub type Key = Zeroizing<[u8; 32]>;
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -53,6 +55,12 @@ pub enum Error {
     KeyMissing(PathBuf),
     #[error("{0} is damaged or belongs to another vault")]
     Damaged(String),
+    #[error("the vault is locked")]
+    Locked,
+    #[error("that is not the vault's passphrase")]
+    WrongPassphrase,
+    #[error("a passphrase needs at least {MIN_PASSPHRASE} characters")]
+    ShortPassphrase,
     #[error("the vault was written by a newer version of Airlock")]
     TooNew,
     #[error("system credential store: {0}")]
@@ -99,6 +107,19 @@ impl KeyStore for OsKeyStore {
     }
 }
 
+/// How much an agent may do with an account on its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Guard {
+    /// The user is asked before anything sensitive.
+    #[default]
+    Sensitive,
+    /// The user is asked before anything that changes data.
+    EveryChange,
+    /// Nothing that changes data gets through.
+    ReadOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
@@ -110,6 +131,8 @@ pub struct Account {
     pub created: u64,
     /// When browser state was last written. `None` until the first sign-in.
     pub saved: Option<u64>,
+    #[serde(default)]
+    pub guard: Guard,
 }
 
 impl Account {
@@ -142,11 +165,49 @@ struct Header {
     /// The vault's key, sealed, as hex.
     #[serde(default)]
     key: String,
+    /// Present when a passphrase is needed as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf: Option<Kdf>,
+}
+
+/// Argon2id parameters.
+#[derive(Clone, Serialize, Deserialize)]
+struct Kdf {
+    salt: String,
+    memory_kib: u32,
+    passes: u32,
+}
+
+impl Kdf {
+    fn fresh() -> Self {
+        Self {
+            salt: to_hex(&rand::random::<[u8; 16]>()),
+            memory_kib: 64 * 1024,
+            passes: 3,
+        }
+    }
+
+    /// Mixes the passphrase with the key from the credential store.
+    fn derive(&self, key: &Key, passphrase: &str) -> Option<Key> {
+        use argon2::{Algorithm, Argon2, Params, Version};
+        // The header is not authenticated; don't let it ask for all the memory.
+        if self.memory_kib > 1 << 20 || self.passes > 100 {
+            return None;
+        }
+        let params = Params::new(self.memory_kib, self.passes, 1, Some(32)).ok()?;
+        let kdf =
+            Argon2::new_with_secret(&key[..], Algorithm::Argon2id, Version::V0x13, params).ok()?;
+        let mut out: Key = Zeroizing::new([0; 32]);
+        kdf.hash_password_into(passphrase.as_bytes(), &from_hex(&self.salt)?, &mut out[..])
+            .ok()?;
+        Some(out)
+    }
 }
 
 pub struct Vault {
     dir: PathBuf,
     id: String,
+    key: Key,
     cipher: XChaCha20Poly1305,
 }
 
@@ -194,35 +255,32 @@ impl Vault {
         dir.join("vault.json").exists()
     }
 
+    /// Whether opening the vault in `dir` takes a passphrase.
+    pub fn is_locked(dir: &Path) -> Result<bool> {
+        match read_header(&dir.join("vault.json")) {
+            Ok(h) => Ok(h.kdf.is_some()),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Opens the vault in `dir`, creating it on first use.
-    pub fn open(dir: impl Into<PathBuf>, keys: &dyn KeyStore) -> Result<Arc<Self>> {
+    pub fn open(
+        dir: impl Into<PathBuf>,
+        keys: &dyn KeyStore,
+        passphrase: Option<&str>,
+    ) -> Result<Arc<Self>> {
         let dir = dir.into();
         create_private_dir(&dir)?;
         create_private_dir(&dir.join("accounts"))?;
         let _guard = lock_index(&dir)?;
         let path = dir.join("vault.json");
-        let (id, key) = match fs::read(&path) {
-            Ok(raw) => {
-                let h: Header = serde_json::from_slice(&raw)
-                    .map_err(|_| Error::Damaged(path.display().to_string()))?;
-                match h.format {
-                    FORMAT => {}
-                    0 => return Err(Error::Damaged(path.display().to_string())),
-                    _ => return Err(Error::TooNew),
-                }
-                // Making a new key here would orphan every sealed account.
-                let outer = keys
-                    .load(&h.id)?
-                    .ok_or_else(|| Error::KeyMissing(dir.clone()))?;
-                let damaged = || Error::Damaged(path.display().to_string());
-                let sealed = from_hex(&h.key).ok_or_else(damaged)?;
-                let key = Zeroizing::new(
-                    unseal(&cipher(&outer), &aad(&h.id, "key"), &sealed).ok_or_else(damaged)?,
-                );
-                let key: [u8; 32] = key.as_slice().try_into().map_err(|_| damaged())?;
-                (h.id, Zeroizing::new(key))
+        let (id, key) = match read_header(&path) {
+            Ok(h) => {
+                let key = unwrap_key(&h, &dir, keys, passphrase)?;
+                (h.id, key)
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 // Accounts without a header were sealed with a key we cannot name.
                 if dir.join("index").exists() || has_accounts(&dir)? {
                     return Err(Error::Damaged(dir.display().to_string()));
@@ -232,6 +290,7 @@ impl Vault {
                 let outer: Key = Zeroizing::new(rand::random());
                 keys.store(&id, &outer)?;
                 let h = Header {
+                    kdf: None,
                     format: FORMAT,
                     key: to_hex(&seal(&cipher(&outer), &aad(&id, "key"), &key[..])),
                     id: id.clone(),
@@ -239,13 +298,40 @@ impl Vault {
                 write_atomic(&path, &serde_json::to_vec(&h).expect("serialisable"))?;
                 (id, key)
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         };
         Ok(Arc::new(Self {
             cipher: cipher(&key),
+            key,
             dir,
             id,
         }))
+    }
+
+    /// Sets, changes or (with `None`) removes the passphrase.
+    pub fn set_passphrase(
+        &self,
+        keys: &dyn KeyStore,
+        current: Option<&str>,
+        new: Option<&str>,
+    ) -> Result<()> {
+        if new.is_some_and(|p| p.chars().count() < MIN_PASSPHRASE) {
+            return Err(Error::ShortPassphrase);
+        }
+        let _guard = lock_index(&self.dir)?;
+        let path = self.dir.join("vault.json");
+        let mut h = read_header(&path)?;
+        // Whoever finds the app unlocked must not be able to lock the user out.
+        unwrap_key(&h, &self.dir, keys, current)?;
+        let mut outer = keys
+            .load(&h.id)?
+            .ok_or_else(|| Error::KeyMissing(self.dir.clone()))?;
+        h.kdf = new.map(|_| Kdf::fresh());
+        if let (Some(kdf), Some(p)) = (&h.kdf, new) {
+            outer = kdf.derive(&outer, p).ok_or(Error::WrongPassphrase)?;
+        }
+        h.key = to_hex(&seal(&cipher(&outer), &aad(&h.id, "key"), &self.key[..]));
+        write_atomic(&path, &serde_json::to_vec(&h).expect("serialisable"))
     }
 
     pub fn accounts(&self) -> Result<Vec<Account>> {
@@ -270,6 +356,7 @@ impl Vault {
             sites,
             created: now(),
             saved: None,
+            guard: Guard::default(),
         };
         self.edit(|ix| {
             if ix
@@ -294,6 +381,17 @@ impl Vault {
         self.edit(|ix| {
             if let Some(a) = ix.accounts.iter_mut().find(|a| a.id == *id) {
                 a.sites = sites;
+            }
+            Ok(())
+        })
+    }
+
+    /// Changes what an agent may do with an account. Fails while it is open.
+    pub fn set_guard(self: &Arc<Self>, alias: &str, guard: Guard) -> Result<()> {
+        let lease = self.lease(alias)?;
+        self.edit(|ix| {
+            if let Some(a) = ix.accounts.iter_mut().find(|a| a.id == lease.account.id) {
+                a.guard = guard;
             }
             Ok(())
         })
@@ -452,6 +550,43 @@ impl Lease {
     }
 }
 
+fn read_header(path: &Path) -> Result<Header> {
+    let raw = fs::read(path)?;
+    let damaged = || Error::Damaged(path.display().to_string());
+    let h: Header = serde_json::from_slice(&raw).map_err(|_| damaged())?;
+    match h.format {
+        FORMAT => Ok(h),
+        0 => Err(damaged()),
+        _ => Err(Error::TooNew),
+    }
+}
+
+fn unwrap_key(
+    h: &Header,
+    dir: &Path,
+    keys: &dyn KeyStore,
+    passphrase: Option<&str>,
+) -> Result<Key> {
+    // Making a new key here would orphan every sealed account.
+    let mut outer = keys
+        .load(&h.id)?
+        .ok_or_else(|| Error::KeyMissing(dir.to_path_buf()))?;
+    let wrong = || match &h.kdf {
+        Some(_) => Error::WrongPassphrase,
+        None => Error::Damaged(dir.join("vault.json").display().to_string()),
+    };
+    if let Some(kdf) = &h.kdf {
+        let p = passphrase.ok_or(Error::Locked)?;
+        outer = kdf.derive(&outer, p).ok_or_else(wrong)?;
+    }
+    let sealed = from_hex(&h.key).ok_or_else(wrong)?;
+    let key = unseal(&cipher(&outer), &aad(&h.id, "key"), &sealed).ok_or_else(wrong)?;
+    let key = Zeroizing::new(key);
+    Ok(Zeroizing::new(
+        key.as_slice().try_into().map_err(|_| wrong())?,
+    ))
+}
+
 fn cipher(key: &Key) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new((&**key).into())
 }
@@ -559,9 +694,34 @@ mod tests {
     }
 
     #[test]
+    fn a_passphrase_locks_the_vault() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let open = |p: Option<&str>| Vault::open(dir.path(), &keys, p);
+        let v = open(None).unwrap();
+        v.add("a", "https://example.com/", sites()).unwrap();
+        let short = v.set_passphrase(&keys, None, Some("short"));
+        assert!(matches!(short, Err(Error::ShortPassphrase)));
+        assert!(!Vault::is_locked(dir.path()).unwrap());
+        v.set_passphrase(&keys, None, Some("correct horse"))
+            .unwrap();
+        // Whoever has it open already keeps working.
+        assert_eq!(v.accounts().unwrap().len(), 1);
+        assert!(Vault::is_locked(dir.path()).unwrap());
+        assert!(matches!(open(None), Err(Error::Locked)));
+        assert!(matches!(open(Some("wrong")), Err(Error::WrongPassphrase)));
+        let v = open(Some("correct horse")).unwrap();
+        assert_eq!(v.accounts().unwrap().len(), 1);
+        let wrong = v.set_passphrase(&keys, Some("wrong"), None);
+        assert!(matches!(wrong, Err(Error::WrongPassphrase)));
+        v.set_passphrase(&keys, Some("correct horse"), None)
+            .unwrap();
+        assert_eq!(open(None).unwrap().accounts().unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_session_can_be_undone() {
         let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
-        let v = Vault::open(dir.path(), &keys).unwrap();
+        let v = Vault::open(dir.path(), &keys, None).unwrap();
         v.add("a", "https://example.com/", sites()).unwrap();
         v.lease("a").unwrap().store(b"mine").unwrap();
         assert!(!v.undo("a").unwrap());
@@ -584,7 +744,7 @@ mod tests {
         fs::remove_file(dir.path().join("index")).unwrap();
         fs::remove_file(dir.path().join("vault.json")).unwrap();
         assert!(matches!(
-            Vault::open(dir.path(), &keys),
+            Vault::open(dir.path(), &keys, None),
             Err(Error::Damaged(_))
         ));
     }
@@ -596,13 +756,13 @@ mod tests {
     #[test]
     fn state_survives_reopening_and_is_unreadable_on_disk() {
         let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
-        let v = Vault::open(dir.path(), &keys).unwrap();
+        let v = Vault::open(dir.path(), &keys, None).unwrap();
         v.add("work", "https://example.com/", sites()).unwrap();
         assert!(v.account("WORK").unwrap().saved.is_none());
         v.lease("work").unwrap().store(b"cookie=TOPSECRET").unwrap();
         drop(v);
 
-        let v = Vault::open(dir.path(), &keys).unwrap();
+        let v = Vault::open(dir.path(), &keys, None).unwrap();
         let l = v.lease("work").unwrap();
         assert_eq!(&l.load().unwrap().unwrap()[..], b"cookie=TOPSECRET");
         assert!(l.account.saved.is_some());
@@ -624,7 +784,7 @@ mod tests {
     #[test]
     fn tampering_swapping_and_lost_keys_are_detected() {
         let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
-        let v = Vault::open(dir.path(), &keys).unwrap();
+        let v = Vault::open(dir.path(), &keys, None).unwrap();
         let a = v.add("a", "https://example.com/", sites()).unwrap();
         let b = v.add("b", "https://example.com/", sites()).unwrap();
         for alias in ["a", "b"] {
@@ -642,24 +802,24 @@ mod tests {
             v.lease("a").unwrap().load(),
             Err(Error::Damaged(_))
         ));
-        let lost = Vault::open(dir.path(), &MemoryKeys::default());
+        let lost = Vault::open(dir.path(), &MemoryKeys::default(), None);
         assert!(matches!(lost, Err(Error::KeyMissing(_))));
         // Losing the header must not start a second vault on top of the first.
         fs::remove_file(dir.path().join("vault.json")).unwrap();
-        let headless = Vault::open(dir.path(), &keys);
+        let headless = Vault::open(dir.path(), &keys, None);
         assert!(matches!(headless, Err(Error::Damaged(_))));
     }
 
     #[test]
     fn an_account_has_one_user_at_a_time() {
         let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
-        let v = Vault::open(dir.path(), &keys).unwrap();
+        let v = Vault::open(dir.path(), &keys, None).unwrap();
         v.add("a", "https://example.com/", sites()).unwrap();
         assert!(matches!(
             v.add("A", "https://example.com/", sites()),
             Err(Error::Exists(_))
         ));
-        let other = Vault::open(dir.path(), &keys).unwrap();
+        let other = Vault::open(dir.path(), &keys, None).unwrap();
         let held = v.lease("a").unwrap();
         assert!(matches!(other.lease("a"), Err(Error::InUse(_))));
         assert!(matches!(other.remove("a"), Err(Error::InUse(_))));
@@ -682,18 +842,18 @@ mod tests {
     #[test]
     fn concurrent_edits_do_not_lose_accounts() {
         let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
-        Vault::open(dir.path(), &keys).unwrap();
+        Vault::open(dir.path(), &keys, None).unwrap();
         std::thread::scope(|s| {
             for i in 0..8 {
                 let (dir, keys) = (dir.path(), &keys);
                 s.spawn(move || {
-                    let v = Vault::open(dir, keys).unwrap();
+                    let v = Vault::open(dir, keys, None).unwrap();
                     v.add(&format!("a{i}"), "https://example.com/", sites())
                         .unwrap();
                 });
             }
         });
-        let v = Vault::open(dir.path(), &keys).unwrap();
+        let v = Vault::open(dir.path(), &keys, None).unwrap();
         assert_eq!(v.accounts().unwrap().len(), 8);
     }
 }

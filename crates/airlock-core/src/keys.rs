@@ -79,6 +79,19 @@ impl Chord {
         }
     }
 
+    pub fn is(&self, key: &str) -> bool {
+        self.key == key
+    }
+
+    pub fn shift(&self) -> bool {
+        self.modifiers & SHIFT != 0
+    }
+
+    /// Whether Control or Command is held.
+    pub fn command(&self) -> bool {
+        self.modifiers & (CTRL | META) != 0
+    }
+
     /// Whether it would put a character into a field.
     pub fn types_text(&self) -> bool {
         self.text.as_deref().is_some_and(|t| t != "\r")

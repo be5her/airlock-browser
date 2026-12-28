@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use airlock_vault::{KeyStore, OsKeyStore};
 
+use crate::approvals::Approvals;
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     /// Browser binary; autodetected when `None`.
@@ -20,6 +22,11 @@ pub struct EngineConfig {
     pub downloads_dir: PathBuf,
     pub viewport: (u32, u32),
     pub vault: VaultConfig,
+    /// Where the user is asked about sensitive steps.
+    pub approvals: Arc<Approvals>,
+    /// How long a tool call waits for an answer. MCP clients give up on calls after a
+    /// minute by default.
+    pub patience: Duration,
     /// A person is at the keyboard: leave dialogs, files and navigation to them.
     pub interactive: bool,
 }
@@ -60,6 +67,8 @@ impl Default for EngineConfig {
             downloads_dir: data_dir().join("downloads"),
             viewport: (1280, 900),
             vault: VaultConfig::default(),
+            approvals: Approvals::new(),
+            patience: Duration::from_secs(45),
             interactive: false,
         }
     }

@@ -3,6 +3,7 @@
 mod support;
 
 use serde_json::json;
+use support::run_few as run;
 use support::*;
 
 const TOKEN: &str = "ghs_16C7e42F292c6912E7710c838347Ae178B4a";
@@ -184,10 +185,6 @@ fn losing_the_cookie_jar_does_not_lose_the_login() {
         let s = shop().await;
         sign_in("crash", &s.url("app", "/login?z"), &["app.localhost"]).await;
         let engine = tools().await.engine().clone();
-        let open = || airlock_core::OpenOptions {
-            account: Some("crash".into()),
-            ..Default::default()
-        };
         let mut a =
             Agent::open_with(json!({ "account": "crash", "url": s.url("app", "/who") })).await;
         let session = engine.session(&a.session).await.unwrap();
@@ -203,13 +200,7 @@ fn losing_the_cookie_jar_does_not_lose_the_login() {
         a.act(json!([{ "action": "close_tab" }])).await;
         assert!(session.is_empty());
         a.close().await;
-        let again = engine.open_session(open()).await.unwrap();
-        let a = Agent {
-            tools: tools().await,
-            session: again.id.clone(),
-            last: String::new(),
-        };
-        let mut a = a;
+        let mut a = Agent::open_with(json!({ "account": "crash" })).await;
         let t = a
             .act(json!([{ "action": "navigate", "url": s.url("app", "/who") }]))
             .await;
@@ -596,5 +587,53 @@ fn a_login_shared_with_the_parent_domain_is_kept() {
         let a = Agent::open_with(json!({ "account": "narrow", "url": s.url("a.app", "/") })).await;
         assert!(a.last.contains("has it"), "{}", a.last);
         a.close().await;
+    });
+}
+
+#[test]
+fn a_locked_vault_opens_only_with_its_passphrase() {
+    run(async {
+        let s = shop().await;
+        let mut cfg = test_config();
+        // Not the shared one: the other tests would find it locked.
+        cfg.vault.dir = tempfile::tempdir().unwrap().keep();
+        let engine = airlock_core::Engine::new(cfg.clone());
+        let pass = |p: &str| p.to_string().into();
+        let vault = engine.vault().await.unwrap();
+        vault
+            .add("a", &s.url("app", "/"), vec!["app.localhost".into()])
+            .unwrap();
+        vault
+            .lease("a")
+            .unwrap()
+            .store(br#"{"cookies":[]}"#)
+            .unwrap();
+        drop(vault);
+        engine
+            .set_passphrase(None, Some(pass("correct horse")))
+            .await
+            .unwrap();
+        let open = || airlock_core::OpenOptions {
+            account: Some("a".into()),
+            ..Default::default()
+        };
+        let s1 = engine.open_session(open()).await.unwrap();
+        engine.lock_vault().await.unwrap();
+        assert!(engine.session(&s1.id).await.is_err());
+        assert!(engine.vault_locked().await.unwrap());
+        let e = engine.open_session(open()).await.err().unwrap();
+        assert_eq!(e.code, airlock_core::Code::VaultLocked, "{e}");
+        let e = engine.accounts().await.err().unwrap();
+        assert_eq!(e.code, airlock_core::Code::VaultLocked, "{e}");
+        let e = engine
+            .unlock_vault(pass("wrong horse"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, airlock_core::Code::BadRequest, "{e}");
+        engine.unlock_vault(pass("correct horse")).await.unwrap();
+        engine.open_session(open()).await.unwrap();
+        engine.shutdown().await;
+        std::fs::remove_dir_all(cfg.vault.dir).unwrap();
     });
 }

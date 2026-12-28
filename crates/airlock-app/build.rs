@@ -1,0 +1,42 @@
+use tauri_build::{AppManifest, Attributes};
+
+fn main() {
+    // The interface is built with npm. Without it the workspace still compiles.
+    let page = std::path::Path::new("ui/dist/index.html");
+    if !page.exists() {
+        let text = "<!doctype html><title>Airlock</title>Built without its interface: run npm install and npm run build in crates/airlock-app/ui, then build again.";
+        std::fs::create_dir_all("ui/dist").expect("ui/dist can be created");
+        std::fs::write(page, text).expect("ui/dist can be written");
+        println!("cargo:warning=built without the interface, see README.md");
+    }
+    println!("cargo:rerun-if-changed=ui/dist");
+    // Lists every command, so that each window gets only what capabilities/ grants it.
+    let commands = AppManifest::new().commands(&[
+        "overview",
+        "pending",
+        "picture",
+        "answer",
+        "show_session",
+        "take_shown",
+        "watch_session",
+        "unwatch",
+        "take_over",
+        "give_back",
+        "send_input",
+        "choose_files",
+        "close_session",
+        "add_account",
+        "sign_in",
+        "finish_sign_in",
+        "set_sites",
+        "set_guard",
+        "undo_account",
+        "remove_account",
+        "unlock",
+        "lock",
+        "set_passphrase",
+        "save_settings",
+        "restart",
+    ]);
+    tauri_build::try_build(Attributes::new().app_manifest(commands)).expect("tauri configuration");
+}

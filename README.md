@@ -19,16 +19,36 @@ Built in four phases, each on its own stacked branch.
 
 ## Build
 
-Needs stable Rust and an installed Chrome, Chromium or Edge.
+Needs stable Rust, Node 22 or newer, and an installed Chrome, Chromium or Edge. The app
+uses the system's web view, which on Linux means `libwebkit2gtk-4.1-dev`.
 
 ```sh
-cargo build --release          # target/release/airlock
+cd crates/airlock-app/ui && npm ci && npm run build && cd -   # the app's interface
+cargo build --release          # target/release/airlock and airlock-app
 cargo test --workspace         # end-to-end tests launch a headless browser
+npm test --prefix crates/airlock-app/ui
 cargo run --example peek -p airlock-core -- https://example.com
 cargo run --release --example bench -p airlock-core
 ```
 
+## The app
+
+`airlock-app` runs the engine, keeps an icon in the tray and opens a window when an agent
+is about to do something sensitive: pay, delete, send, change security settings, grant
+access, sign out, or upload a file. It shows what the agent wants to do and where, and
+waits for *Allow once*, *Allow all of this kind here* (this session, this site) or
+*Don't allow*.
+
+In its main window you can watch any session live and take it over: the page stays as it
+is, you use mouse and keyboard, and the agent waits until you give it back. An agent can
+also ask for that, for example at a captcha. Accounts, the passphrase and settings are
+there too.
+
 ## Use from an MCP client
+
+The app's settings show the lines to copy. `airlock mcp` connects to the running app, or
+starts it in the background. With `--standalone`, or without the app next to it, it runs
+its own engine; sensitive steps are refused then, because there is nobody to ask.
 
 ```json
 { "mcpServers": { "airlock": { "command": "D:/Projects/airlock-browser/target/release/airlock.exe", "args": ["mcp"] } } }
@@ -36,10 +56,15 @@ cargo run --release --example bench -p airlock-core
 
 ## Accounts
 
+In the app, or on the command line:
+
 ```sh
 airlock account add github-work https://github.com/login   # opens a window to sign in
 airlock account add shop https://shop.example --site shop.example --site pay.example
 airlock account login github-work                          # again, when it expired
+airlock account guard github-work every-change            # or sensitive, read-only
+airlock account undo github-work                          # login from before it last changed
+airlock account passphrase                                # protect all accounts
 airlock account list
 airlock account remove shop
 ```

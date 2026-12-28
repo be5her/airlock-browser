@@ -94,6 +94,9 @@ where
         };
         let params = &msg["params"];
         let Some(id) = msg.get("id").filter(|i| i.is_string() || i.is_number()) else {
+            if method == "airlock/end" {
+                break;
+            }
             if method == "notifications/cancelled" {
                 let key = params["requestId"].to_string();
                 if let Some(h) = running.lock().remove(&key) {

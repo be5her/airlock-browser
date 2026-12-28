@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use rand::Rng;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 use crate::account::{Binding, blocking};
 use crate::config::EngineConfig;
@@ -36,7 +37,8 @@ pub struct Engine {
     cfg: EngineConfig,
     browser: tokio::sync::Mutex<Option<Arc<Browser>>>,
     launches: AtomicU64,
-    vault: Mutex<Option<Arc<Vault>>>,
+    /// Shared with the engine that signs in, so that both are locked together.
+    vault: Arc<Mutex<Option<Arc<Vault>>>>,
     /// Accounts are opened one at a time, so that a second caller finds the first
     /// one's session instead of a half-open one.
     opening: tokio::sync::Mutex<()>,
@@ -69,11 +71,28 @@ struct Routes {
 
 impl Engine {
     pub fn new(cfg: EngineConfig) -> Arc<Self> {
+        Self::with_vault(cfg, Arc::default())
+    }
+
+    /// An engine for the user themselves, with visible windows and the same vault.
+    pub(crate) fn interactive(&self) -> Arc<Self> {
+        let cfg = EngineConfig {
+            interactive: true,
+            headless: false,
+            warm_sessions: 0,
+            block_trackers: false,
+            max_tabs: 100,
+            ..self.cfg.clone()
+        };
+        Self::with_vault(cfg, self.vault.clone())
+    }
+
+    fn with_vault(cfg: EngineConfig, vault: Arc<Mutex<Option<Arc<Vault>>>>) -> Arc<Self> {
         let engine = Arc::new(Self {
             cfg,
             browser: tokio::sync::Mutex::new(None),
             launches: AtomicU64::new(0),
-            vault: Mutex::new(None),
+            vault,
             opening: tokio::sync::Mutex::new(()),
         });
         tokio::spawn(reap_idle(Arc::downgrade(&engine)));
@@ -123,8 +142,54 @@ impl Engine {
             if let Some(v) = slot.as_ref() {
                 return Ok(v.clone());
             }
-            let v = Vault::open(&this.cfg.vault.dir, &*this.cfg.vault.keys)?;
+            let v = Vault::open(&this.cfg.vault.dir, &*this.cfg.vault.keys, None)?;
             Ok(slot.insert(v).clone())
+        })
+        .await
+    }
+
+    /// Whether the vault takes a passphrase that has not been given yet.
+    pub async fn vault_locked(self: &Arc<Self>) -> Result<bool> {
+        let this = self.clone();
+        blocking(move || Ok(this.vault.lock().is_none() && Vault::is_locked(&this.cfg.vault.dir)?))
+            .await
+    }
+
+    /// Opens the vault with its passphrase, until `lock_vault` or the end.
+    pub async fn unlock_vault(self: &Arc<Self>, passphrase: Zeroizing<String>) -> Result<()> {
+        let this = self.clone();
+        blocking(move || {
+            let cfg = &this.cfg.vault;
+            let v = Vault::open(&cfg.dir, &*cfg.keys, Some(&passphrase))?;
+            *this.vault.lock() = Some(v);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Saves and closes all signed-in sessions and forgets the vault's key.
+    pub async fn lock_vault(self: &Arc<Self>) -> Result<()> {
+        // Nobody may open an account in between.
+        let _one = self.opening.lock().await;
+        let open = self.sessions().await;
+        let signed_in = open.iter().filter(|s| s.account.get().is_some());
+        join_all(signed_in.map(|s| self.close_session(&s.id))).await;
+        *self.vault.lock() = None;
+        Ok(())
+    }
+
+    /// Sets, changes or removes the vault's passphrase.
+    pub async fn set_passphrase(
+        self: &Arc<Self>,
+        current: Option<Zeroizing<String>>,
+        new: Option<Zeroizing<String>>,
+    ) -> Result<()> {
+        let v = self.vault().await?;
+        let keys = self.cfg.vault.keys.clone();
+        blocking(move || {
+            let text = |p: &Option<Zeroizing<String>>| p.as_ref().map(|p| p.to_string());
+            let (current, new) = (Zeroizing::new(text(&current)), Zeroizing::new(text(&new)));
+            v.set_passphrase(&*keys, current.as_deref(), new.as_deref())
         })
         .await
     }
@@ -165,7 +230,11 @@ impl Engine {
                 .hint("use that session, or close it first"));
             }
         }
-        let v = self.vault().await?;
+        let v = self.vault().await.inspect_err(|e| {
+            if e.code == Code::VaultLocked {
+                self.cfg.approvals.locked_out();
+            }
+        })?;
         let name = alias.to_string();
         let lease = blocking(move || v.lease(&name)).await?;
         if lease.account.saved.is_none() && !self.cfg.interactive {
@@ -348,6 +417,7 @@ impl Browser {
             if let Some(b) = s.account.get() {
                 b.release();
             }
+            s.approvals.session_closed(&s.id);
         }
     }
 
@@ -488,6 +558,7 @@ impl Browser {
 
     async fn dispose(&self, s: &Arc<Session>) {
         s.state.lock().closed = true;
+        s.approvals.session_closed(&s.id);
         if let Some(b) = s.account.get() {
             b.release();
         }
@@ -508,6 +579,8 @@ impl Browser {
         s.egress.close();
         // Leaves the directory alone when it holds files the agent asked for.
         let _ = std::fs::remove_dir(&s.downloads);
+        let uploads = std::mem::take(&mut s.state.lock().uploads);
+        let _ = tokio::task::spawn_blocking(move || drop(uploads)).await;
     }
 }
 

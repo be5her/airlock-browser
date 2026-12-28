@@ -19,9 +19,10 @@ contexts is prepared ahead of time, so opening one is instant.
 
 `inject.js` runs in an isolated world of every frame. It walks the DOM once and emits
 lines of text with interactive elements inline: `[kqx12 button "Save"]`. The letters
-are random and identify the document, the number identifies the element. A ref can
-therefore never be applied to a different page than the one it came from, and a page
-cannot guess one to forge an element in its text. Hidden, off-screen and
+identify the document and are never reused within a session, the number identifies the
+element. A ref can therefore never be applied to a different page than the one it came
+from. The letters come in random order, so a page cannot guess one to forge an element
+in its text. Hidden, off-screen and
 visually-hidden content is left out. Password and card values never leave the browser;
 they are masked in screenshots too.
 
@@ -48,8 +49,11 @@ that site itself.
 ## Accounts
 
 `airlock-vault` stores each account as one sealed file (XChaCha20-Poly1305, fresh nonce
-per write, vault id and file name authenticated). The key is random and lives in the
-operating system's credential store. Account names and sites are sealed too.
+per write, vault id and file name authenticated). The key is random and kept in the vault
+itself, sealed with a second key that lives in the operating system's credential store, so
+that the outer protection can change without rewriting every account. Account names and
+sites are sealed too. The state from before the last session that changed an account is
+kept as well; `airlock account undo` goes back to it.
 
 The user signs in through `airlock account add`, in a visible browser window no agent is
 connected to. An agent then opens a session by account name. It never handles a password,
@@ -66,18 +70,25 @@ visible window (phase 3) and forking one (phase 4).
   rotating the same tokens.
 - **Pinned to its sites.** Every top-level document request, redirects and popups
   included, must go to one of the account's sites. Embedded frames and subresources are
-  the site's own business. Only state belonging to those sites is stored: signing in
-  through another provider does not store that provider's login, unless it is added with
-  `--site`.
-- **Scrubbed output.** The account's tokens are matched against everything returned to the
-  agent, so a page that prints its own session token does not leak it.
+  the site's own business, wherever they lead: payment and bank checks depend on that.
+  Only state belonging to those sites is stored: signing in through another provider does
+  not store that provider's login, unless it is added with `--site`.
+- **Signing in is the user's part.** An agent cannot type into password fields of a
+  signed-in session. It could otherwise replace the stored login with somebody else's and
+  have the user's data saved there.
+- **Scrubbed output.** The account's credentials, including ones the site issued a moment
+  ago, are matched against everything returned to the agent and masked in screenshots, so
+  a page that prints its own session token does not leak it. This happens before a page is
+  searched or cut to size, so an agent cannot find a token out piece by piece. A page that deliberately
+  re-encodes a token gets past this, but it could as well send it to its own server.
 - **A lost cookie jar is not saved.** When Chrome's network process dies, a new one starts
   empty. A marker cookie tells that apart from a sign-out, and the stored login is put
   back.
 
 Not carried over: non-extractable WebCrypto keys (WhatsApp Web, device-bound sessions),
-service workers, caches, and storage partitioned under another site. More than 8 MB of
-IndexedDB per origin is skipped.
+service workers, caches, and storage partitioned under another site. Object stores that
+do not fit into 8 MB per origin, or hold more than 5000 records, keep the last copy that
+did. Someone who can write the vault's files can put an older copy of an account back.
 
 ## Threat model
 

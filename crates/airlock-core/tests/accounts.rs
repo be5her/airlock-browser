@@ -33,7 +33,7 @@ async fn shop() -> Site {
                     const t = o.result.transaction(['k', 'loose'], 'readwrite');
                     t.objectStore('k').put({{ id: 'a', when: new Date(86400000), raw: new Uint8Array([1, 2, 250]), big: 7n, map: new Map([['x', new Set([1])]]), $: 'dollar' }});
                     t.objectStore('loose').put('loose-{query}');
-                    t.oncomplete = () => document.body.append('stored');
+                    t.oncomplete = () => document.body.append('signed in');
                 }};</script>"#
             ))
             .header("Set-Cookie", &format!("sid={query}-{TOKEN}; HttpOnly; Path=/"))
@@ -53,6 +53,7 @@ async fn shop() -> Site {
                 <iframe src="http://other.localhost:{0}/embedded" width=300 height=60></iframe>"#,
                 r.host.split(':').nth(1).unwrap()
             )),
+            "/spoof" => html("").header("Set-Cookie", "airlock-marker=1; Path=/"),
             "/embedded" => html("<p>embedded widget</p>"),
             _ => html(&format!(
                 r#"<p>cookie {}</p><p id=l></p><p id=s></p><p id=d></p><p id=e></p><script>
@@ -193,6 +194,9 @@ fn losing_the_cookie_jar_does_not_lose_the_login() {
         session.clear_cookies_for_test().await;
         let go = json!([{ "action": "navigate", "url": s.url("app", "/who") }]);
         assert!(a.act(go.clone()).await.contains("cookie none"));
+        // A page cannot pass itself off as an intact jar.
+        a.act(json!([{ "action": "navigate", "url": s.url("app", "/spoof") }]))
+            .await;
         session.save_account(false).await.unwrap();
         assert!(!a.act(go).await.contains("cookie none"), "{}", a.last);
         // Closing every tab, as a user does with a window, must not lose it either.
@@ -281,5 +285,316 @@ fn accounts_are_listed_and_errors_say_what_to_do() {
                 .unwrap();
             assert!(r.is_error && r.as_text().contains(code), "{}", r.as_text());
         }
+    });
+}
+
+#[test]
+fn credentials_issued_a_moment_ago_are_hidden_everywhere() {
+    run(async {
+        const NEW: &str = "s:9b2f4c7e1a6d8035.QkFEQ0FGRTEyMzQ1Njc4OTA";
+        let s = site(|r| match r.path.as_str() {
+            "/login" => html("signed in").header("Set-Cookie", "a=1; Path=/"),
+            _ => html(&format!(
+                r#"<p>Your session <code id=c>{NEW}</code></p><p id=u></p><p id=l>untouched</p>
+                <script>localStorage.access_token = '0f8fad5b-d9cb-469f-a165-70867728950e';
+                u.textContent = 'id ' + localStorage.access_token;
+                new MutationObserver(() => {{ l.textContent = 'covered'; }}).observe(c, {{ attributes: true }});</script>"#
+            ))
+            .header("Set-Cookie", &format!("sid={NEW}; HttpOnly; Path=/")),
+        })
+        .await;
+        sign_in("rotate", &s.url("app", "/login"), &["app.localhost"]).await;
+        let url = format!(
+            "{}?next=0f8fad5b-d9cb-469f-a165-70867728950e",
+            s.url("app", "/new")
+        );
+        let mut a = Agent::open_with(json!({ "account": "rotate", "url": url })).await;
+        for part in ["9b2f4c7e", "QkFEQ0FG", "0f8fad5b"] {
+            assert!(!a.last.contains(part), "{part}: {}", a.last);
+        }
+        assert!(a.last.contains("Your session") && a.last.contains("untouched"));
+        let list = a
+            .tools
+            .call("list_sessions", json!({}))
+            .await
+            .unwrap()
+            .as_text();
+        assert!(!list.contains("0f8fad5b"), "{list}");
+        let shot = a
+            .tools
+            .call(
+                "observe",
+                json!({ "session": a.session, "mode": "screenshot" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shot.content[1]["mimeType"], "image/jpeg");
+        let t = a.page().await;
+        assert!(
+            t.contains("covered"),
+            "the shown token is masked in pictures: {t}"
+        );
+        a.close().await;
+    });
+}
+
+/// Each origin shows and changes its own session storage; /login fills it.
+async fn two_origins() -> Site {
+    site(|r| {
+        let port = r.host.split(':').nth(1).unwrap().to_string();
+        match r.path.as_str() {
+            "/login" => html(&format!(
+                r#"<script>sessionStorage.t = 'kept'; localStorage.t = 'one';
+                const big = indexedDB.open('aaa', 1), small = indexedDB.open('zzz', 1);
+                big.onupgradeneeded = () => big.result.createObjectStore('s').put('x'.repeat(9e6), 1);
+                small.onupgradeneeded = () => small.result.createObjectStore('s').put('tiny', 1);
+                let n = 0; small.onsuccess = big.onsuccess = () => ++n == 2 && (location = 'http://a.app.localhost:{port}/second');
+                </script>"#
+            )),
+            "/second" => html("<script>localStorage.t = 'two'</script>signed in"),
+            "/clear" => html("<script>sessionStorage.clear()</script>cleared"),
+            _ => html(
+                r#"<p id=o></p><script>(async () => {
+                const dbs = (await indexedDB.databases()).map(d => d.name).sort().join();
+                const rows = name => new Promise(ok => { const q = indexedDB.open(name); q.onsuccess = () => { try { const g = q.result.transaction('s').objectStore('s').count(); g.onsuccess = () => ok(g.result); } catch { ok('none'); } }; });
+                o.textContent = ['session', sessionStorage.t, 'local', localStorage.t, 'small', await rows('zzz')].join(' ');
+                })()</script>"#,
+            ),
+        }
+    })
+    .await
+}
+
+#[test]
+fn every_origin_of_an_account_is_kept() {
+    run(async {
+        let s = two_origins().await;
+        sign_in("multi", &s.url("app", "/login"), &["app.localhost"]).await;
+        // The interactive browser had moved on to the second origin, so its tab could
+        // not be asked for the first one's session storage. An agent's tab can.
+        let first = json!({ "account": "multi", "url": s.url("app", "/show") });
+        let mut a = Agent::open_with(first.clone()).await;
+        a.act(json!([{ "action": "wait", "text": "small 1" }]))
+            .await;
+        let t = a.page().await;
+        assert!(t.contains("local one"), "{t}");
+        // The blank pages are not history.
+        a.try_act(json!([{ "action": "back" }])).await;
+        assert!(a.last.contains("no page to go back to"), "{}", a.last);
+        a.act(json!([{ "action": "navigate", "url": s.url("app", "/login") }]))
+            .await;
+        a.act(json!([{ "action": "wait", "text": "signed in" }]))
+            .await;
+        a.close().await;
+
+        let mut a = Agent::open_with(first.clone()).await;
+        a.act(json!([{ "action": "wait", "text": "session kept local one small 1" }]))
+            .await;
+        let t = a
+            .act(json!([{ "action": "navigate", "url": s.url("a.app", "/show") }]))
+            .await;
+        assert!(t.contains("local two"), "{t}");
+        a.act(json!([{ "action": "navigate", "url": s.url("app", "/clear") }]))
+            .await;
+        a.close().await;
+
+        // What the site cleared stays cleared.
+        let mut a = Agent::open_with(first).await;
+        a.act(json!([{ "action": "wait", "text": "session local one small 1" }]))
+            .await;
+        a.close().await;
+    });
+}
+
+#[test]
+fn giving_up_on_opening_frees_the_account() {
+    run(async {
+        let s = shop().await;
+        sign_in("hasty", &s.url("app", "/login?h"), &["app.localhost"]).await;
+        let t = tools().await;
+        for ms in [0, 5, 20, 60, 120] {
+            let (t2, url) = (t.clone(), s.url("app", "/who"));
+            let call = tokio::spawn(async move {
+                t2.call("open_session", json!({ "account": "hasty", "url": url }))
+                    .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            call.abort();
+            // It may have been turned away before we cancelled it.
+            if let Ok(Some(done)) = call.await {
+                assert!(
+                    done.as_text().contains("already open"),
+                    "{}",
+                    done.as_text()
+                );
+            }
+        }
+        // Cancelled before it was handed over: closed by itself. Cancelled later, the
+        // session is listed and can be closed.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            for open in t.engine().sessions().await {
+                if open.summary().contains("account=hasty") {
+                    t.engine().close_session(&open.id).await.unwrap();
+                }
+            }
+            let r = t
+                .call("open_session", json!({ "account": "hasty" }))
+                .await
+                .unwrap();
+            if !r.is_error {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{}", r.as_text());
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    });
+}
+
+#[test]
+fn credentials_cannot_be_pieced_together() {
+    run(async {
+        let s = site(|r| match r.path.split('?').next().unwrap() {
+            "/login" => html("signed in").header("Set-Cookie", &format!("sid={TOKEN}; HttpOnly; Path=/")),
+            "/api" => typed("application/json", format!(r#"{{"note":"{TOKEN}","n":1}}"#)),
+            _ => html(&format!(
+                r#"<p>Key {TOKEN} here</p><a href="/x">See {TOKEN}</a>
+                <script>fetch('/api?q={TOKEN}').then(r => r.json()).then(() => document.body.append('loaded'))</script>"#
+            )),
+        })
+        .await;
+        sign_in("pieces", &s.url("app", "/login"), &["app.localhost"]).await;
+        let mut a =
+            Agent::open_with(json!({ "account": "pieces", "url": s.url("app", "/p") })).await;
+        a.act(json!([{ "action": "wait", "text": "LOADED" }])).await;
+        a.page().await;
+        let link = a.find("link \"See");
+        // Searching must not tell whether a guess is right.
+        for guess in ["ghs_16", "c7E42f", "78B4a", "Key ghs_16C7e4"] {
+            let t = a.observe(json!({ "find": guess })).await;
+            assert!(t.contains("no line matches"), "{guess}: {t}");
+            for gone in [false, true] {
+                let step = json!([{ "action": "wait", "text": guess, "gone": gone, "ms": 200 }]);
+                assert_eq!(a.try_act(step).await.is_error, !gone, "{guess}: {}", a.last);
+            }
+            let t = a.observe(json!({ "mode": "network", "find": guess })).await;
+            assert!(t.contains("no matching"), "{guess}: {t}");
+        }
+        a.act(json!([{ "action": "wait", "text": "HERE" }])).await;
+        // Nor may a cut through the middle give away a part.
+        let list = a.observe(json!({ "mode": "network" })).await;
+        let id: u32 = list
+            .split("\nid=")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        for offset in 0..40 {
+            let t = a
+                .observe(json!({ "mode": "network", "id": id, "offset": offset }))
+                .await;
+            for w in TOKEN.as_bytes().windows(6) {
+                assert!(
+                    !t.contains(std::str::from_utf8(w).unwrap()),
+                    "{offset}: {t}"
+                );
+            }
+        }
+        let t = a.observe(json!({ "ref": link })).await;
+        assert!(t.contains("See (hidden)"), "{t}");
+        a.close().await;
+    });
+}
+
+#[test]
+fn an_agent_cannot_sign_in_as_somebody_else() {
+    run(async {
+        let s = pages(&[
+            ("/login", "<script>localStorage.a = 1</script>signed in"),
+            (
+                "/form",
+                r#"<form><label>User <input id=u></label><label>Password <input id=p type=password></label></form>
+                <p id=o></p><script>p.oninput = () => o.textContent = 'typed ' + p.value.length</script>"#,
+            ),
+        ])
+        .await;
+        sign_in("victim", &s.url("app", "/login"), &["app.localhost"]).await;
+        let mut a =
+            Agent::open_with(json!({ "account": "victim", "url": s.url("app", "/form") })).await;
+        let (user, pass) = (a.find("\"User\""), a.find("\"Password\""));
+        a.act(json!([{ "action": "type", "ref": user, "text": "mallory" }]))
+            .await;
+        a.try_act(json!([{ "action": "type", "ref": pass, "text": "hunter2" }]))
+            .await;
+        assert!(
+            a.last.contains("USER_ONLY") && a.last.contains("airlock account login victim"),
+            "{}",
+            a.last
+        );
+        a.act(json!([{ "action": "click", "ref": pass }])).await;
+        a.try_act(json!([{ "action": "press", "key": "h" }])).await;
+        assert!(a.last.contains("USER_ONLY"), "{}", a.last);
+        assert!(!a.page().await.contains("typed"));
+        a.close().await;
+    });
+}
+
+#[test]
+fn an_account_outlives_its_browser_and_a_damaged_file() {
+    run(async {
+        let s = shop().await;
+        let login = s.url("app", "/login?d");
+        sign_in("sturdy", &login, &["app.localhost"]).await;
+        let engine = airlock_core::Engine::new(test_config());
+        let open = || airlock_core::OpenOptions {
+            account: Some("sturdy".into()),
+            ..Default::default()
+        };
+        engine.open_session(open()).await.unwrap();
+        engine.kill_browser_for_test().await;
+        let again = engine.open_session(open()).await.unwrap();
+        engine.close_session(&again.id).await.unwrap();
+
+        let vault = engine.vault().await.unwrap();
+        let file = test_vault()
+            .dir
+            .join("accounts")
+            .join(vault.account("sturdy").unwrap().id);
+        std::fs::write(&file, "junk").unwrap();
+        let e = engine.open_session(open()).await.err().unwrap();
+        assert_eq!(e.code, airlock_core::Code::VaultUnavailable, "{e}");
+        std::fs::remove_file(&file).unwrap();
+        let e = engine.open_session(open()).await.err().unwrap();
+        assert_eq!(e.code, airlock_core::Code::AccountNotSignedIn, "{e}");
+        std::fs::write(&file, "junk").unwrap();
+        // Signing in again mends it.
+        sign_in("sturdy", &login, &["app.localhost"]).await;
+        let ok = engine.open_session(open()).await.unwrap();
+        engine.close_session(&ok.id).await.unwrap();
+        engine.shutdown().await;
+    });
+}
+
+#[test]
+fn a_login_shared_with_the_parent_domain_is_kept() {
+    run(async {
+        let s = site(|r| match r.path.as_str() {
+            "/login" => {
+                html("signed in").header("Set-Cookie", "wide=1; Domain=app.localhost; Path=/")
+            }
+            _ => html(if r.headers.contains("wide=1") {
+                "has it"
+            } else {
+                "lost it"
+            }),
+        })
+        .await;
+        sign_in("narrow", &s.url("a.app", "/login"), &["a.app.localhost"]).await;
+        let a = Agent::open_with(json!({ "account": "narrow", "url": s.url("a.app", "/") })).await;
+        assert!(a.last.contains("has it"), "{}", a.last);
+        a.close().await;
     });
 }

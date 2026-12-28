@@ -133,12 +133,32 @@ pub(crate) fn json(v: &mut Value) {
                     Value::String(s) if !s.is_empty() && json_secret(k, s) => {
                         *s = HIDDEN.into();
                     }
+                    Value::Array(a) if json_secret(k, "") => {
+                        for v in a {
+                            match v {
+                                Value::String(s) if !s.is_empty() => *s = HIDDEN.into(),
+                                v => random_values(v),
+                            }
+                        }
+                    }
+                    Value::Object(_) if json_secret(k, "") => random_values(v),
                     _ => json(v),
                 }
             }
         }
         Value::Array(a) => a.iter_mut().for_each(json),
         Value::String(s) if s.starts_with("eyJ") && looks_like_token(s) => *s = HIDDEN.into(),
+        _ => {}
+    }
+}
+
+/// Under a name like `tokens` there are also labels and dates, which may stay.
+fn random_values(v: &mut Value) {
+    json(v);
+    match v {
+        Value::Object(m) => m.values_mut().for_each(random_values),
+        Value::Array(a) => a.iter_mut().for_each(random_values),
+        Value::String(s) if looks_like_token(s) => *s = HIDDEN.into(),
         _ => {}
     }
 }
@@ -197,6 +217,8 @@ mod tests {
             "user": { "name": "Ada", "accessToken": "abc", "id": 7 },
             "items": [{ "code": "SAVE10", "csrf_token": "q" }],
             "next": "eyJhbGciOiJI.eyJzdWIiOiIx.SflKxwRJSMeK",
+            "tokens": [{ "name": "CI", "value": "ghs_16C7e42F292c6912E7710c838347Ae178B4a" }],
+            "secrets": ["abc", ["ghs_16C7e42F292c6912E7710c838347Ae178B4a"]],
         });
         json(&mut v);
         assert_eq!(
@@ -205,6 +227,8 @@ mod tests {
                 "user": { "name": "Ada", "accessToken": "(hidden)", "id": 7 },
                 "items": [{ "code": "SAVE10", "csrf_token": "(hidden)" }],
                 "next": "(hidden)",
+                "tokens": [{ "name": "CI", "value": "(hidden)" }],
+                "secrets": ["(hidden)", ["(hidden)"]],
             })
         );
     }

@@ -54,6 +54,7 @@ pub(crate) struct State {
     next_tab: u32,
     /// Document tag (the letters of a ref) to frame id.
     docs: HashMap<Arc<str>, String>,
+    tags: Tags,
     /// A step is running, so what happens now is probably its doing.
     pub acting: bool,
     /// CDP session to tab, for pages and the frames and workers beneath them.
@@ -191,8 +192,7 @@ impl Watch {
     fn busy(&mut self, patience: Duration) -> bool {
         self.open.retain(|_, p| {
             p.since.elapsed() < patience
-                && p.fed
-                    .is_none_or(|t| t.elapsed() < Duration::from_millis(400))
+                && p.fed.is_none_or(|t| t.elapsed() < Duration::from_secs(1))
         });
         !self.open.is_empty()
     }
@@ -257,6 +257,7 @@ impl Session {
                 active: 0,
                 next_tab: 0,
                 docs: HashMap::new(),
+                tags: Tags::new(),
                 acting: false,
                 sids: HashMap::new(),
                 notices: VecDeque::new(),
@@ -477,8 +478,10 @@ impl Session {
         if self.pinned().is_some() {
             types.push("Document");
         }
-        self.cdp.send(Some(sid), "Fetch.disable", json!({}));
-        if !types.is_empty() {
+        // Replacing the patterns directly keeps paused requests under control.
+        if types.is_empty() {
+            self.cdp.send(Some(sid), "Fetch.disable", json!({}));
+        } else {
             let patterns: Vec<_> = types
                 .iter()
                 .map(|t| json!({ "urlPattern": "*", "resourceType": t, "requestStage": "Request" }))
@@ -516,20 +519,28 @@ impl Session {
         let url = format!("about:blank#airlock-{:032x}", rand::random::<u128>());
         let (tx, rx) = oneshot::channel();
         self.state.lock().helper = Some((url.clone(), tx));
-        let r = self
-            .cdp
-            .call(
-                None,
-                "Target.createTarget",
-                json!({ "url": url, "browserContextId": self.context_id, "background": true }),
-            )
-            .await?;
-        let sid = tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or_else(|| Error::new(Code::Timeout, "the helper page never opened"))?;
-        Ok((str_of(&r, "targetId").to_string(), sid))
+        let opened = async {
+            let r = self
+                .cdp
+                .call(
+                    None,
+                    "Target.createTarget",
+                    json!({ "url": url, "browserContextId": self.context_id, "background": true }),
+                )
+                .await?;
+            let target = str_of(&r, "targetId").to_string();
+            match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                Ok(Ok(sid)) => Ok((target, sid)),
+                _ => {
+                    self.cdp
+                        .send(None, "Target.closeTarget", json!({ "targetId": target }));
+                    Err(Error::new(Code::Timeout, "the helper page never opened"))
+                }
+            }
+        }
+        .await;
+        self.state.lock().helper = None;
+        opened
     }
 
     /// Decides about a paused request. Returns false to let it continue.
@@ -639,6 +650,7 @@ impl Session {
         if is_page {
             st.tabs.remove(&tab);
             st.sids.retain(|_, t| *t != tab);
+            prune_docs(&mut st);
             if st.active == tab {
                 st.active = st.tabs.keys().next_back().copied().unwrap_or(0);
             }
@@ -702,6 +714,7 @@ impl Session {
             "Page.frameDetached" if p["reason"] != "swap" => {
                 let gone = str_of(p, "frameId");
                 remove_subtree(&mut tab.frames, gone);
+                prune_docs(st);
             }
             "Page.frameNavigated" => {
                 let f = &p["frame"];
@@ -709,7 +722,9 @@ impl Session {
                 let parent = f["parentId"].as_str().map(str::to_string);
                 if let Some(b) = self.account.get() {
                     let url = str_of(f, "url");
-                    b.visited(url);
+                    if !st.blank.contains(sid) {
+                        b.visited(url);
+                    }
                     // Requests are checked before they are sent, so this should be
                     // unreachable. It is here because the sites are a promise.
                     let outside = url.starts_with("http")
@@ -733,7 +748,6 @@ impl Session {
                     tab.hung = false;
                     tab.watch = Watch::new(5);
                     tab.frames.clear();
-                    st.docs.retain(|_, f| *f != id);
                 }
                 let order = tab.frames.len() as u32;
                 let entry = tab.frames.entry(id).or_insert(Frame {
@@ -747,6 +761,10 @@ impl Session {
                 if parent.is_some() {
                     entry.parent = parent;
                 }
+                // Refs into the document that was here are dead now.
+                st.docs
+                    .retain(|_, f| *f != p["frame"]["id"].as_str().unwrap_or_default());
+                prune_docs(st);
             }
             "Page.navigatedWithinDocument" if p["frameId"] == tab.main_frame.as_str() => {
                 tab.url = str_of(p, "url").to_string();
@@ -1106,15 +1124,7 @@ impl Session {
             )
             .await?;
         let ctx = r["executionContextId"].as_i64().unwrap_or(0);
-        let tag = {
-            let st = self.state.lock();
-            loop {
-                let t = random_tag();
-                if !st.docs.contains_key(t.as_str()) {
-                    break t;
-                }
-            }
-        };
+        let tag = self.state.lock().tags.next();
         let got: Arc<str> = self
             .eval_in(&sid, ctx, &format!("({INJECT})({tag:?})"))
             .await?
@@ -1122,12 +1132,14 @@ impl Session {
             .unwrap_or(&tag)
             .into();
         let mut st = self.state.lock();
+        let f = st
+            .tabs
+            .get_mut(&tab)
+            .and_then(|t| t.frames.get_mut(frame))
+            .filter(|f| f.sid == sid)
+            .ok_or_else(|| lost("No frame"))?;
+        f.doc = Some((got.clone(), ctx));
         st.docs.insert(got.clone(), frame.to_string());
-        if let Some(f) = st.tabs.get_mut(&tab).and_then(|t| t.frames.get_mut(frame))
-            && f.sid == sid
-        {
-            f.doc = Some((got.clone(), ctx));
-        }
         Ok((got, ctx))
     }
 
@@ -1270,7 +1282,11 @@ impl Session {
         let r = r.trim().trim_start_matches('[').trim_end_matches(']');
         let digits = r.find(|c: char| c.is_ascii_digit()).unwrap_or(0);
         let (doc, n) = r.split_at(digits);
-        let Some(n) = n.parse::<u32>().ok().filter(|_| doc.len() == 3) else {
+        let Some(n) = n
+            .parse::<u32>()
+            .ok()
+            .filter(|_| (3..=4).contains(&doc.len()))
+        else {
             return Err(
                 Error::bad(format!("{:?} is not an element ref", clip(r, 40)))
                     .hint("refs look like kqx12 and come from observe or act output"),
@@ -1347,8 +1363,23 @@ impl Session {
         Ok(())
     }
 
-    /// Reads every visible frame of a tab.
+    /// Reads every visible frame of a tab. Credentials are taken out here, before
+    /// anything is searched or cut to size: an agent that chooses the search or the
+    /// cut could otherwise piece one together.
     pub(crate) async fn read_page(&self, tab: u32) -> Result<PageView> {
+        let mut v = self.read_frames(tab).await?;
+        if self.account.get().is_some() {
+            self.refresh_secrets().await;
+            let clean = |s: &mut String| *s = self.scrub(std::mem::take(s));
+            v.lines.iter_mut().for_each(clean);
+            v.focused.iter_mut().for_each(clean);
+            clean(&mut v.title);
+            clean(&mut v.url);
+        }
+        Ok(v)
+    }
+
+    async fn read_frames(&self, tab: u32) -> Result<PageView> {
         let (main, children) = self.with_tab(tab, |t| {
             let main = t.main_frame.clone();
             let mut kids: Vec<_> = t
@@ -1478,9 +1509,11 @@ impl Session {
                     }
                     let left = cap.saturating_sub(start.elapsed());
                     let ask = self.page_call(tab, &main, "quietFor()");
-                    let limit = left.min(Duration::from_millis(2500));
-                    let quiet = match tokio::time::timeout(limit, ask).await {
+                    const PATIENCE: Duration = Duration::from_millis(2500);
+                    let quiet = match tokio::time::timeout(left.min(PATIENCE), ask).await {
                         Ok(r) => r.ok().and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        // Out of time, which says nothing about the page.
+                        Err(_) if left < PATIENCE => return Settled { timed_out: true },
                         Err(_) => {
                             self.unresponsive(tab);
                             return Settled { timed_out: true };
@@ -1596,13 +1629,51 @@ fn lost(msg: &str) -> CdpError {
     }
 }
 
-/// Three random letters. Consonants only, so that no tag reads as a word.
-fn random_tag() -> String {
+/// Forgets the documents of frames that are gone.
+fn prune_docs(st: &mut State) {
+    let tabs = &st.tabs;
+    st.docs
+        .retain(|_, f| tabs.values().any(|t| t.frames.contains_key(f)));
+}
+
+/// Hands out document tags, each one once: a ref must never fit two documents. The
+/// order is random. Consonants only, so that no tag reads as a word.
+struct Tags {
+    used: u32,
+    step: u32,
+    start: u32,
+}
+
+impl Tags {
     const LETTERS: &[u8] = b"bcdfghjkmnpqrstvwxz";
-    let r: [u8; 3] = rand::random();
-    r.iter()
-        .map(|b| LETTERS[*b as usize % LETTERS.len()] as char)
-        .collect()
+    const SHORT: u32 = 19 * 19 * 19;
+
+    fn new() -> Self {
+        Self {
+            used: 0,
+            // Any step that is not a multiple of 19 visits every tag.
+            step: rand::random_range(0..100) * 19 + rand::random_range(1..19),
+            start: rand::random_range(0..Self::SHORT),
+        }
+    }
+
+    fn next(&mut self) -> String {
+        let n = self.used;
+        self.used += 1;
+        // Four letters once those of three are used up.
+        let (len, n, all) = match n.checked_sub(Self::SHORT) {
+            None => (3, n, Self::SHORT),
+            Some(n) => (4, n % (Self::SHORT * 19), Self::SHORT * 19),
+        };
+        let mut v = (u64::from(n) * u64::from(self.step) + u64::from(self.start)) % u64::from(all);
+        (0..len)
+            .map(|_| {
+                let c = Self::LETTERS[(v % 19) as usize];
+                v /= 19;
+                c as char
+            })
+            .collect()
+    }
 }
 
 fn remove_subtree(frames: &mut HashMap<String, Frame>, root: &str) {
@@ -1669,6 +1740,17 @@ fn unique_path(dir: &std::path::Path, name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_tags_never_repeat() {
+        let mut tags = Tags::new();
+        let mut seen = HashSet::new();
+        for i in 0..50_000 {
+            let t = tags.next();
+            assert_eq!(t.len(), if i < 6859 { 3 } else { 4 });
+            assert!(seen.insert(t));
+        }
+    }
 
     #[test]
     fn filenames_cannot_escape_or_hit_devices() {

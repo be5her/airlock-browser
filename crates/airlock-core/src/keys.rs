@@ -79,6 +79,11 @@ impl Chord {
         }
     }
 
+    /// Whether it would put a character into a field.
+    pub fn types_text(&self) -> bool {
+        self.text.as_deref().is_some_and(|t| t != "\r")
+    }
+
     pub fn events(&self) -> [Value; 2] {
         let mut down = json!({
             "type": if self.text.is_some() { "keyDown" } else { "rawKeyDown" },

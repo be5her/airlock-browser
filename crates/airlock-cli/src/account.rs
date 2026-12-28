@@ -2,10 +2,11 @@
 //! browser window that no agent can reach.
 
 use std::io::BufRead;
+use std::sync::Arc;
 use std::time::Duration;
 
-use airlock_core::vault::{parse_site, site_of};
-use airlock_core::{Code, Engine, EngineConfig, Error, OpenOptions, Result, Step};
+use airlock_core::vault::{Vault, covers, parse_site, site_of};
+use airlock_core::{Code, Engine, EngineConfig, Error, OpenOptions, Result, Step, parse_web_url};
 use clap::Subcommand;
 
 #[derive(Subcommand)]
@@ -33,6 +34,8 @@ pub enum AccountCommand {
         #[arg(value_name = "DOMAIN")]
         sites: Vec<String>,
     },
+    /// Go back to the login from before the last session that changed it.
+    Undo { name: String },
     /// List stored accounts.
     List,
     /// Delete an account and its stored login.
@@ -50,46 +53,44 @@ pub async fn run(cmd: AccountCommand, cfg: EngineConfig) -> Result<()> {
     });
     match cmd {
         AccountCommand::Add { name, url, sites } => {
-            let with_scheme = if url.contains("://") {
-                url
-            } else {
-                format!("https://{url}")
-            };
-            let host = with_scheme
-                .split('/')
-                .nth(2)
-                .and_then(|h| h.rsplit('@').next())
-                .unwrap_or_default();
+            let url = parse_web_url(&url)?;
+            let host = url.host_str().unwrap_or_default();
             let sites = if sites.is_empty() {
                 vec![site_of(&parse_site(host)?)]
             } else {
-                sites
-                    .iter()
-                    .map(|s| Ok(parse_site(s)?))
-                    .collect::<Result<_>>()?
+                parse_sites(&sites)?
             };
+            if !covers(&sites, host) {
+                return Err(Error::new(
+                    Code::BadRequest,
+                    format!("--site has to include the site of the address, {host}"),
+                ));
+            }
             let vault = engine.vault().await?;
-            vault.add(&name, &with_scheme, sites.clone())?;
+            vault.add(&name, url.as_str(), sites.clone())?;
             println!("Account {name:?} can be used on: {}", sites.join(", "));
-            if let Err(e) = sign_in(&engine, &name, &with_scheme).await {
+            if let Err(e) = sign_in(&engine, &name, url.as_str()).await {
                 let _ = vault.remove(&name);
                 return Err(e);
             }
         }
         AccountCommand::Login { name, url } => {
-            let home = engine.vault().await?.account(&name)?.home;
+            let home = existing(&engine).await?.account(&name)?.home;
             sign_in(&engine, &name, &url.unwrap_or(home)).await?;
         }
         AccountCommand::Sites { name, sites } => {
-            let vault = engine.vault().await?;
+            let vault = existing(&engine).await?;
             if !sites.is_empty() {
-                let sites = sites
-                    .iter()
-                    .map(|s| Ok(parse_site(s)?))
-                    .collect::<Result<_>>()?;
-                vault.set_sites(&name, sites)?;
+                vault.set_sites(&name, parse_sites(&sites)?)?;
             }
             println!("{}", vault.account(&name)?.sites.join("\n"));
+        }
+        AccountCommand::Undo { name } => {
+            if existing(&engine).await?.undo(&name)? {
+                println!("Went back to the previous login of {name:?}. Run this again to return.");
+            } else {
+                println!("There is no earlier login of {name:?}.");
+            }
         }
         AccountCommand::List => {
             let all = engine.accounts().await?;
@@ -106,14 +107,29 @@ pub async fn run(cmd: AccountCommand, cfg: EngineConfig) -> Result<()> {
             }
         }
         AccountCommand::Remove { name } => {
-            engine.vault().await?.remove(&name)?;
+            existing(&engine).await?.remove(&name)?;
             println!("Removed {name:?} and its stored login.");
         }
     }
     Ok(())
 }
 
-async fn sign_in(engine: &std::sync::Arc<Engine>, name: &str, url: &str) -> Result<()> {
+fn parse_sites(sites: &[String]) -> Result<Vec<String>> {
+    sites.iter().map(|s| Ok(parse_site(s)?)).collect()
+}
+
+/// The vault, without creating one just to find it empty.
+async fn existing(engine: &Arc<Engine>) -> Result<Arc<Vault>> {
+    if !Vault::exists(&engine.config().vault.dir) {
+        return Err(Error::new(
+            Code::AccountNotFound,
+            "there are no accounts yet",
+        ));
+    }
+    engine.vault().await
+}
+
+async fn sign_in(engine: &Arc<Engine>, name: &str, url: &str) -> Result<()> {
     let s = engine
         .open_session(OpenOptions {
             account: Some(name.into()),
@@ -126,9 +142,18 @@ async fn sign_in(engine: &std::sync::Arc<Engine>, name: &str, url: &str) -> Resu
         url: Some(url.into()),
         ..Default::default()
     };
-    // A failed load is visible in the window; the user can still go elsewhere.
+    // The user can still go elsewhere in the window, so a failed load is no reason
+    // to stop.
     let page = s.clone();
-    let load = tokio::spawn(async move { page.act(&[go], None).await.map(drop) });
+    let load = tokio::spawn(async move {
+        let failed = match page.act(&[go], None).await {
+            Ok(r) => r.error,
+            Err(e) => Some(e),
+        };
+        if let Some(e) = failed {
+            eprintln!("The page did not load: {}", e.message);
+        }
+    });
 
     let (enter, mut entered) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
@@ -160,13 +185,27 @@ async fn sign_in(engine: &std::sync::Arc<Engine>, name: &str, url: &str) -> Resu
         }
     }
     load.abort();
-    saved |= s.save_account(true).await.is_ok();
+    let complete = s.save_account(true).await;
+    saved |= complete.is_ok();
     engine.shutdown().await;
     if !saved {
         return Err(Error::new(
             Code::VaultUnavailable,
             "the login could not be saved; please try again",
         ));
+    }
+    if let Err(e) = complete {
+        eprintln!(
+            "The browser went away before everything was saved ({}). If the account turns out not to be signed in, repeat this and press Enter while the window is still open.",
+            e.message
+        );
+        return Ok(());
+    }
+    if s.account_is_empty().await {
+        println!(
+            "The account's sites stored nothing in the browser, so this is probably not signed in. If the login lives on another site, add it with: airlock account sites {name} DOMAIN..."
+        );
+        return Ok(());
     }
     println!("Saved. An agent can now open a session with account {name:?}.");
     Ok(())

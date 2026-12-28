@@ -148,7 +148,7 @@ fn page_error(v: &Value, r: &str) -> Option<Error> {
 }
 
 /// Only web pages: never `file:`, `chrome:`, `data:` or `javascript:`.
-pub(crate) fn parse_web_url(raw: &str) -> Result<url::Url> {
+pub fn parse_web_url(raw: &str) -> Result<url::Url> {
     let raw = raw.trim();
     let parsed = match url::Url::parse(raw) {
         // `localhost:3000/x` parses as scheme "localhost". What follows the colon
@@ -171,6 +171,22 @@ pub(crate) fn parse_web_url(raw: &str) -> Result<url::Url> {
         return Err(Error::bad("urls must not contain credentials"));
     }
     Ok(u)
+}
+
+/// Fails when an account may not be used on a page.
+pub(crate) fn check_site(a: &airlock_vault::Account, url: &url::Url) -> Result<()> {
+    if a.covers(url.host_str().unwrap_or_default()) {
+        return Ok(());
+    }
+    Err(Error::new(
+        Code::OriginBlocked,
+        format!(
+            "account {:?} may only be used on: {}",
+            a.alias,
+            a.sites.join(", ")
+        ),
+    )
+    .hint("open a separate session without an account for other sites"))
 }
 
 impl Session {
@@ -353,6 +369,7 @@ impl Session {
         match o.mode {
             ObserveMode::Network => {
                 self.bodies_ready().await;
+                self.refresh_secrets().await;
                 self.observe_network(o, max).map(Observation::Text)
             }
             ObserveMode::Screenshot => {
@@ -381,6 +398,7 @@ impl Session {
             }
             ObserveMode::Page | ObserveMode::Diff if o.target.is_some() => {
                 let target = o.target.as_deref().unwrap_or_default();
+                self.refresh_secrets().await;
                 self.describe(tab, target, max).await.map(Observation::Text)
             }
             ObserveMode::Page | ObserveMode::Diff => {
@@ -409,15 +427,16 @@ impl Session {
                 .net
                 .list()
                 .rev()
-                .filter(|e| e.url.to_lowercase().contains(&find))
-                .map(|e| {
+                .map(|e| (e, self.scrub(redact::url(&e.url))))
+                .filter(|(_, url)| url.to_lowercase().contains(&find))
+                .map(|(e, url)| {
                     format!(
                         "id={} t{} {} {} {} ({} bytes) {}",
                         e.id,
                         e.tab,
                         e.method,
                         e.status,
-                        clip(&redact::url(&e.url), 200),
+                        clip(&url, 200),
                         e.size,
                         clip(&e.shape, 300)
                     )
@@ -460,7 +479,8 @@ impl Session {
             Some(p) => select(&v, p).ok_or_else(|| Error::bad(format!("nothing at path {p:?}")))?,
             None => v,
         };
-        let s = v.to_string();
+        // Before cutting, or the pieces would give away what the whole does not.
+        let s = self.scrub(v.to_string());
         let chunk: String = s.chars().skip(o.offset).take(max).collect();
         let shown = o.offset + chunk.chars().count();
         let total = s.chars().count();
@@ -497,6 +517,8 @@ impl Session {
             }
             "type" => {
                 let r = self.need_ref(tab, s).await?;
+                self.refuse_password(tab, &r.frame, &format!("factsOf({})", r.n))
+                    .await?;
                 self.type_text(tab, s, &r).await?;
                 acted = Some(r.frame);
             }
@@ -556,6 +578,13 @@ impl Session {
                     }
                     None => self.tab_sid(tab)?,
                 };
+                if self.pinned().is_some() && chord.types_text() {
+                    let frames: Vec<String> =
+                        self.with_tab(tab, |t| t.frames.keys().cloned().collect())?;
+                    for f in frames {
+                        self.refuse_password(tab, &f, "activeFacts()").await?;
+                    }
+                }
                 self.press(tab, &sid, &chord).await?;
             }
             "scroll" => {
@@ -695,13 +724,17 @@ impl Session {
     }
 
     fn set_visual(&self, visual: Option<bool>) {
-        let sids: Vec<_> = {
+        let sids = {
             let mut st = self.state.lock();
             match visual {
                 Some(v) if v != st.visual => st.visual = v,
                 _ => return,
             }
-            st.tabs.values().map(|t| t.sid.clone()).collect()
+            // Frames of other sites have their own.
+            let frames = st.tabs.values().flat_map(|t| t.frames.values());
+            frames
+                .map(|f| f.sid.clone())
+                .collect::<std::collections::HashSet<_>>()
         };
         for sid in sids {
             self.apply_resource_rules(&sid);
@@ -714,19 +747,8 @@ impl Session {
                 .as_deref()
                 .ok_or_else(|| Error::bad("navigate needs url"))?,
         )?;
-        if let Some(a) = self
-            .pinned()
-            .filter(|a| !a.covers(url.host_str().unwrap_or_default()))
-        {
-            return Err(Error::new(
-                Code::OriginBlocked,
-                format!(
-                    "account {:?} may only be used on: {}",
-                    a.alias,
-                    a.sites.join(", ")
-                ),
-            )
-            .hint("open a separate session without an account for other sites"));
+        if let Some(a) = self.pinned() {
+            check_site(a, &url)?;
         }
         self.set_visual(s.visual);
         let tab = match self.active_tab() {
@@ -776,7 +798,7 @@ impl Session {
                     format!("the site redirected to {host}, which account {:?} does not cover", a.alias),
                 )
                 .hint(format!(
-                    "the sign-in has probably expired; ask the user to run: airlock account login {}",
+                    "if that is a sign-in page, the login may have expired: close this session, then ask the user to run `airlock account login {0}`. If the account needs that site, the user can add it with `airlock account sites {0}`",
                     a.alias
                 )));
             }
@@ -932,7 +954,7 @@ impl Session {
             .flatten()
             .filter(|(_, v)| !v.is_null())
         {
-            let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            let v = self.scrub(v.as_str().map_or_else(|| v.to_string(), str::to_string));
             let _ = writeln!(out, "{k}: {}", clip(&v, max));
         }
         Ok(untrusted(&out))
@@ -952,9 +974,14 @@ impl Session {
             }
         }
         let frames: Vec<String> = self.with_tab(tab, |t| t.frames.keys().cloned().collect())?;
+        self.refresh_secrets().await;
+        let prefixes = match self.account.get() {
+            Some(b) => b.secret_prefixes(),
+            None => json!([]),
+        };
         let guard = Unmask(self.clone(), tab, frames);
         for f in &guard.2 {
-            self.page_call(tab, f, "mask()").await?;
+            self.page_call(tab, f, &format!("mask({prefixes})")).await?;
         }
         Ok(guard)
     }
@@ -1027,15 +1054,22 @@ impl Session {
         };
         let limit = Duration::from_millis(s.ms.unwrap_or(10_000)).min(MAX_WAIT);
         let start = std::time::Instant::now();
-        let call = format!("hasText({})", json!(text));
+        let guarded = self.account.get().is_some();
+        let ask = if guarded { "textAround" } else { "hasText" };
+        let call = format!("{ask}({})", json!(text));
         loop {
             let frames: Vec<String> = self.with_tab(tab, |t| t.frames.keys().cloned().collect())?;
             let mut found = false;
             for f in frames {
                 let ask = self.page_call(tab, &f, &call);
-                if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(2), ask).await {
-                    found |= v == true;
-                }
+                let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(2), ask).await else {
+                    continue;
+                };
+                found |= if guarded {
+                    self.shows(&v).await
+                } else {
+                    v == true
+                };
             }
             if found != s.gone {
                 self.settle(tab, None, ACTION_CAP).await;
@@ -1055,6 +1089,43 @@ impl Session {
         }
     }
 
+    /// Whether text the page was searched for is there for the agent to see.
+    async fn shows(&self, found: &Value) -> bool {
+        let want = found["want"].as_str().unwrap_or_default();
+        let hits: Vec<_> = found["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if hits.is_empty() {
+            return false;
+        }
+        self.refresh_secrets().await;
+        hits.iter()
+            .any(|h| self.scrub(h.to_string()).to_lowercase().contains(want))
+    }
+
+    /// Signing in is the user's part: an agent that types a password could swap the
+    /// stored login for somebody else's.
+    async fn refuse_password(&self, tab: u32, frame: &str, call: &str) -> Result<()> {
+        let Some(a) = self.pinned() else {
+            return Ok(());
+        };
+        let v = self.page_call(tab, frame, call).await?;
+        if v["facts"]["password"] != true {
+            return Ok(());
+        }
+        Err(Error::new(
+            Code::UserOnly,
+            "passwords are not typed in a session of a stored account",
+        )
+        .hint(format!(
+            "if the site asks to sign in, close this session and ask the user to run: airlock account login {}",
+            a.alias
+        )))
+    }
+
     pub fn summary(&self) -> String {
         let st = self.state.lock();
         let mut s = self.id.clone();
@@ -1066,7 +1137,11 @@ impl Session {
         }
         for (id, t) in &st.tabs {
             let mark = if *id == st.active { "*" } else { "" };
-            let _ = write!(s, "\n  t{id}{mark} {}", clip(&redact::url(&t.url), 200));
+            let _ = write!(
+                s,
+                "\n  t{id}{mark} {}",
+                clip(&self.scrub(redact::url(&t.url)), 200)
+            );
         }
         s
     }

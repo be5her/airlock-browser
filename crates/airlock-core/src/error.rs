@@ -31,6 +31,8 @@ pub enum Code {
     AccountNotFound,
     AccountInUse,
     AccountNotSignedIn,
+    /// Something only the user may do.
+    UserOnly,
     VaultUnavailable,
     Internal,
 }

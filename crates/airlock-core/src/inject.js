@@ -62,7 +62,7 @@
   // Page text must stay on one line and must not be able to imitate an element
   // token, even when split across text nodes.
   const clean = (s) => s.replace(/[\p{Cf}\u034f\u115f\u1160\u3164]+/gu, '').replace(/\s+/g, ' ')
-    .replace(/\[(?=\s*[a-z]{0,3}\d*\s*$|\s*[a-z]{3}\d)/g, '\\[').replace(/<(?=\/?page)/gi, '&lt;');
+    .replace(/\[(?=\s*[a-z]{0,4}\d*\s*$|\s*[a-z]{3,4}\d)/g, '\\[').replace(/<(?=\/?page)/gi, '&lt;');
   // Nor may a whole line imitate our structural markers.
   const MARKERS = { '=': '\uff1d', '-': '\u2013', '#': '\uff03', '(': '\uff08', '<': '\uff1c' };
   const defang = (t) => t.replace(/^(?:==|---|#|\(iframe|<\/?page)/i, (m) => MARKERS[m[0]] + m.slice(1));
@@ -403,6 +403,7 @@
       tag: el.tagName.toLowerCase(),
       type: typeof el.type === 'string' ? el.type : '',
       secret: isSecret(el),
+      password: el.type === 'password' || seenPassword.has(el) || /(current|new)-password/i.test(attr(el, 'autocomplete') || ''),
       disabled: isDisabled(el),
       submits,
       href: el.closest('a[href]')?.href || null,
@@ -483,15 +484,23 @@
     };
   };
 
-  // Screenshots show what fields contain, so secrets are masked while one is taken.
+  // Screenshots show what fields and text contain, so secrets are masked while one is
+  // taken: password fields, and whatever contains the start of a known credential.
   let masked = [];
-  const mask = () => {
+  const mask = (prefixes) => {
+    const known = prefixes.length ? new RegExp(prefixes.map((p) => p.replace(/[^\w]/g, '\\$&')).join('|')) : null;
+    const cover = (el) => {
+      masked.push([el, el.style.getPropertyValue('-webkit-text-security'), el.style.getPropertyPriority('-webkit-text-security')]);
+      el.style.setProperty('-webkit-text-security', 'disc', 'important');
+    };
     const visit = (root) => {
       for (const el of root.querySelectorAll('*')) {
         if (el.shadowRoot) visit(el.shadowRoot);
-        if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.value && isSecret(el)) {
-          masked.push([el, el.style.getPropertyValue('-webkit-text-security'), el.style.getPropertyPriority('-webkit-text-security')]);
-          el.style.setProperty('-webkit-text-security', 'disc', 'important');
+        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+          if (el.value && (isSecret(el) || known?.test(el.value))) cover(el);
+        } else if (known && el.style && el.textContent.length >= 16 && known.test(el.textContent)) {
+          // The innermost element that still contains all of it.
+          if (![...el.children].some((c) => known.test(c.textContent))) cover(el);
         }
       }
     };
@@ -637,6 +646,26 @@
     return snap().lines.join(' ').toLowerCase().includes(want);
   };
 
+  // The same search, answering with every hit and the unbroken text around it, so
+  // that the caller can tell whether a credential is what matched.
+  const textAround = (t) => {
+    const lower = (s) => [...s].map((c) => { const l = c.toLowerCase(); return l.length === c.length ? l : c; }).join('');
+    const want = lower(clean(t).trim());
+    const hits = [];
+    for (const src of [clean(document.body?.innerText || ''), snap().lines.join(' ')]) {
+      const low = lower(src);
+      for (let i = low.indexOf(want); i >= 0 && hits.length < 100; i = low.indexOf(want, i + 1)) {
+        let a = i;
+        let b = i + want.length;
+        while (a > 0 && i - a < 20000 && src[a - 1] !== ' ') a--;
+        while (b < src.length && b - i < 20000 && src[b] !== ' ') b++;
+        hits.push(src.slice(a, b));
+        if (!want) break;
+      }
+    }
+    return { want, hits };
+  };
+
   const quietFor = () => performance.now() - lastMutation;
   const factsOf = (n) => { const el = resolve(n); return el ? { facts: facts(el) } : { err: 'STALE_REF' }; };
   const activeFacts = () => { const a = deepActive(); return { facts: a ? facts(a) : null }; };
@@ -644,7 +673,7 @@
 
   globalThis.__airlock = {
     doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
-    scrollBy, reveal, hasText, quietFor, factsOf, activeFacts, elementOf, seen, hop, detail, mask, unmask,
+    scrollBy, reveal, hasText, textAround, quietFor, factsOf, activeFacts, elementOf, seen, hop, detail, mask, unmask,
   };
   return tagOfDoc;
 }

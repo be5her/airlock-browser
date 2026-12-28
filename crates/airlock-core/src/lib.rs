@@ -14,11 +14,12 @@ mod keys;
 pub mod mcp;
 mod network;
 mod redact;
+mod secrets;
 mod session;
 mod snapshot;
 mod tools;
 
-pub use action::{ActOutcome, Observation, ObserveMode, ObserveOptions, Step};
+pub use action::{ActOutcome, Observation, ObserveMode, ObserveOptions, Step, parse_web_url};
 pub use airlock_vault as vault;
 pub use config::{EngineConfig, VaultConfig, data_dir};
 pub use engine::{Engine, OpenOptions};

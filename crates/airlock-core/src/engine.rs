@@ -27,6 +27,9 @@ pub struct OpenOptions {
     pub visual: bool,
     /// Sign in with this stored account.
     pub account: Option<String>,
+    /// Where the session will go first. Checked against the account's sites before
+    /// any work is done; opening does not navigate.
+    pub url: Option<url::Url>,
 }
 
 pub struct Engine {
@@ -34,6 +37,9 @@ pub struct Engine {
     browser: tokio::sync::Mutex<Option<Arc<Browser>>>,
     launches: AtomicU64,
     vault: Mutex<Option<Arc<Vault>>>,
+    /// Accounts are opened one at a time, so that a second caller finds the first
+    /// one's session instead of a half-open one.
+    opening: tokio::sync::Mutex<()>,
 }
 
 struct Browser {
@@ -68,6 +74,7 @@ impl Engine {
             browser: tokio::sync::Mutex::new(None),
             launches: AtomicU64::new(0),
             vault: Mutex::new(None),
+            opening: tokio::sync::Mutex::new(()),
         });
         tokio::spawn(reap_idle(Arc::downgrade(&engine)));
         engine
@@ -87,8 +94,11 @@ impl Engine {
         if let Some(b) = slot.as_ref().filter(|b| !b.cdp.is_closed()) {
             return Ok(b.clone());
         }
-        // Release a dead browser before starting its replacement.
-        *slot = None;
+        // Release a dead browser before starting its replacement, and the accounts its
+        // sessions had open.
+        if let Some(dead) = slot.take() {
+            dead.release_accounts();
+        }
         let b = Browser::start(&self.cfg).await?;
         self.launches.fetch_add(1, Ordering::Relaxed);
         *slot = Some(b.clone());
@@ -121,7 +131,8 @@ impl Engine {
 
     /// Stored accounts. Does not create a vault just to find it empty.
     pub async fn accounts(self: &Arc<Self>) -> Result<Vec<Account>> {
-        if !Vault::exists(&self.cfg.vault.dir) {
+        let dir = self.cfg.vault.dir.clone();
+        if !blocking(move || Ok(Vault::exists(&dir))).await? {
             return Ok(Vec::new());
         }
         let v = self.vault().await?;
@@ -129,10 +140,24 @@ impl Engine {
     }
 
     async fn lease(self: &Arc<Self>, alias: &str) -> Result<Lease> {
+        let using = |s: &Arc<Session>| {
+            let b = s.account.get();
+            b.is_some_and(|b| b.account().alias.eq_ignore_ascii_case(alias))
+        };
+        // One that is closing frees the account as soon as it is saved.
+        if let Some(b) = self.current().await {
+            for _ in 0..400 {
+                let between = all_sessions(&b)
+                    .iter()
+                    .any(|s| using(s) && !b.routes.lock().open.contains_key(&s.id));
+                if !between {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         for s in self.sessions().await {
-            if let Some(b) = s.account.get()
-                && b.account().alias.eq_ignore_ascii_case(alias)
-            {
+            if using(&s) {
                 return Err(Error::new(
                     Code::AccountInUse,
                     format!("account {alias:?} is already open as session {}", s.id),
@@ -144,23 +169,42 @@ impl Engine {
         let name = alias.to_string();
         let lease = blocking(move || v.lease(&name)).await?;
         if lease.account.saved.is_none() && !self.cfg.interactive {
-            return Err(Error::new(
-                Code::AccountNotSignedIn,
-                format!("account {alias:?} has not been signed in yet"),
-            )
-            .hint(format!(
-                "ask the user to run: airlock account login {alias}"
-            )));
+            return Err(crate::account::not_signed_in(alias));
         }
         Ok(lease)
     }
 
     pub async fn open_session(self: &Arc<Self>, opts: OpenOptions) -> Result<Arc<Session>> {
-        let binding = match &opts.account {
-            Some(alias) => Some(Binding::new(self.lease(alias).await?).await?),
+        // On its own task: a caller that gives up halfway must not leave behind a
+        // session nobody knows about, holding its account.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let this = self.clone();
+        tokio::spawn(async move {
+            let opened = this.open(opts).await;
+            if let Err(Ok(s)) = tx.send(opened) {
+                let _ = this.close_session(&s.id).await;
+            }
+        });
+        rx.await
+            .unwrap_or_else(|_| Err(Error::new(Code::Internal, "opening the session failed")))
+    }
+
+    async fn open(self: &Arc<Self>, opts: OpenOptions) -> Result<Arc<Session>> {
+        let _one = match opts.account {
+            Some(_) => Some(self.opening.lock().await),
             None => None,
         };
         let b = self.browser().await?;
+        let binding = match &opts.account {
+            Some(alias) => {
+                let lease = self.lease(alias).await?;
+                if let Some(u) = opts.url.as_ref().filter(|_| !self.cfg.interactive) {
+                    crate::action::check_site(&lease.account, u)?;
+                }
+                Some(Binding::new(lease, self.cfg.interactive).await?)
+            }
+            None => None,
+        };
         let full = || {
             Error::new(Code::SessionLimit, "too many open sessions")
                 .hint("close sessions you no longer need")
@@ -226,6 +270,10 @@ impl Engine {
     pub async fn close_session(&self, id: &str) -> Result<()> {
         let s = self.session(id).await?;
         if let Some(b) = self.current().await {
+            if b.routes.lock().open.remove(id).is_none() {
+                return Ok(());
+            }
+            s.state.lock().closed = true;
             // On its own task: a caller that gives up must not cut a save short.
             let _ = tokio::spawn(async move {
                 save_last(&s).await;
@@ -234,6 +282,17 @@ impl Engine {
             .await;
         }
         Ok(())
+    }
+
+    /// Ends the browser behind the engine's back.
+    #[doc(hidden)]
+    pub async fn kill_browser_for_test(&self) {
+        if let Some(b) = self.current().await {
+            let _ = b.cdp.call(None, "Browser.close", json!({})).await;
+            while !b.cdp.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 
     /// Closes the browser and everything in it.
@@ -257,7 +316,7 @@ impl Engine {
 
 /// Saves a session's account before the session goes away.
 async fn save_last(s: &Arc<Session>) {
-    let saved = tokio::time::timeout(Duration::from_secs(10), s.save_account(true)).await;
+    let saved = tokio::time::timeout(Duration::from_secs(20), s.save_account(true)).await;
     if !matches!(saved, Ok(Ok(()))) {
         tracing::warn!("account state of session {} was not saved: {saved:?}", s.id);
     }
@@ -269,9 +328,12 @@ async fn reap_idle(engine: Weak<Engine>) {
         let Some(e) = engine.upgrade() else { return };
         for s in e.sessions().await {
             // A session in the middle of an operation is not idle.
-            let idle =
-                s.op.try_lock().is_ok() && s.state.lock().last_used.elapsed() > e.cfg.idle_timeout;
+            let Ok(op) = s.op.try_lock() else { continue };
+            let idle = s.state.lock().last_used.elapsed() > e.cfg.idle_timeout;
             if idle {
+                // Whoever gets the lock after us finds the session closed.
+                s.state.lock().closed = true;
+                drop(op);
                 tracing::info!("closing idle session {}", s.id);
                 let _ = e.close_session(&s.id).await;
             }
@@ -280,6 +342,15 @@ async fn reap_idle(engine: Weak<Engine>) {
 }
 
 impl Browser {
+    /// Nothing more can be saved once the browser is gone.
+    fn release_accounts(&self) {
+        for s in self.routes.lock().by_context.values() {
+            if let Some(b) = s.account.get() {
+                b.release();
+            }
+        }
+    }
+
     async fn start(cfg: &EngineConfig) -> Result<Arc<Self>> {
         let (w, h) = cfg.viewport;
         let opts = LaunchOptions {
@@ -445,6 +516,9 @@ async fn route_events(browser: Weak<Browser>, mut events: mpsc::UnboundedReceive
         let Some(b) = browser.upgrade() else { return };
         route(&b, ev);
         b.cdp.event_handled();
+    }
+    if let Some(b) = browser.upgrade() {
+        b.release_accounts();
     }
 }
 

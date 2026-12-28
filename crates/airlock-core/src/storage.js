@@ -27,6 +27,8 @@
     if (ArrayBuffer.isView(v)) return { $: 't', t: v.constructor.name, v: b64(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)) };
     if (v instanceof Map) return { $: 'm', v: await all([...v].flat()) };
     if (v instanceof Set) return { $: 's', v: await all([...v]) };
+    if (v instanceof RegExp) return { $: 'r', v: v.source, f: v.flags };
+    if (v instanceof File) return { $: 'F', t: v.type, n: v.name, m: v.lastModified, v: b64(await v.arrayBuffer()) };
     if (v instanceof Blob) return { $: 'f', t: v.type, v: b64(await v.arrayBuffer()) };
     const proto = Object.getPrototypeOf(v);
     if (proto !== Object.prototype && proto !== null) throw new Error('unsupported');
@@ -52,6 +54,8 @@
       case 't': return v.t === 'DataView' ? new DataView(unb64(v.v)) : new globalThis[v.t](unb64(v.v));
       case 'm': { const f = v.v.map(dec); const m = new Map(); for (let i = 0; i < f.length; i += 2) m.set(f[i], f[i + 1]); return m; }
       case 's': return new Set(v.v.map(dec));
+      case 'r': return new RegExp(v.v, v.f);
+      case 'F': return new File([unb64(v.v)], v.n, { type: v.t, lastModified: v.m });
       case 'f': return new Blob([unb64(v.v)], { type: v.t });
       default: return fields(v.v);
     }
@@ -74,13 +78,16 @@
           indexes: [...st.indexNames].map((i) => { const x = st.index(i); return [x.name, x.keyPath, x.unique, x.multiEntry]; }),
           rows: [],
         };
-        const [n, values, keys] = await Promise.all([done(st.count()), done(st.getAll(null, MAX_RECORDS)), done(st.getAllKeys(null, MAX_RECORDS))]);
-        if (n <= MAX_RECORDS) {
+        if (await done(st.count()) > MAX_RECORDS) s.skipped = true;
+        else {
+          const [values, keys] = await Promise.all([done(st.getAll()), done(st.getAllKeys())]);
+          // A store that is too big is a cache; the next one may hold the login.
+          const before = budget.left;
           for (let i = 0; i < values.length; i++) {
             const row = await Promise.all([enc(keys[i]), enc(values[i])]).catch(() => null);
             if (!row) continue;
             budget.left -= JSON.stringify(row).length;
-            if (budget.left < 0) return null;
+            if (budget.left < 0) { budget.left = before; s.rows = []; s.skipped = true; break; }
             s.rows.push(row);
           }
         }
@@ -99,8 +106,8 @@
         out.idb = [];
         const budget = { left: MAX_IDB };
         for (const info of await indexedDB.databases().catch(() => [])) {
-          const db = await dumpDb(info, budget).catch(() => null);
-          if (db) out.idb.push(db);
+          if (!(info.version > 0)) continue;
+          out.idb.push(await dumpDb(info, budget).catch(() => ({ name: info.name, skipped: true })));
         }
       }
       return JSON.stringify(out);
@@ -110,7 +117,7 @@
       if (location.origin !== origin) return false;
       for (const [k, v] of state.local) localStorage.setItem(k, v);
       for (const [k, v] of state.session) sessionStorage.setItem(k, v);
-      for (const d of state.idb || []) {
+      const restore = async (d) => {
         const open = indexedDB.open(d.name, d.version);
         open.onupgradeneeded = () => {
           for (const s of d.stores) {
@@ -127,7 +134,9 @@
           await committed(tx);
         }
         db.close();
-      }
+      };
+      // One database that cannot be rebuilt must not cost the others.
+      for (const d of state.idb || []) await restore(d).catch(() => {});
       return true;
     },
   };

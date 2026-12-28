@@ -851,3 +851,34 @@ fn typing_slowly_presses_keys_and_the_last_tab_can_close() {
         a.close().await;
     });
 }
+
+#[test]
+fn refs_name_one_element_however_many_frames_there_are() {
+    run(async {
+        let frames: String = (0..30)
+            .map(|i| format!("<iframe src='/f?{i}' width=90 height=40></iframe>"))
+            .collect();
+        let s = site(move |r| match r.path.split_once('?') {
+            Some(("/f", i)) => html(&format!("<button>b{i}</button>")),
+            _ => html(&frames),
+        })
+        .await;
+        let mut a = Agent::open(&s.url("app", "/")).await;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let t = a
+                .act(json!([{ "action": "navigate", "url": s.url("app", "/") }]))
+                .await;
+            let refs: Vec<_> = t
+                .split('[')
+                .filter_map(|p| p.split_once(" button \"b"))
+                .map(|(r, _)| r.to_string())
+                .collect();
+            assert!(refs.len() >= 28, "{t}");
+            for r in refs {
+                assert!(seen.insert(r.clone()), "{r} was used twice");
+            }
+        }
+        a.close().await;
+    });
+}

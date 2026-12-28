@@ -205,7 +205,7 @@ pub fn test_vault() -> VaultConfig {
 }
 
 /// Signs in the way the user does: an interactive browser opens `url`, whose page
-/// sets whatever the site's login would.
+/// sets whatever the site's login would and then says "signed in".
 pub async fn sign_in(alias: &str, url: &str, sites: &[&str]) {
     let engine = Engine::new(EngineConfig {
         interactive: true,
@@ -231,7 +231,12 @@ pub async fn sign_in(alias: &str, url: &str, sites: &[&str]) {
         url: Some(url.into()),
         ..Default::default()
     };
-    let r = s.act(&[go], None).await.unwrap();
+    let ready = Step {
+        action: "wait".into(),
+        text: Some("signed in".into()),
+        ..Default::default()
+    };
+    let r = s.act(&[go, ready], None).await.unwrap();
     assert!(r.error.is_none(), "{}", r.text);
     engine.shutdown().await;
 }
@@ -239,9 +244,14 @@ pub async fn sign_in(alias: &str, url: &str, sites: &[&str]) {
 pub fn test_config() -> EngineConfig {
     EngineConfig {
         vault: test_vault(),
-        private_hosts: ["app.localhost", "other.localhost", "third.localhost"]
-            .map(String::from)
-            .to_vec(),
+        private_hosts: [
+            "app.localhost",
+            "a.app.localhost",
+            "other.localhost",
+            "third.localhost",
+        ]
+        .map(String::from)
+        .to_vec(),
         downloads_dir: std::env::temp_dir().join("airlock-test-downloads"),
         warm_sessions: 2,
         ..Default::default()

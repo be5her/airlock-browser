@@ -59,20 +59,16 @@ const TRACKERS: &[&str] = &[
     "yieldmo.com",
 ];
 
-pub fn is_tracker(host: &str) -> bool {
-    suffix_match(host, |d| TRACKERS.binary_search(&d).is_ok())
-}
-
-/// Calls `hit` with `host` and each parent domain in turn.
-fn suffix_match(host: &str, hit: impl Fn(&str) -> bool) -> bool {
+/// The list entry that covers `host`, if any.
+pub fn tracker(host: &str) -> Option<&'static str> {
     let mut rest = host;
     loop {
-        if hit(rest) {
-            return true;
+        if let Ok(i) = TRACKERS.binary_search(&rest) {
+            return Some(TRACKERS[i]);
         }
         match rest.split_once('.') {
             Some((_, parent)) => rest = parent,
-            None => return false,
+            None => return None,
         }
     }
 }
@@ -88,10 +84,13 @@ mod tests {
 
     #[test]
     fn matches_on_label_boundaries_only() {
-        assert!(is_tracker("www.google-analytics.com"));
-        assert!(is_tracker("doubleclick.net"));
-        assert!(!is_tracker("notdoubleclick.net"));
-        assert!(!is_tracker("google.com"));
-        assert!(!is_tracker("segment.com.example.org"));
+        assert_eq!(
+            tracker("www.google-analytics.com"),
+            Some("google-analytics.com")
+        );
+        assert!(tracker("doubleclick.net").is_some());
+        assert!(tracker("notdoubleclick.net").is_none());
+        assert!(tracker("google.com").is_none());
+        assert!(tracker("segment.com.example.org").is_none());
     }
 }

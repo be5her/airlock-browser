@@ -83,6 +83,11 @@ where
         };
         while calls.try_join_next().is_some() {}
 
+        if msg.is_array() || msg.get("id").is_some_and(Value::is_null) {
+            let why = "batches and null ids are not supported";
+            let _ = tx.send(failure(&Value::Null, INVALID_REQUEST, why)).await;
+            continue;
+        }
         let Some(method) = msg["method"].as_str() else {
             // A response to something we never asked.
             continue;
@@ -127,6 +132,9 @@ where
                 let (id, key) = (id.clone(), id.to_string());
                 let (tools, tx, slots) = (tools.clone(), tx.clone(), slots.clone());
                 let (running2, key2) = (running.clone(), key.clone());
+                // Held until the handle is stored, so the task cannot remove its
+                // entry before it exists.
+                let mut table = running.lock();
                 let handle = calls.spawn(async move {
                     let _slot = slots.acquire().await;
                     let msg = match tools.call(&name, input).await {
@@ -138,9 +146,7 @@ where
                     running2.lock().remove(&key2);
                     let _ = tx.send(msg).await;
                 });
-                if !handle.is_finished() {
-                    running.lock().insert(key, handle);
-                }
+                table.insert(key, handle);
                 continue;
             }
             _ => failure(id, METHOD_NOT_FOUND, &format!("unknown method {method:?}")),

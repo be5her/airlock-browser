@@ -1,7 +1,8 @@
 // Runs in an isolated world of every frame: it shares the DOM with the page but
 // none of its JavaScript, so a page cannot patch or observe it.
-// Evaluated as `(source)(docOrdinal)`; installs `globalThis.__airlock`.
-(docOrdinal) => {
+// Evaluated as `(source)(tag)`, where `tag` is a random prefix that makes this
+// document's refs impossible for a page to guess; installs `globalThis.__airlock`.
+(tagOfDoc) => {
   if (globalThis.__airlock) return globalThis.__airlock.doc;
 
   // Named form controls shadow a form's own properties (<input name=action>), in
@@ -60,8 +61,8 @@
 
   // Page text must stay on one line and must not be able to imitate an element
   // token, even when split across text nodes.
-  const clean = (s) => s.replace(/[\s\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]+/g, ' ')
-    .replace(/\[(?=\s*\d*(e\d*)?\s*$|\s*\d+e\d)/g, '\uff3b');
+  const clean = (s) => s.replace(/[\p{Cf}\u034f\u115f\u1160\u3164]+/gu, '').replace(/\s+/g, ' ')
+    .replace(/\[(?=\s*[a-z]{0,3}\d*\s*$|\s*[a-z]{3}\d)/g, '\\[').replace(/<(?=\/?page)/gi, '&lt;');
   // Nor may a whole line imitate our structural markers.
   const MARKERS = { '=': '\uff1d', '-': '\u2013', '#': '\uff03', '(': '\uff08', '<': '\uff1c' };
   const defang = (t) => t.replace(/^(?:==|---|#|\(iframe|<\/?page)/i, (m) => MARKERS[m[0]] + m.slice(1));
@@ -164,7 +165,7 @@
   };
 
   const token = (el, role, name) => {
-    let s = `[${docOrdinal}e${idOf(el)} ${role}`;
+    let s = `[${tagOfDoc}${idOf(el)} ${role}`;
     if (name) s += ' ' + quote(name);
     const tag = el.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA') {
@@ -221,7 +222,9 @@
     if (parseFloat(cs.fontSize) < 1 && !el.childElementCount) return true;
     if (cs.clipPath.startsWith('inset(') && /inset\((100|[5-9]\d)%/.test(cs.clipPath)) return true;
     if (cs.transform !== 'none' && /^matrix\(0, 0, 0, 0,/.test(cs.transform)) return true;
-    const positioned = cs.position === 'absolute' || cs.position === 'fixed';
+    if (parseFloat(cs.textIndent) < -200) return true;
+    if (el.parentElement?.tagName === 'DETAILS' && !el.checkVisibility()) return true;
+    const positioned = cs.position !== 'static';
     const clips = cs.overflowX !== 'visible' || cs.overflowY !== 'visible' || !SAFE_CLIP.test(cs.clip);
     if (!positioned && !clips) return false;
     const r = rectOf(el);
@@ -251,7 +254,8 @@
         const a = el.assignedNodes();
         if (a.length) { for (const c of a) walk(c, st); return; }
       }
-      for (const c of childNodesOf(el)) walk(c, st);
+      const shut = el.tagName === 'DETAILS' && !el.open;
+      for (const c of childNodesOf(el)) if (!shut || c.nodeType === 1) walk(c, st);
     };
 
     // st: { vis: text here is visible, ptr: an ancestor already is a pointer target }
@@ -278,7 +282,8 @@
       if (SKIP.has(tag)) { if (tag === 'BR') flush(); return; }
       const cs = getComputedStyle(el);
       if (cs.display === 'none') return;
-      const vis = cs.visibility === 'visible';
+      // Text painted in no colour at all is not there for people.
+      const vis = cs.visibility === 'visible' && !(/^rgba\(.*, 0\)$/.test(cs.color) && cs.backgroundClip !== 'text');
 
       let role = roleOf(el);
       const native = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
@@ -324,7 +329,7 @@
         const t = el.getAttribute('aria-label') || el.querySelector('title')?.textContent;
         if (t && vis) buf += ` (img ${quote(t, 80)}) `;
       } else if (tag === 'CANVAS' || tag === 'VIDEO' || tag === 'AUDIO') {
-        buf += ` [${docOrdinal}e${idOf(el)} ${tag.toLowerCase()}] `;
+        buf += ` [${tagOfDoc}${idOf(el)} ${tag.toLowerCase()}] `;
       } else if (tag === 'IFRAME' || tag === 'FRAME') {
         if (vis) { flush(); lines.push(`(iframe ${quote(el.title || el.name || '', 60)} ${shortUrl(el.src)})`); }
       } else {
@@ -343,9 +348,9 @@
     const se = document.scrollingElement || document.documentElement;
     return {
       lines: out,
-      title: clean(document.title).trim(),
-      url: location.href,
-      focused: focused ? `${docOrdinal}e${idOf(focused)}` : null,
+      title: clip(clean(document.title).trim(), 200),
+      url: clip(location.href, 2000),
+      focused: focused ? `${tagOfDoc}${idOf(focused)}` : null,
       scroll: se ? { y: Math.round(scrollY), h: se.scrollHeight, vh: innerHeight } : null,
       truncated,
     };
@@ -446,6 +451,56 @@
     }
     if (!sawViewport) return { err: 'ELEMENT_NOT_VISIBLE', facts: f };
     return { err: 'ELEMENT_OBSCURED', by: obscured ? describe(obscured) : 'unknown', facts: f };
+  };
+
+  // Maps a point inside a child frame to this document, provided the frame is
+  // what one would actually hit there.
+  const hop = (frame, x, y) => {
+    const r = rectOf(frame);
+    const cs = getComputedStyle(frame);
+    const sx = frame.offsetWidth ? r.width / frame.offsetWidth : 1;
+    const sy = frame.offsetHeight ? r.height / frame.offsetHeight : 1;
+    const px = r.x + (frame.clientLeft + parseFloat(cs.paddingLeft) + x) * sx;
+    const py = r.y + (frame.clientTop + parseFloat(cs.paddingTop) + y) * sy;
+    if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) return { err: 'ELEMENT_NOT_VISIBLE' };
+    const hit = deepHit(px, py);
+    if (hit !== frame) return { err: 'ELEMENT_OBSCURED', by: hit ? describe(hit) : 'unknown' };
+    return { x: px, y: py };
+  };
+
+  // Everything about one element that the page listing shortens.
+  const detail = (n) => {
+    const el = resolve(n);
+    if (!el) return { err: 'STALE_REF' };
+    return {
+      role: roleOf(el) || el.tagName.toLowerCase(),
+      name: clean(nameOf(el)).trim(),
+      href: el.closest('a[href]')?.href || null,
+      title: el.title || null,
+      value: typeof el.value !== 'string' || !el.value ? null : isSecret(el) ? '(hidden)' : el.value,
+      options: el.tagName === 'SELECT' ? [...el.options].map((o) => clean(o.label).trim()) : null,
+      text: clip(clean(el.innerText || '').trim(), 20000),
+    };
+  };
+
+  // Screenshots show what fields contain, so secrets are masked while one is taken.
+  let masked = [];
+  const mask = () => {
+    const visit = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) visit(el.shadowRoot);
+        if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.value && isSecret(el)) {
+          masked.push([el, el.style.getPropertyValue('-webkit-text-security'), el.style.getPropertyPriority('-webkit-text-security')]);
+          el.style.setProperty('-webkit-text-security', 'disc', 'important');
+        }
+      }
+    };
+    visit(document);
+    return tick().then(() => masked.length);
+  };
+  const unmask = () => {
+    for (const [el, v, p] of masked) v ? el.style.setProperty('-webkit-text-security', v, p) : el.style.removeProperty('-webkit-text-security');
+    masked = [];
   };
 
   const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
@@ -588,8 +643,8 @@
   const elementOf = (n) => resolve(n);
 
   globalThis.__airlock = {
-    doc: docOrdinal, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
-    scrollBy, reveal, hasText, quietFor, factsOf, activeFacts, elementOf, seen,
+    doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
+    scrollBy, reveal, hasText, quietFor, factsOf, activeFacts, elementOf, seen, hop, detail, mask, unmask,
   };
-  return docOrdinal;
+  return tagOfDoc;
 }

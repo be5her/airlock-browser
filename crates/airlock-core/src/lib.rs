@@ -1,6 +1,8 @@
 //! The Airlock engine: isolated browser sessions with an interface built for
 //! language models instead of eyes.
 
+#![recursion_limit = "256"]
+
 mod action;
 mod blocklist;
 mod config;

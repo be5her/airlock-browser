@@ -43,6 +43,9 @@ pub struct Step {
     pub double: bool,
     pub checked: Option<bool>,
     pub dialog: Option<DialogChoice>,
+    /// `type`: real key presses, for fields that react to keys only.
+    #[serde(default)]
+    pub slowly: bool,
     /// Save files this step makes the page offer.
     #[serde(default)]
     pub download: bool,
@@ -79,6 +82,9 @@ pub struct ObserveOptions {
     #[serde(default)]
     pub mode: ObserveMode,
     pub find: Option<String>,
+    /// Show one element in full instead of the page.
+    #[serde(default, rename = "ref")]
+    pub target: Option<String>,
     #[serde(default)]
     pub offset: usize,
     pub max_chars: Option<usize>,
@@ -197,6 +203,7 @@ impl Session {
                 let mut st = self.0.state.lock();
                 st.dialog = DialogAnswer::Dismiss;
                 st.last_used = std::time::Instant::now();
+                st.acting = false;
                 if st.download_quota > 0 {
                     st.download_quota = 0;
                     drop(st);
@@ -209,6 +216,7 @@ impl Session {
             }
         }
         let _reset = Reset(self);
+        self.state.lock().acting = true;
 
         let mut error: Option<Error> = None;
         let mut done = 0;
@@ -277,6 +285,13 @@ impl Session {
         error: Option<&Error>,
     ) -> Result<String> {
         let max = max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(200, 200_000);
+        if self.state.lock().active == 0 {
+            let mut out = String::new();
+            for n in self.take_notices() {
+                let _ = writeln!(out, "notice: {}", n.text);
+            }
+            return Ok(out + "no tab is open; use navigate to open one\n");
+        }
         let tab = self.active_tab()?;
         let view = self.read_page(tab).await?;
         let (navs, status) = self.with_tab(tab, |t| (t.navigations, t.status))?;
@@ -310,6 +325,9 @@ impl Session {
             }
         }
         seen.insert(tab, view);
+        let st = self.state.lock();
+        seen.retain(|t, _| st.tabs.contains_key(t));
+        drop(st);
         Ok(head + &untrusted(&body))
     }
 
@@ -338,18 +356,31 @@ impl Session {
             }
             ObserveMode::Screenshot => {
                 let sid = self.tab_sid(tab)?;
-                let r = self
-                    .cdp
-                    .call(
+                let _mask = self.mask_secrets(tab).await?;
+                let mut tries = 0;
+                let r = loop {
+                    // A tab behind another one draws no frames, and a capture waits
+                    // for the next frame.
+                    self.cdp.send(Some(&sid), "Page.bringToFront", json!({}));
+                    let shot = self.cdp.call_with_timeout(
                         Some(&sid),
                         "Page.captureScreenshot",
                         json!({ "format": "jpeg", "quality": 60, "optimizeForSpeed": true }),
-                    )
-                    .await?;
+                        Duration::from_secs(5),
+                    );
+                    match shot.await {
+                        Err(airlock_cdp::CdpError::Timeout(_)) if tries < 2 => tries += 1,
+                        r => break r?,
+                    }
+                };
                 Ok(Observation::Image {
                     data: r["data"].as_str().unwrap_or_default().to_string(),
                     mime: "image/jpeg",
                 })
+            }
+            ObserveMode::Page | ObserveMode::Diff if o.target.is_some() => {
+                let target = o.target.as_deref().unwrap_or_default();
+                self.describe(tab, target, max).await.map(Observation::Text)
             }
             ObserveMode::Page | ObserveMode::Diff => {
                 let view = self.read_page(tab).await?;
@@ -449,6 +480,7 @@ impl Session {
             return self.navigate(s).await;
         }
         let tab = self.active_tab()?;
+        self.watch(tab, true);
         // The frame that was acted on is the one whose reaction matters.
         let mut acted: Option<String> = None;
         match s.action.as_str() {
@@ -460,7 +492,7 @@ impl Session {
             "hover" => {
                 let r = self.need_ref(tab, s).await?;
                 let (x, y) = self.locate(tab, s, &r).await?;
-                self.mouse(tab, "mouseMoved", x, y, 0).await?;
+                self.mouse(tab, x, y, 0).await?;
             }
             "type" => {
                 let r = self.need_ref(tab, s).await?;
@@ -523,7 +555,7 @@ impl Session {
                     }
                     None => self.tab_sid(tab)?,
                 };
-                self.press(&sid, &chord).await?;
+                self.press(tab, &sid, &chord).await?;
             }
             "scroll" => {
                 let dir = s.direction.as_deref().unwrap_or("down");
@@ -605,16 +637,7 @@ impl Session {
             "close_tab" => {
                 let id = if s.tab.is_some() { parse_tab(s)? } else { tab };
                 let target = self.with_tab(id, |t| t.target_id.clone())?;
-                self.cdp
-                    .call(None, "Target.closeTarget", json!({ "targetId": target }))
-                    .await?;
-                let gone = || !self.state.lock().tabs.contains_key(&id);
-                for _ in 0..100 {
-                    if gone() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+                self.close_target(id, &target).await?;
                 return Ok(());
             }
             other => {
@@ -693,10 +716,13 @@ impl Session {
         self.set_visual(s.visual);
         let tab = match self.active_tab() {
             Ok(_) if s.new_tab => self.new_tab().await?,
+            Ok(t) if self.with_tab(t, |t| t.hung)? => self.replace_tab(t).await?,
             Ok(t) => t,
-            Err(e) if matches!(e.code, Code::TabNotFound | Code::PageCrashed) => {
-                self.new_tab().await?
+            Err(e) if e.code == Code::PageCrashed => {
+                let dead = self.state.lock().active;
+                self.replace_tab(dead).await?
             }
+            Err(e) if e.code == Code::TabNotFound => self.new_tab().await?,
             Err(e) => return Err(e),
         };
         self.navigate_tab(tab, &url).await
@@ -705,6 +731,9 @@ impl Session {
     async fn navigate_tab(&self, tab: u32, url: &url::Url) -> Result<()> {
         let sid = self.tab_sid(tab)?;
         let mark = self.egress.denial_mark();
+        if let Some(h) = url.host_str() {
+            self.egress.visiting(h);
+        }
         self.expect_navigation(tab)?;
         let r = self
             .cdp
@@ -797,47 +826,110 @@ impl Session {
         if v["facts"]["type"] == "file" {
             return Err(Error::bad("file uploads are not available"));
         }
-        let (dx, dy) = self.frame_offset(tab, &r.frame).await?;
-        let c = |k: &str| v[k].as_f64().unwrap_or(0.0);
-        Ok((c("x") + dx, c("y") + dy))
+        let c = |v: &Value, k: &str| v[k].as_f64().unwrap_or(0.0);
+        let (mut x, mut y) = (c(&v, "x"), c(&v, "y"));
+        // The element's own document cannot see what covers its frame, so check
+        // at every level that the click would really go down into it.
+        const HOP: &str = "function (x, y) { return __airlock.hop(this, x, y); }";
+        let mut frame = r.frame.clone();
+        while let Some((parent, mut v)) = self.on_frame_owner(tab, &frame, HOP, &[x, y]).await? {
+            if v.get("err").is_some() {
+                v["facts"] = json!({ "role": "element" });
+            }
+            if let Some(e) = page_error(&v, s.target.as_deref().unwrap_or_default()) {
+                return Err(e);
+            }
+            (x, y) = (c(&v, "x"), c(&v, "y"));
+            frame = parent;
+        }
+        Ok((x, y))
     }
 
-    async fn mouse(&self, tab: u32, kind: &str, x: f64, y: f64, clicks: u32) -> Result<()> {
+    /// Moves the pointer, then presses and releases `clicks` times. Everything is
+    /// sent at once, so being cancelled cannot leave the button held down.
+    async fn mouse(&self, tab: u32, x: f64, y: f64, clicks: u32) -> Result<()> {
         let sid = self.tab_sid(tab)?;
-        let mut p = json!({ "type": kind, "x": x, "y": y });
-        if clicks > 0 {
-            p["button"] = "left".into();
-            p["clickCount"] = clicks.into();
-            p["buttons"] = u32::from(kind == "mousePressed").into();
+        let mut events = vec![json!({ "type": "mouseMoved", "x": x, "y": y })];
+        for n in 1..=clicks {
+            for (kind, held) in [("mousePressed", 1), ("mouseReleased", 0)] {
+                events.push(json!({
+                    "type": kind, "x": x, "y": y,
+                    "button": "left", "buttons": held, "clickCount": n,
+                }));
+            }
         }
-        match self
-            .cdp
-            .call_with_timeout(
-                Some(&sid),
-                "Input.dispatchMouseEvent",
-                p,
-                Duration::from_secs(8),
-            )
+        self.watch(tab, false);
+        self.input(tab, &sid, "Input.dispatchMouseEvent", events)
             .await
-        {
-            Ok(_) => Ok(()),
-            // The click navigated or closed its own page before acknowledging.
-            Err(e) if e.is_context_lost() => Ok(()),
-            Err(e) => Err(e.into()),
+    }
+
+    /// Sends input events and waits until the page has handled them.
+    async fn input(&self, tab: u32, sid: &str, method: &str, events: Vec<Value>) -> Result<()> {
+        let limit = Duration::from_secs(5);
+        let calls: Vec<_> = events
+            .into_iter()
+            .map(|e| self.cdp.call_with_timeout(Some(sid), method, e, limit))
+            .collect();
+        for c in calls {
+            match c.await {
+                Ok(_) => {}
+                // The page navigated or closed before acknowledging.
+                Err(e) if e.is_context_lost() => return Ok(()),
+                Err(airlock_cdp::CdpError::Timeout(_)) => return Err(self.unresponsive(tab)),
+                Err(e) => return Err(e.into()),
+            }
         }
+        Ok(())
     }
 
     async fn click(&self, tab: u32, s: &Step, r: &FrameRef) -> Result<()> {
         let (x, y) = self.locate(tab, s, r).await?;
-        self.mouse(tab, "mouseMoved", x, y, 0).await?;
-        for n in 1..=if s.double { 2 } else { 1 } {
-            self.mouse(tab, "mousePressed", x, y, n).await?;
-            if self.tab_sid(tab).is_err() {
-                return Ok(());
-            }
-            self.mouse(tab, "mouseReleased", x, y, n).await?;
+        self.mouse(tab, x, y, if s.double { 2 } else { 1 }).await
+    }
+
+    async fn describe(&self, tab: u32, target: &str, max: usize) -> Result<String> {
+        let r = self.resolve_ref(tab, target).await?;
+        let mut v = self
+            .page_call(tab, &r.frame, &format!("detail({})", r.n))
+            .await?;
+        if let Some(e) = page_error(&v, target) {
+            return Err(e);
         }
-        Ok(())
+        if let Some(h) = v["href"].as_str() {
+            v["href"] = redact::url(h).into();
+        }
+        let mut out = String::new();
+        for (k, v) in v
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| !v.is_null())
+        {
+            let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            let _ = writeln!(out, "{k}: {}", clip(&v, max));
+        }
+        Ok(untrusted(&out))
+    }
+
+    /// Masks secret fields in every frame until the guard is dropped.
+    async fn mask_secrets(self: &Arc<Self>, tab: u32) -> Result<impl Drop + use<>> {
+        struct Unmask(Arc<Session>, u32, Vec<String>);
+        impl Drop for Unmask {
+            fn drop(&mut self) {
+                let (s, tab, frames) = (self.0.clone(), self.1, std::mem::take(&mut self.2));
+                tokio::spawn(async move {
+                    for f in frames {
+                        let _ = s.page_call(tab, &f, "unmask()").await;
+                    }
+                });
+            }
+        }
+        let frames: Vec<String> = self.with_tab(tab, |t| t.frames.keys().cloned().collect())?;
+        let guard = Unmask(self.clone(), tab, frames);
+        for f in &guard.2 {
+            self.page_call(tab, f, "mask()").await?;
+        }
+        Ok(guard)
     }
 
     async fn type_text(&self, tab: u32, s: &Step, r: &FrameRef) -> Result<()> {
@@ -853,53 +945,47 @@ impl Session {
                 .await?;
         } else if text.is_empty() {
             if f["empty"] != true {
-                self.press(&r.sid, &Chord::parse("Delete")?).await?;
+                self.press(tab, &r.sid, &Chord::parse("Delete")?).await?;
             }
         } else {
             if s.append && f["needsEnd"] == true {
-                self.press(&r.sid, &Chord::parse("End")?).await?;
+                self.press(tab, &r.sid, &Chord::parse("End")?).await?;
             }
-            self.cdp
-                .call(Some(&r.sid), "Input.insertText", json!({ "text": text }))
-                .await?;
+            if s.slowly {
+                if f["empty"] != true && !s.append {
+                    self.press(tab, &r.sid, &Chord::parse("Delete")?).await?;
+                }
+                self.type_keys(tab, &r.sid, text).await?;
+            } else {
+                self.watch(tab, false);
+                let ev = vec![json!({ "text": text })];
+                self.input(tab, &r.sid, "Input.insertText", ev).await?;
+            }
             // Some widgets only listen to real key presses.
             let check = format!("checkTyped({}, {})", r.n, json!(text));
             let v = self.page_call(tab, &r.frame, &check).await?;
             if v["empty"] == true {
-                for c in text.chars() {
-                    let key = match c {
-                        '\n' => Chord::parse("Enter")?,
-                        ' ' => Chord::parse("Space")?,
-                        '\t' | '\r' => continue,
-                        c => Chord::parse(&c.to_string())?,
-                    };
-                    self.press(&r.sid, &key).await?;
-                }
+                self.type_keys(tab, &r.sid, text).await?;
             } else if v["matches"] == false && !s.append {
                 self.notice("the field reformatted or limited the text; check its value");
             }
         }
         if s.submit {
-            self.press(&r.sid, &Chord::parse("Enter")?).await?;
+            self.press(tab, &r.sid, &Chord::parse("Enter")?).await?;
         }
         Ok(())
     }
 
-    async fn press(&self, sid: &str, chord: &Chord) -> Result<()> {
-        for ev in chord.events() {
-            match self
-                .cdp
-                .call_with_timeout(
-                    Some(sid),
-                    "Input.dispatchKeyEvent",
-                    ev,
-                    Duration::from_secs(8),
-                )
-                .await
-            {
-                Ok(_) => {}
-                Err(e) if e.is_context_lost() => return Ok(()),
-                Err(e) => return Err(e.into()),
+    async fn press(&self, tab: u32, sid: &str, chord: &Chord) -> Result<()> {
+        self.watch(tab, false);
+        self.input(tab, sid, "Input.dispatchKeyEvent", chord.events().to_vec())
+            .await
+    }
+
+    async fn type_keys(&self, tab: u32, sid: &str, text: &str) -> Result<()> {
+        for c in text.chars() {
+            if let Some(key) = Chord::for_char(c) {
+                self.press(tab, sid, &key).await?;
             }
         }
         Ok(())
@@ -950,7 +1036,7 @@ impl Session {
         }
         for (id, t) in &st.tabs {
             let mark = if *id == st.active { "*" } else { "" };
-            let _ = write!(s, "\n  t{id}{mark} {}", redact::url(&t.url));
+            let _ = write!(s, "\n  t{id}{mark} {}", clip(&redact::url(&t.url), 200));
         }
         s
     }

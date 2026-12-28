@@ -1,7 +1,8 @@
 //! One isolated browsing session: a browser context, its tabs, and the state we
 //! mirror from browser events.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use crate::snapshot::{FrameSnap, PageView, clip};
 
 const INJECT: &str = include_str!("inject.js");
 const WATCH: &str = include_str!("watch.js");
+const MAIN_WORLD: &str = include_str!("main_world.js");
 const WORLD: &str = "airlock";
 pub(crate) const MAX_DOWNLOADS: u32 = 10;
 const MAX_DOWNLOAD_BYTES: u64 = 2 << 30;
@@ -44,9 +46,10 @@ pub(crate) struct State {
     pub tabs: BTreeMap<u32, Tab>,
     pub active: u32,
     next_tab: u32,
-    next_doc: u32,
-    /// Document ordinal (the number before `e` in a ref) to frame id.
-    docs: HashMap<u32, String>,
+    /// Document tag (the letters of a ref) to frame id.
+    docs: HashMap<Arc<str>, String>,
+    /// A step is running, so what happens now is probably its doing.
+    pub acting: bool,
     /// CDP session to tab, for pages and the frames and workers beneath them.
     sids: HashMap<Arc<str>, u32>,
     pub notices: VecDeque<Notice>,
@@ -88,16 +91,107 @@ pub(crate) struct Tab {
     pub dom_ready: bool,
     pub navigations: u64,
     pub status: Option<u16>,
-    inflight: HashMap<RequestKey, Instant>,
-    last_net: Instant,
+    /// The page's main thread stopped answering.
+    pub hung: bool,
+    watch: Watch,
+}
+
+struct Pending {
+    since: Instant,
+    depth: u8,
+    /// Last time response headers or data arrived.
+    fed: Option<Instant>,
+}
+
+/// Requests that the current step caused, directly or through one another. Pages
+/// poll and stream all the time; waiting for unrelated traffic would never end.
+struct Watch {
+    since: Instant,
+    /// Input is on its way to the page; whatever starts meanwhile is its doing.
+    held: bool,
+    /// When a watched request last finished, and how deep in the chain it was.
+    last_end: Option<(Instant, u8)>,
+    max_depth: u8,
+    open: HashMap<RequestKey, Pending>,
+    /// GET addresses already requested. Asking again is polling.
+    polled: HashSet<u64>,
+    polled_paths: HashSet<u64>,
+}
+
+impl Watch {
+    fn new(max_depth: u8) -> Self {
+        Self {
+            since: Instant::now(),
+            held: false,
+            last_end: None,
+            max_depth,
+            open: HashMap::new(),
+            polled: HashSet::new(),
+            polled_paths: HashSet::new(),
+        }
+    }
+
+    fn started(&mut self, key: RequestKey, page_loading: bool, method: &str, url: &str) {
+        let direct = page_loading || self.held || self.since.elapsed() < Duration::from_millis(150);
+        if method == "GET" {
+            // A follow-up that only changes the query is a poll with a cache buster.
+            let path = url.split('?').next().unwrap_or(url);
+            let again = |set: &mut HashSet<u64>, s: &str| {
+                let mut h = std::hash::DefaultHasher::new();
+                s.hash(&mut h);
+                !set.insert(h.finish())
+            };
+            let (whole, base) = (
+                again(&mut self.polled, url),
+                again(&mut self.polled_paths, path),
+            );
+            if whole || base && !direct {
+                return;
+            }
+        }
+        let depth = match self.last_end {
+            _ if direct => 0,
+            Some((at, depth)) if at.elapsed() < Duration::from_millis(100) => depth + 1,
+            _ => return,
+        };
+        if depth <= self.max_depth {
+            let since = Instant::now();
+            let fed = None;
+            self.open.insert(key, Pending { since, depth, fed });
+        }
+    }
+
+    fn ended(&mut self, key: &RequestKey) {
+        if let Some(p) = self.open.remove(key) {
+            self.last_end = Some((Instant::now(), p.depth));
+        }
+    }
+
+    fn fed(&mut self, key: &RequestKey) {
+        if let Some(p) = self.open.get_mut(key) {
+            p.fed = Some(Instant::now());
+        }
+    }
+
+    /// Whether anything worth waiting for is still running. Long polls and streams
+    /// must not hold the page hostage, and Chrome never reports the end of a response
+    /// whose body the page ignores.
+    fn busy(&mut self, patience: Duration) -> bool {
+        self.open.retain(|_, p| {
+            p.since.elapsed() < patience
+                && p.fed
+                    .is_none_or(|t| t.elapsed() < Duration::from_millis(400))
+        });
+        !self.open.is_empty()
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct Frame {
     pub parent: Option<String>,
     pub sid: Arc<str>,
-    /// (document ordinal, execution context)
-    pub doc: Option<(u32, i64)>,
+    /// (document tag, execution context)
+    pub doc: Option<(Arc<str>, i64)>,
     order: u32,
 }
 
@@ -141,8 +235,8 @@ impl Session {
                 tabs: BTreeMap::new(),
                 active: 0,
                 next_tab: 0,
-                next_doc: 0,
                 docs: HashMap::new(),
+                acting: false,
                 sids: HashMap::new(),
                 notices: VecDeque::new(),
                 bodies_pending: 0,
@@ -202,15 +296,24 @@ impl Session {
                         dom_ready: true,
                         navigations: 0,
                         status: None,
-                        inflight: HashMap::new(),
-                        last_net: Instant::now(),
+                        hung: false,
+                        watch: Watch::new(3),
                     },
                 );
-                st.active = id;
-                if id > 1 {
+                // A popup nobody asked for must not hijack what the agent is doing.
+                if st.acting || st.active == 0 {
+                    st.active = id;
+                    if id > 1 {
+                        push_notice(
+                            &mut st,
+                            format!("a new tab opened: t{id} (now active)"),
+                            None,
+                        );
+                    }
+                } else {
                     push_notice(
                         &mut st,
-                        format!("a new tab opened: t{id} (now active)"),
+                        format!("a new tab opened: t{id} (use switch_tab to see it)"),
                         None,
                     );
                 }
@@ -294,6 +397,10 @@ impl Session {
             send(
                 "Page.addScriptToEvaluateOnNewDocument",
                 json!({ "source": WATCH, "worldName": WORLD, "runImmediately": true }),
+            );
+            send(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": MAIN_WORLD, "runImmediately": true }),
             );
             self.apply_resource_rules(&sid);
         }
@@ -390,7 +497,7 @@ impl Session {
                 );
             }
         } else if let Some(t) = st.tabs.get_mut(&tab) {
-            t.inflight.retain(|(s, _), _| &**s != sid);
+            t.watch.open.retain(|(s, _), _| &**s != sid);
             let page = t.sid.clone();
             // The frame may live on in the parent process; a frameNavigated will
             // follow if so.
@@ -404,11 +511,20 @@ impl Session {
     pub(crate) fn on_event(self: &Arc<Self>, sid: &Arc<str>, method: &str, p: &Value) {
         // Answered without touching state: these block the page until replied to.
         if method == "Fetch.requestPaused" {
-            self.cdp.send(
-                Some(sid),
-                "Fetch.failRequest",
-                json!({ "requestId": p["requestId"], "errorReason": "BlockedByClient" }),
-            );
+            let id = &p["requestId"];
+            if matches!(str_of(p, "resourceType"), "Image" | "Media" | "Font") {
+                self.cdp.send(
+                    Some(sid),
+                    "Fetch.failRequest",
+                    json!({ "requestId": id, "errorReason": "BlockedByClient" }),
+                );
+            } else {
+                self.cdp.send(
+                    Some(sid),
+                    "Fetch.continueRequest",
+                    json!({ "requestId": id }),
+                );
+            }
             return;
         }
 
@@ -446,6 +562,8 @@ impl Session {
                     tab.url = format!("{}{}", str_of(f, "url"), str_of(f, "urlFragment"));
                     tab.dom_ready = false;
                     tab.expecting = false;
+                    tab.hung = false;
+                    tab.watch = Watch::new(5);
                     tab.frames.clear();
                     st.docs.retain(|_, f| *f != id);
                 }
@@ -475,7 +593,10 @@ impl Session {
             "Page.frameStoppedLoading" if p["frameId"] == tab.main_frame.as_str() => {
                 tab.dom_ready = true;
             }
-            "Page.domContentEventFired" if *sid == tab.sid => tab.dom_ready = true,
+            "Page.domContentEventFired" if *sid == tab.sid => {
+                tab.dom_ready = true;
+                tab.watch.since = Instant::now();
+            }
             "Page.javascriptDialogOpening" => {
                 let kind = str_of(p, "type").to_string();
                 let answer = match kind.as_str() {
@@ -517,8 +638,9 @@ impl Session {
                 let kind = str_of(p, "type");
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
                 if matches!(kind, "Document" | "XHR" | "Fetch" | "Script" | "Stylesheet") {
-                    tab.last_net = Instant::now();
-                    tab.inflight.insert(key.clone(), Instant::now());
+                    let req = &p["request"];
+                    let (method, url) = (str_of(req, "method"), str_of(req, "url"));
+                    tab.watch.started(key.clone(), !tab.dom_ready, method, url);
                 }
                 if matches!(kind, "XHR" | "Fetch") {
                     st.net.started(
@@ -540,13 +662,16 @@ impl Session {
                     tab.status = Some(status);
                 }
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
+                tab.watch.fed(&key);
                 st.net.responded(&key, status, str_of(r, "mimeType"));
+            }
+            "Network.dataReceived" => {
+                let key = (sid.clone(), str_of(p, "requestId").to_string());
+                tab.watch.fed(&key);
             }
             "Network.loadingFinished" => {
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
-                if tab.inflight.remove(&key).is_some() {
-                    tab.last_net = Instant::now();
-                }
+                tab.watch.ended(&key);
                 if let Some(req) = st.net.finished(&key) {
                     let size = p["encodedDataLength"].as_f64().unwrap_or(0.0) as u64;
                     if size > MAX_BODY {
@@ -559,9 +684,7 @@ impl Session {
             }
             "Network.loadingFailed" => {
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
-                if tab.inflight.remove(&key).is_some() {
-                    tab.last_net = Instant::now();
-                }
+                tab.watch.ended(&key);
                 st.net.forget(&key);
             }
             _ => {}
@@ -723,10 +846,8 @@ impl Session {
         match st.tabs.get(&id) {
             None => Err(Error::new(Code::TabNotFound, "the session has no open tab")
                 .hint("use the navigate action to open one")),
-            Some(t) if t.crashed => {
-                Err(Error::new(Code::PageCrashed, "the page crashed")
-                    .hint("navigate again to recover"))
-            }
+            Some(t) if t.crashed => Err(Error::new(Code::PageCrashed, "the page crashed")
+                .hint("navigate to recover; the tab will be replaced")),
             Some(_) => Ok(id),
         }
     }
@@ -745,6 +866,10 @@ impl Session {
 
     /// Creates a tab and waits until it is configured.
     pub(crate) async fn new_tab(&self) -> Result<u32> {
+        if self.state.lock().tabs.len() >= self.max_tabs {
+            return Err(Error::new(Code::TabLimit, "too many open tabs")
+                .hint("close one with close_tab first"));
+        }
         let r = self
             .cdp
             .call(
@@ -775,8 +900,8 @@ impl Session {
 
     // ---- page access ----
 
-    /// Makes sure our library runs in `frame`, returning its (ordinal, context).
-    async fn ensure_world(&self, tab: u32, frame: &str) -> Result<(u32, i64), CdpError> {
+    /// Makes sure our library runs in `frame`, returning its (tag, context).
+    async fn ensure_world(&self, tab: u32, frame: &str) -> Result<(Arc<str>, i64), CdpError> {
         let (sid, doc) = {
             let st = self.state.lock();
             let f = st
@@ -784,7 +909,7 @@ impl Session {
                 .get(&tab)
                 .and_then(|t| t.frames.get(frame))
                 .ok_or_else(|| lost("No frame"))?;
-            (f.sid.clone(), f.doc)
+            (f.sid.clone(), f.doc.clone())
         };
         if let Some(d) = doc {
             return Ok(d);
@@ -798,22 +923,27 @@ impl Session {
             )
             .await?;
         let ctx = r["executionContextId"].as_i64().unwrap_or(0);
-        let ordinal = {
-            let mut st = self.state.lock();
-            st.next_doc += 1;
-            st.next_doc
+        let tag = {
+            let st = self.state.lock();
+            loop {
+                let t = random_tag();
+                if !st.docs.contains_key(t.as_str()) {
+                    break t;
+                }
+            }
         };
-        let got = self
-            .eval_in(&sid, ctx, &format!("({INJECT})({ordinal})"))
+        let got: Arc<str> = self
+            .eval_in(&sid, ctx, &format!("({INJECT})({tag:?})"))
             .await?
-            .as_u64()
-            .unwrap_or(ordinal as u64) as u32;
+            .as_str()
+            .unwrap_or(&tag)
+            .into();
         let mut st = self.state.lock();
-        st.docs.insert(got, frame.to_string());
+        st.docs.insert(got.clone(), frame.to_string());
         if let Some(f) = st.tabs.get_mut(&tab).and_then(|t| t.frames.get_mut(frame))
             && f.sid == sid
         {
-            f.doc = Some((got, ctx));
+            f.doc = Some((got.clone(), ctx));
         }
         Ok((got, ctx))
     }
@@ -861,8 +991,17 @@ impl Session {
                         .ok_or_else(|| lost("No frame"))?
                 };
                 self.eval_in(&sid, ctx, &format!("__airlock.{call}")).await
+            };
+            // Our own calls take milliseconds. Silence means the page is stuck in a
+            // loop; once that is known, don't wait as long again.
+            let hung = self.with_tab(tab, |t| t.hung)?;
+            let limit = Duration::from_secs(if hung { 1 } else { 8 });
+            let Ok(res) = tokio::time::timeout(limit, res).await else {
+                return Err(self.unresponsive(tab));
+            };
+            if hung {
+                let _ = self.with_tab(tab, |t| t.hung = false);
             }
-            .await;
             match res {
                 Err(e) if e.is_context_lost() && attempt < 5 => {
                     attempt += 1;
@@ -878,17 +1017,74 @@ impl Session {
         }
     }
 
-    /// Parses `3e12` and finds the live frame whose document issued it.
+    /// Records that the page's main thread is stuck.
+    pub(crate) fn unresponsive(&self, tab: u32) -> Error {
+        let _ = self.with_tab(tab, |t| t.hung = true);
+        Error::new(Code::PageUnresponsive, "the page stopped responding")
+            .hint("navigate to recover; the tab will be replaced")
+    }
+
+    /// Calls a function on the element hosting `frame`, in its parent document.
+    /// `None` when `frame` is the top of the page.
+    pub(crate) async fn on_frame_owner(
+        &self,
+        tab: u32,
+        frame: &str,
+        function: &str,
+        args: &[f64],
+    ) -> Result<Option<(String, Value)>> {
+        let up = self.with_tab(tab, |t| {
+            let parent = t.frames.get(frame)?.parent.clone()?;
+            let sid = t.frames.get(&parent)?.sid.clone();
+            Some((parent, sid))
+        })?;
+        let Some((parent, sid)) = up else {
+            return Ok(None);
+        };
+        let work = async {
+            let (_, ctx) = self.ensure_world(tab, &parent).await?;
+            let call = |m: &str, p: Value| self.cdp.call(Some(&sid), m, p);
+            let owner = call("DOM.getFrameOwner", json!({ "frameId": frame })).await?;
+            let node = call(
+                "DOM.resolveNode",
+                json!({ "backendNodeId": owner["backendNodeId"], "executionContextId": ctx }),
+            )
+            .await?;
+            let object = &node["object"]["objectId"];
+            let args: Vec<_> = args.iter().map(|a| json!({ "value": a })).collect();
+            let r = call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object,
+                    "functionDeclaration": function,
+                    "arguments": args,
+                    "returnByValue": true,
+                }),
+            )
+            .await;
+            self.cdp.send(
+                Some(&sid),
+                "Runtime.releaseObject",
+                json!({ "objectId": object }),
+            );
+            Ok::<_, CdpError>(r?["result"]["value"].take())
+        };
+        match tokio::time::timeout(Duration::from_secs(5), work).await {
+            Ok(v) => Ok(Some((parent, v?))),
+            Err(_) => Err(self.unresponsive(tab)),
+        }
+    }
+
+    /// Parses `kqx12` and finds the live frame whose document issued it.
     pub(crate) async fn resolve_ref(&self, tab: u32, r: &str) -> Result<FrameRef> {
-        let parsed = r
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .split_once('e')
-            .and_then(|(d, n)| Some((d.parse::<u32>().ok()?, n.parse::<u32>().ok()?)));
-        let Some((doc, n)) = parsed else {
-            return Err(Error::bad(format!("{r:?} is not an element ref"))
-                .hint("refs look like 3e12 and come from observe or act output"));
+        let r = r.trim().trim_start_matches('[').trim_end_matches(']');
+        let digits = r.find(|c: char| c.is_ascii_digit()).unwrap_or(0);
+        let (doc, n) = r.split_at(digits);
+        let Some(n) = n.parse::<u32>().ok().filter(|_| doc.len() == 3) else {
+            return Err(
+                Error::bad(format!("{:?} is not an element ref", clip(r, 40)))
+                    .hint("refs look like kqx12 and come from observe or act output"),
+            );
         };
         let stale = || {
             Error::new(
@@ -899,7 +1095,7 @@ impl Session {
         };
         let frame = {
             let st = self.state.lock();
-            let frame = st.docs.get(&doc).cloned().ok_or_else(stale)?;
+            let frame = st.docs.get(doc).cloned().ok_or_else(stale)?;
             let t = st
                 .tabs
                 .get(&tab)
@@ -910,59 +1106,13 @@ impl Session {
             frame
         };
         let (current, _) = self.ensure_world(tab, &frame).await?;
-        if current != doc {
+        if *current != *doc {
             return Err(stale());
         }
         let sid = self
             .with_tab(tab, |t| t.frames.get(&frame).map(|f| f.sid.clone()))?
             .ok_or_else(stale)?;
         Ok(FrameRef { frame, sid, n })
-    }
-
-    /// Top-left of a frame in main viewport coordinates.
-    pub(crate) async fn frame_offset(&self, tab: u32, frame: &str) -> Result<(f64, f64)> {
-        let (mut x, mut y) = (0.0, 0.0);
-        let mut cur = frame.to_string();
-        for _ in 0..16 {
-            let owner = self.with_tab(tab, |t| {
-                let f = t.frames.get(&cur)?;
-                let parent_id = f.parent.clone()?;
-                let parent = t.frames.get(&parent_id)?;
-                let sid = parent.sid.clone();
-                // Quads are relative to the topmost frame of the parent's process.
-                let mut root = parent_id;
-                while let Some(up) = t.frames.get(&root).and_then(|f| f.parent.clone()) {
-                    match t.frames.get(&up) {
-                        Some(u) if u.sid == sid => root = up,
-                        _ => break,
-                    }
-                }
-                Some((sid, root))
-            })?;
-            let Some((sid, root)) = owner else {
-                return Ok((x, y));
-            };
-            let b = self.frame_box(&sid, &cur).await?;
-            x += b.0;
-            y += b.1;
-            cur = root;
-        }
-        Ok((x, y))
-    }
-
-    /// Content box (x, y, w, h) of the element hosting `frame`.
-    async fn frame_box(&self, parent_sid: &str, frame: &str) -> Result<(f64, f64, f64, f64)> {
-        let owner = self.frame_owner(parent_sid, frame).await?;
-        let m = self
-            .cdp
-            .call(
-                Some(parent_sid),
-                "DOM.getBoxModel",
-                json!({ "backendNodeId": owner }),
-            )
-            .await?;
-        let q = |i: usize| m["model"]["content"][i].as_f64().unwrap_or(0.0);
-        Ok((q(0), q(1), q(2) - q(0), q(5) - q(1)))
     }
 
     async fn frame_owner(&self, parent_sid: &str, frame: &str) -> Result<Value> {
@@ -975,46 +1125,6 @@ impl Session {
             )
             .await?;
         Ok(r["backendNodeId"].take())
-    }
-
-    /// Whether a person could see this frame. Hidden and pixel-sized frames are
-    /// trackers or bait, not content.
-    async fn frame_visible(&self, tab: u32, parent: &str, sid: &str, frame: &str) -> Option<bool> {
-        let (_, _, w, h) = self.frame_box(sid, frame).await.ok()?;
-        if w < 20.0 || h < 20.0 {
-            return Some(false);
-        }
-        let (_, ctx) = self.ensure_world(tab, parent).await.ok()?;
-        let owner = self.frame_owner(sid, frame).await.ok()?;
-        let node = self
-            .cdp
-            .call(
-                Some(sid),
-                "DOM.resolveNode",
-                json!({ "backendNodeId": owner, "executionContextId": ctx }),
-            )
-            .await
-            .ok()?;
-        let object = &node["object"]["objectId"];
-        let r = self
-            .cdp
-            .call(
-                Some(sid),
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object,
-                    "functionDeclaration": "function () { return __airlock.seen(this); }",
-                    "returnByValue": true,
-                }),
-            )
-            .await
-            .ok()?;
-        self.cdp.send(
-            Some(sid),
-            "Runtime.releaseObject",
-            json!({ "objectId": object }),
-        );
-        r["result"]["value"].as_bool()
     }
 
     /// Scrolls every frame between the top of the page and `frame` into view.
@@ -1055,14 +1165,10 @@ impl Session {
                 .frames
                 .iter()
                 .filter(|(id, _)| **id != main)
-                .filter_map(|(id, f)| {
-                    let parent = f.parent.as_ref()?;
-                    let psid = t.frames.get(parent)?.sid.clone();
-                    Some((f.order, id.clone(), parent.clone(), psid))
-                })
+                .filter_map(|(id, f)| Some((f.order, id.clone(), f.parent.clone()?)))
                 .collect();
             kids.sort();
-            kids.truncate(20);
+            kids.truncate(30);
             (main, kids)
         })?;
 
@@ -1071,19 +1177,18 @@ impl Session {
             serde_json::from_value::<FrameSnap>(v)
                 .map_err(|e| Error::new(Code::Internal, format!("snapshot: {e}")))
         };
-        let kids = join_all(
-            children
-                .into_iter()
-                .map(|(_, id, parent, psid)| async move {
-                    if !self.frame_visible(tab, &parent, &psid, &id).await? {
-                        return None;
-                    }
-                    tokio::time::timeout(Duration::from_secs(3), snap(id))
-                        .await
-                        .ok()?
-                        .ok()
-                }),
-        );
+        // Hidden and pixel-sized frames are trackers or bait, not content.
+        const VISIBLE: &str = "function () { const r = this.getBoundingClientRect(); \
+            return r.width >= 20 && r.height >= 20 && __airlock.seen(this); }";
+        let kids = join_all(children.into_iter().map(|(_, id, parent)| async move {
+            let seen = self.on_frame_owner(tab, &id, VISIBLE, &[]).await;
+            if !matches!(seen, Ok(Some((_, Value::Bool(true))))) {
+                return (id, parent, None);
+            }
+            let s = tokio::time::timeout(Duration::from_secs(3), snap(id.clone())).await;
+            (id, parent, s.ok().and_then(Result::ok))
+        }));
+        let main_id = main.clone();
         let (main, kids) = tokio::join!(snap(main), kids);
         let main = main?;
         let mut view = PageView {
@@ -1094,7 +1199,16 @@ impl Session {
             lines: main.lines,
             truncated: main.truncated,
         };
-        for k in kids.into_iter().flatten().filter(|k| !k.lines.is_empty()) {
+        // A frame inside a hidden frame is hidden too. Parents sort before children.
+        let mut shown = HashSet::from([main_id]);
+        for (id, parent, k) in kids {
+            let Some(k) = k.filter(|_| shown.contains(&parent)) else {
+                continue;
+            };
+            shown.insert(id);
+            if k.lines.is_empty() {
+                continue;
+            }
             view.lines
                 .push(format!("--- iframe {:?} {}", k.title, redact::url(&k.url)));
             view.lines.extend(k.lines);
@@ -1113,6 +1227,11 @@ impl Session {
         const NET_QUIET: Duration = Duration::from_millis(60);
         const DOM_QUIET_MS: f64 = 60.0;
         let start = Instant::now();
+        let _ = self.with_tab(tab, |t| {
+            if std::mem::take(&mut t.watch.held) {
+                t.watch.since = start;
+            }
+        });
         let mut dom_since: Option<Instant> = None;
         // Give handlers a moment to start a request or a navigation.
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1132,17 +1251,17 @@ impl Session {
                     None => S::Gone,
                     Some(t) if t.crashed => S::Gone,
                     Some(t) => {
-                        // Long polls and streams must not hold the page hostage.
                         let patience = if t.dom_ready {
                             Duration::from_secs(3)
                         } else {
                             Duration::from_secs(15)
                         };
-                        t.inflight.retain(|_, at| at.elapsed() < patience);
                         if !t.ready
                             || !t.dom_ready
-                            || !t.inflight.is_empty()
-                            || t.last_net.elapsed() < NET_QUIET
+                            || t.watch.busy(patience)
+                            || t.watch
+                                .last_end
+                                .is_some_and(|(at, _)| at.elapsed() < NET_QUIET)
                         {
                             S::Busy
                         } else {
@@ -1169,11 +1288,14 @@ impl Session {
                     }
                     let left = cap.saturating_sub(start.elapsed());
                     let ask = self.page_call(tab, &main, "quietFor()");
-                    let quiet = tokio::time::timeout(left, ask)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok()?.as_f64())
-                        .unwrap_or(0.0);
+                    let limit = left.min(Duration::from_millis(2500));
+                    let quiet = match tokio::time::timeout(limit, ask).await {
+                        Ok(r) => r.ok().and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        Err(_) => {
+                            self.unresponsive(tab);
+                            return Settled { timed_out: true };
+                        }
+                    };
                     if quiet >= DOM_QUIET_MS {
                         // Requests the page started before answering may still be
                         // queued on our side. Look once more when they are in.
@@ -1185,6 +1307,40 @@ impl Session {
             }
             tokio::time::sleep(TICK).await;
         }
+    }
+
+    /// From here on, requests count as caused by the current step.
+    pub(crate) fn watch(&self, tab: u32, fresh: bool) {
+        let _ = self.with_tab(tab, |t| {
+            if fresh && t.dom_ready {
+                t.watch = Watch::new(3);
+            } else {
+                t.watch.held = true;
+                t.watch.polled.clear();
+                t.watch.polled_paths.clear();
+            }
+        });
+    }
+
+    /// Closes a crashed or stuck tab and returns a new one in its place.
+    pub(crate) async fn replace_tab(&self, tab: u32) -> Result<u32> {
+        let target = self.with_tab(tab, |t| t.target_id.clone())?;
+        self.state.lock().active = 0;
+        self.close_target(tab, &target).await?;
+        self.new_tab().await
+    }
+
+    pub(crate) async fn close_target(&self, tab: u32, target: &str) -> Result<()> {
+        self.cdp
+            .call(None, "Target.closeTarget", json!({ "targetId": target }))
+            .await?;
+        for _ in 0..100 {
+            if !self.state.lock().tabs.contains_key(&tab) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
     }
 
     /// Records that a navigation was requested, so that `settle` waits for it even
@@ -1211,7 +1367,7 @@ impl Session {
     pub(crate) async fn settle_briefly(&self, tab: u32, frame: Option<&str>, cap: Duration) {
         tokio::time::sleep(Duration::from_millis(8)).await;
         let busy = self
-            .with_tab(tab, |t| !t.dom_ready || !t.inflight.is_empty())
+            .with_tab(tab, |t| !t.dom_ready || !t.watch.open.is_empty())
             .unwrap_or(false);
         if busy {
             self.settle(tab, frame, cap).await;
@@ -1248,6 +1404,15 @@ fn lost(msg: &str) -> CdpError {
         code: 0,
         message: msg.into(),
     }
+}
+
+/// Three random letters. Consonants only, so that no tag reads as a word.
+fn random_tag() -> String {
+    const LETTERS: &[u8] = b"bcdfghjkmnpqrstvwxz";
+    let r: [u8; 3] = rand::random();
+    r.iter()
+        .map(|b| LETTERS[*b as usize % LETTERS.len()] as char)
+        .collect()
 }
 
 fn remove_subtree(frames: &mut HashMap<String, Frame>, root: &str) {

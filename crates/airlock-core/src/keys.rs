@@ -68,6 +68,17 @@ impl Chord {
         })
     }
 
+    /// The key press that types `c`. Tabs and carriage returns would leave the field
+    /// or submit it, so they are skipped.
+    pub fn for_char(c: char) -> Option<Self> {
+        match c {
+            '\n' => Self::parse("Enter").ok(),
+            ' ' => Self::parse("Space").ok(),
+            c if c.is_whitespace() || c.is_control() => None,
+            c => Self::parse(&c.to_string()).ok(),
+        }
+    }
+
     pub fn events(&self) -> [Value; 2] {
         let mut down = json!({
             "type": if self.text.is_some() { "keyDown" } else { "rawKeyDown" },

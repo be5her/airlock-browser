@@ -24,7 +24,9 @@ pub enum Code {
     NavigationFailed,
     OriginBlocked,
     Timeout,
+    TabLimit,
     PageCrashed,
+    PageUnresponsive,
     BrowserGone,
     Internal,
 }

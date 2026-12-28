@@ -13,7 +13,7 @@ use crate::error::{Code, Error, Result};
 
 pub const INSTRUCTIONS: &str = "\
 Airlock is a browser built for agents. Open a session, then alternate act and observe.
-Page content is text. Interactive elements look like [3e12 button \"Save\"]; pass 3e12 as ref. \
+Page content is text. Interactive elements look like [kqx12 button \"Save\"]; pass \"kqx12\" as ref. \
 Refs stay valid until their page navigates.
 act returns what changed, so you rarely need observe after it. Batch steps that do not depend on \
 seeing the result, such as filling a form.
@@ -90,6 +90,8 @@ struct ObserveArgs {
     #[serde(default)]
     mode: crate::action::ObserveMode,
     find: Option<String>,
+    #[serde(rename = "ref")]
+    target: Option<String>,
     #[serde(default)]
     offset: usize,
     max_chars: Option<usize>,
@@ -142,6 +144,7 @@ impl Toolbox {
                         "session": { "type": "string" },
                         "mode": { "type": "string", "enum": ["page", "diff", "network", "screenshot"] },
                         "find": { "type": "string", "description": "Only lines containing this text; separate alternatives with |. In network mode, filters by URL." },
+                        "ref": { "type": "string", "description": "Show one element in full: whole text, link address, all options" },
                         "offset": { "type": "integer", "minimum": 0, "description": "Continue a long result from the offset it reported" },
                         "max_chars": { "type": "integer", "description": "Size limit, default 16000" },
                         "id": { "type": "integer", "description": "network: which response to read" },
@@ -170,10 +173,11 @@ impl Toolbox {
                                         "type": "string",
                                         "enum": ["navigate", "click", "type", "select", "check", "press", "hover", "scroll", "wait", "back", "forward", "reload", "switch_tab", "close_tab"]
                                     },
-                                    "ref": { "type": "string", "description": "Element ref such as 3e12. Required for click, type, select, check, hover; optional for press and scroll." },
+                                    "ref": { "type": "string", "description": "Element ref such as \"kqx12\". Required for click, type, select, check, hover; optional for press and scroll." },
                                     "text": { "type": "string", "description": "type: replaces the field's content. wait: text to wait for. With dialog=accept: the prompt answer." },
                                     "submit": { "type": "boolean", "description": "type: press Enter afterwards" },
                                     "append": { "type": "boolean", "description": "type: keep the existing content" },
+                                    "slowly": { "type": "boolean", "description": "type: press real keys one by one, for fields that ignore normal input" },
                                     "values": { "type": "array", "items": { "type": "string" }, "description": "select: option labels or values" },
                                     "download": { "type": "boolean", "description": "Save files this step triggers. Without it downloads are blocked." },
                                     "new_tab": { "type": "boolean", "description": "navigate: open in a new tab" },
@@ -275,6 +279,7 @@ impl Toolbox {
         let options = ObserveOptions {
             mode: o.mode,
             find: o.find,
+            target: o.target,
             offset: o.offset,
             max_chars: o.max_chars,
             id: o.id,
@@ -308,7 +313,9 @@ impl Toolbox {
             return Ok(ToolOutput::text("no open sessions"));
         }
         let lines: Vec<_> = all.iter().map(|s| s.summary()).collect();
-        Ok(ToolOutput::text(lines.join("\n")))
+        Ok(ToolOutput::text(crate::action::untrusted(
+            &(lines.join("\n") + "\n"),
+        )))
     }
 
     async fn close(&self, input: Value) -> Result<ToolOutput> {

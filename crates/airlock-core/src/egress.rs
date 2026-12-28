@@ -64,6 +64,8 @@ pub struct Egress {
 struct Shared {
     policy: RwLock<EgressPolicy>,
     denied: Mutex<Denials>,
+    /// Tracker companies whose own site the agent chose to visit.
+    visited: Mutex<Vec<&'static str>>,
 }
 
 #[derive(Default)]
@@ -84,6 +86,7 @@ impl Egress {
         let shared = Arc::new(Shared {
             policy: RwLock::new(policy.normalized()),
             denied: Mutex::default(),
+            visited: Mutex::default(),
         });
         let (shared2, mut stop) = (shared.clone(), rx.clone());
         tokio::spawn(async move {
@@ -125,6 +128,16 @@ impl Egress {
     #[expect(dead_code, reason = "accounts bind their policy here in phase 2")]
     pub fn set_policy(&self, policy: EgressPolicy) {
         *self.shared.policy.write() = policy.normalized();
+    }
+
+    /// The agent is going to this host itself, so it is a destination, not a tracker.
+    pub fn visiting(&self, host: &str) {
+        if let Some(entry) = blocklist::tracker(&normalize_host(host)) {
+            let mut v = self.shared.visited.lock();
+            if !v.contains(&entry) {
+                v.push(entry);
+            }
+        }
     }
 
     /// Stops listening and cuts every open connection.
@@ -183,7 +196,9 @@ impl Shared {
     fn check(&self, host: &str, port: u16) -> Result<bool, Denial> {
         let p = self.policy.read();
         let private_ok = p.private_hosts.iter().any(|h| h == host);
-        if p.block_trackers && blocklist::is_tracker(host) {
+        if p.block_trackers
+            && blocklist::tracker(host).is_some_and(|t| !self.visited.lock().contains(&t))
+        {
             return Err(Denial::Tracker);
         }
         if !private_ok && !matches!(port, 80 | 443 | 1024..) {

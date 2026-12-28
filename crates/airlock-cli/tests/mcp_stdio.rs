@@ -71,3 +71,19 @@ fn speaks_mcp_over_stdio() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn answers_requests_already_sent_when_stdin_closes() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_airlock"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let ask = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "open_session", "arguments": {} } });
+    writeln!(stdin, "{ask}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("session: s"));
+}

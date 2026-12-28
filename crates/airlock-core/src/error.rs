@@ -61,6 +61,10 @@ pub struct Error {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// Text that came from the page. Kept apart so it is only ever shown inside an
+    /// untrusted block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_detail: Option<String>,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -71,7 +75,13 @@ impl Error {
             code,
             message: message.into(),
             hint: None,
+            page_detail: None,
         }
+    }
+
+    pub fn from_page(mut self, detail: impl Into<String>) -> Self {
+        self.page_detail = Some(detail.into());
+        self
     }
 
     pub fn hint(mut self, hint: impl Into<String>) -> Self {

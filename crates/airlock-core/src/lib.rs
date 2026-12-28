@@ -10,6 +10,7 @@ mod error;
 mod keys;
 pub mod mcp;
 mod network;
+mod redact;
 mod session;
 mod snapshot;
 mod tools;

@@ -12,10 +12,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use parking_lot::{Mutex, RwLock};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::AbortHandle;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::blocklist;
@@ -26,6 +26,15 @@ pub struct EgressPolicy {
     /// Hosts allowed to resolve to loopback or private addresses. Everything else
     /// is refused, so pages cannot reach routers, NAS boxes or cloud metadata.
     pub private_hosts: Vec<String>,
+}
+
+impl EgressPolicy {
+    fn normalized(mut self) -> Self {
+        for h in &mut self.private_hosts {
+            *h = normalize_host(h);
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,11 +54,22 @@ impl Denial {
     }
 }
 
+/// Handle to a running guard. Dropping or closing it ends every connection.
 pub struct Egress {
-    policy: EgressPolicy,
-    denied: Mutex<VecDeque<(String, Denial)>>,
+    shared: Arc<Shared>,
     port: u16,
-    accept_task: AbortHandle,
+    closed: watch::Sender<bool>,
+}
+
+struct Shared {
+    policy: RwLock<EgressPolicy>,
+    denied: Mutex<Denials>,
+}
+
+#[derive(Default)]
+struct Denials {
+    count: u64,
+    recent: VecDeque<(u64, String, Denial)>,
 }
 
 const MAX_HEAD: usize = 64 * 1024;
@@ -57,67 +77,111 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Egress {
-    pub async fn start(policy: EgressPolicy) -> io::Result<Arc<Self>> {
+    pub async fn start(policy: EgressPolicy) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
-        Ok(Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
-            let weak = weak.clone();
-            let task = tokio::spawn(async move {
-                loop {
-                    let Ok((sock, _)) = listener.accept().await else {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    };
-                    let Some(this) = weak.upgrade() else { return };
-                    tokio::spawn(async move {
-                        let _ = sock.set_nodelay(true);
-                        if let Err(e) = this.serve(sock).await {
-                            tracing::trace!("egress connection: {e}");
+        let (closed, rx) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            policy: RwLock::new(policy.normalized()),
+            denied: Mutex::default(),
+        });
+        let (shared2, mut stop) = (shared.clone(), rx.clone());
+        tokio::spawn(async move {
+            loop {
+                let sock = tokio::select! {
+                    _ = stop.changed() => return,
+                    r = listener.accept() => match r {
+                        Ok((s, _)) => s,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
                         }
-                    });
-                }
-            });
-            Self {
-                policy,
-                denied: Mutex::new(VecDeque::new()),
-                port,
-                accept_task: task.abort_handle(),
+                    },
+                };
+                let (shared, mut stop) = (shared2.clone(), rx.clone());
+                tokio::spawn(async move {
+                    let _ = sock.set_nodelay(true);
+                    tokio::select! {
+                        _ = stop.changed() => {}
+                        r = shared.serve(sock) => if let Err(e) = r {
+                            tracing::trace!("egress connection: {e}");
+                        },
+                    }
+                });
             }
-        }))
+        });
+        Ok(Self {
+            shared,
+            port,
+            closed,
+        })
     }
 
     pub fn proxy_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 
+    /// Applies to connections opened from now on.
+    #[expect(dead_code, reason = "accounts bind their policy here in phase 2")]
+    pub fn set_policy(&self, policy: EgressPolicy) {
+        *self.shared.policy.write() = policy.normalized();
+    }
+
+    /// Stops listening and cuts every open connection.
+    pub fn close(&self) {
+        let _ = self.closed.send(true);
+    }
+
+    /// Position to pass to [`Egress::denied_since`].
+    pub fn denial_mark(&self) -> u64 {
+        self.shared.denied.lock().count
+    }
+
+    /// The most recent non-tracker refusal after `mark`.
+    pub fn denied_since(&self, mark: u64) -> Option<(String, Denial)> {
+        self.shared
+            .denied
+            .lock()
+            .recent
+            .iter()
+            .rev()
+            .take_while(|(n, _, _)| *n > mark)
+            .find(|(_, _, d)| *d != Denial::Tracker)
+            .map(|(_, h, d)| (h.clone(), *d))
+    }
+
     /// The reason `host` was last refused, if it was.
     pub fn denial_for(&self, host: &str) -> Option<Denial> {
         let host = normalize_host(host);
-        self.denied
+        self.shared
+            .denied
             .lock()
+            .recent
             .iter()
             .rev()
-            .find(|(h, _)| *h == host)
-            .map(|(_, d)| *d)
+            .find(|(_, h, _)| *h == host)
+            .map(|(_, _, d)| *d)
     }
+}
 
+impl Shared {
     fn deny(&self, host: &str, why: Denial) {
         if why != Denial::Tracker {
             tracing::debug!("egress refused {host}: {}", why.reason());
         }
-        let mut q = self.denied.lock();
-        if q.iter().any(|(h, d)| h == host && *d == why) {
-            return;
+        let mut d = self.denied.lock();
+        d.count += 1;
+        let n = d.count;
+        d.recent.retain(|(_, h, w)| h != host || *w != why);
+        if d.recent.len() >= 64 {
+            d.recent.pop_front();
         }
-        if q.len() >= 64 {
-            q.pop_front();
-        }
-        q.push_back((host.to_string(), why));
+        d.recent.push_back((n, host.to_string(), why));
     }
 
     /// Host-level decision, before any DNS lookup.
     fn check(&self, host: &str, port: u16) -> Result<bool, Denial> {
-        let p = &self.policy;
+        let p = self.policy.read();
         let private_ok = p.private_hosts.iter().any(|h| h == host);
         if p.block_trackers && blocklist::is_tracker(host) {
             return Err(Denial::Tracker);
@@ -139,7 +203,10 @@ impl Egress {
             vec![SocketAddr::new(ip, port)]
         } else if host == "localhost" || host.ends_with(".localhost") {
             // RFC 6761: always loopback, never asked of a resolver.
-            vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)]
+            vec![
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+                SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
+            ]
         } else {
             timeout(
                 CONNECT_TIMEOUT,
@@ -198,14 +265,7 @@ impl Egress {
                 if !rest.is_empty() {
                     upstream.write_all(rest).await?;
                 }
-                tokio::io::copy_bidirectional_with_sizes(
-                    &mut client,
-                    &mut upstream,
-                    64 * 1024,
-                    64 * 1024,
-                )
-                .await?;
-                Ok(())
+                relay(client, upstream).await
             }
             Kind::Plain {
                 host,
@@ -226,27 +286,83 @@ impl Egress {
                 // host, ride on a connection that was only approved for this one.
                 let now = rest.len().min(body_len as usize);
                 upstream.write_all(&rest[..now]).await?;
+                let left = body_len - now as u64;
+                let copied = tokio::io::copy(&mut (&mut client).take(left), &mut upstream).await?;
+                if copied < left {
+                    return Ok(());
+                }
+                // Tell the browser not to reuse this connection: servers may not
+                // honour our request to close it.
+                let Some(rest) = forward_response_head(&mut upstream, &mut client).await? else {
+                    return Ok(());
+                };
+                client.write_all(&rest).await?;
                 let (mut cr, mut cw) = client.split();
-                let (mut ur, mut uw) = upstream.split();
-                let mut body = (&mut cr).take(body_len - now as u64);
-                let up = async {
-                    tokio::io::copy(&mut body, &mut uw).await?;
-                    // Keep our half open: some servers treat a half-close as abort.
-                    std::future::pending::<io::Result<()>>().await
-                };
-                let down = async {
-                    tokio::io::copy(&mut ur, &mut cw).await?;
-                    cw.shutdown().await
-                };
-                tokio::select! { r = up => r, r = down => r }
+                let (mut ur, _uw) = upstream.split();
+                tokio::select! {
+                    r = tokio::io::copy(&mut ur, &mut cw) => { r?; cw.shutdown().await }
+                    // The browser hung up, or sent something it must not.
+                    _ = cr.read_u8() => Ok(()),
+                }
             }
         }
     }
 }
 
-impl Drop for Egress {
-    fn drop(&mut self) {
-        self.accept_task.abort();
+/// Copies both ways until either side finishes.
+async fn relay(mut client: TcpStream, mut upstream: TcpStream) -> io::Result<()> {
+    async fn pump(r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin) -> io::Result<()> {
+        let mut r = tokio::io::BufReader::with_capacity(64 * 1024, r);
+        tokio::io::copy_buf(&mut r, &mut w).await?;
+        w.shutdown().await
+    }
+    let (cr, cw) = client.split();
+    let (ur, uw) = upstream.split();
+    // Browsers never half-close, so a finished side means the tunnel is over.
+    tokio::select! {
+        r = pump(cr, uw) => r,
+        r = pump(ur, cw) => r,
+    }
+}
+
+/// Forwards the response head with `Connection: close`, returning whatever body
+/// bytes were read along with it. `None` when the server sent no valid head.
+async fn forward_response_head(
+    upstream: &mut TcpStream,
+    client: &mut TcpStream,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::with_capacity(8192);
+    loop {
+        let end = loop {
+            if let Some(i) = find_head_end(&buf) {
+                break i;
+            }
+            if buf.len() > MAX_HEAD * 4 || upstream.read_buf(&mut buf).await? == 0 {
+                return Ok(None);
+            }
+        };
+        let rest = buf.split_off(end);
+        if !buf.starts_with(b"HTTP/1.") || buf.len() < 12 {
+            return Ok(None);
+        }
+        let interim = buf[9] == b'1';
+        let mut out = Vec::with_capacity(buf.len() + 24);
+        for line in buf[..end - 2].split_inclusive(|b| *b == b'\n') {
+            let name = line.split(|b| *b == b':').next().unwrap_or_default();
+            let hop = [&b"connection"[..], b"keep-alive", b"proxy-connection"];
+            if !hop.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+                out.extend_from_slice(line);
+            }
+        }
+        if !interim {
+            out.extend_from_slice(b"Connection: close\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        client.write_all(&out).await?;
+        if !interim {
+            return Ok(Some(rest));
+        }
+        buf = rest;
     }
 }
 
@@ -323,10 +439,14 @@ struct Head {
 impl Head {
     fn parse(raw: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(raw).ok()?;
+        // A lone CR or LF is a line break to some servers and not to others.
+        if text.replace("\r\n", "").contains(['\r', '\n']) {
+            return None;
+        }
         let mut lines = text.split("\r\n");
         let mut first = lines.next()?.split(' ');
         let (method, target, version) = (first.next()?, first.next()?, first.next()?);
-        if first.next().is_some() || !version.starts_with("HTTP/1.") {
+        if first.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
             return None;
         }
         if method == "CONNECT" {
@@ -353,13 +473,23 @@ impl Head {
         let mut body_len = None;
         for line in lines.take_while(|l| !l.is_empty()) {
             let (name, value) = line.split_once(':')?;
+            // `Transfer-Encoding : chunked` must not slip past the checks below.
+            if name.is_empty() || !name.bytes().all(is_token_byte) {
+                return None;
+            }
             match name.to_ascii_lowercase().as_str() {
-                "proxy-connection" | "connection" | "proxy-authorization" | "keep-alive" => {}
+                "proxy-connection"
+                | "connection"
+                | "proxy-authorization"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "upgrade" => {}
                 // Ambiguous framing is how requests get smuggled; refuse it.
                 "transfer-encoding" => return None,
                 "content-length" => {
                     let n: u64 = value.trim().parse().ok()?;
-                    if body_len.replace(n).is_some_and(|old| old != n) {
+                    if body_len.replace(n).is_some() {
                         return None;
                     }
                     head.push_str(&format!("Content-Length: {n}\r\n"));
@@ -380,6 +510,10 @@ impl Head {
             },
         })
     }
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 /// Whether an address is globally routable unicast.
@@ -504,7 +638,18 @@ mod tests {
             )
             .is_none()
         );
-        assert!(Head::parse(b"GET file:///etc/passwd HTTP/1.1\r\n\r\n").is_none());
+        for bad in [
+            &b"GET file:///etc/passwd HTTP/1.1\r\n\r\n"[..],
+            b"POST http://e.com/ HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n",
+            b"GET http://e.com/ HTTP/1.1\r\nA: b\nContent-Length: 5\r\n\r\n",
+            b"GET http://e.com/ HTTP/1.9\r\n\r\n",
+        ] {
+            assert!(
+                Head::parse(bad).is_none(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 
     async fn ask(port: u16, req: &str) -> String {
@@ -568,5 +713,79 @@ mod tests {
         let got = seen.await.unwrap();
         assert!(got.starts_with("GET /one"));
         assert!(!got.contains("two"), "{got}");
+    }
+
+    /// A server that ignores `Connection: close` and keeps the socket open.
+    async fn keep_alive_server() -> (u16, Arc<Mutex<usize>>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let open = Arc::new(Mutex::new(0));
+        let open2 = open.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let open = open2.clone();
+                *open.lock() += 1;
+                tokio::spawn(async move {
+                    let mut b = [0u8; 4096];
+                    while s.read(&mut b).await.unwrap_or(0) > 0 {
+                        let r = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nhi";
+                        s.write_all(r).await.unwrap();
+                    }
+                    *open.lock() -= 1;
+                });
+            }
+        });
+        (port, open)
+    }
+
+    #[tokio::test]
+    async fn keep_alive_upstreams_are_not_reused_and_are_released() {
+        let (port, open) = keep_alive_server().await;
+        let e = Egress::start(EgressPolicy {
+            block_trackers: false,
+            private_hosts: vec!["127.0.0.1".into()],
+        })
+        .await
+        .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut s = TcpStream::connect(("127.0.0.1", e.port)).await.unwrap();
+            s.write_all(format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut got = String::new();
+            while !got.ends_with("hi") {
+                let mut b = [0u8; 512];
+                let n = timeout(Duration::from_secs(2), s.read(&mut b))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(n > 0, "{got}");
+                got.push_str(std::str::from_utf8(&b[..n]).unwrap());
+            }
+            assert!(
+                got.contains("Connection: close\r\n") && !got.contains("keep-alive"),
+                "{got}"
+            );
+            held.push(s);
+        }
+        let settled = async |want: usize| {
+            for _ in 0..100 {
+                if *open.lock() == want {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        // The browser hanging up releases the server connection.
+        held.pop();
+        assert!(settled(1).await, "open: {}", open.lock());
+        // So does closing the guard, even with the browser still connected.
+        e.close();
+        assert!(settled(0).await, "open: {}", open.lock());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(TcpStream::connect(("127.0.0.1", e.port)).await.is_err());
     }
 }

@@ -32,12 +32,19 @@ pub struct Engine {
 
 struct Browser {
     cdp: Cdp,
-    user_agent: String,
     routes: Mutex<Routes>,
     warm: Mutex<VecDeque<Arc<Session>>>,
     warming: tokio::sync::Mutex<()>,
-    // Dropped last so the process outlives everything that talks to it.
-    _process: BrowserProcess,
+    process: Mutex<Option<BrowserProcess>>,
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // Reaping the process and deleting its profile can block for a second.
+        if let Some(p) = self.process.lock().take() {
+            std::thread::spawn(move || drop(p));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -84,20 +91,23 @@ impl Engine {
     }
 
     async fn current(&self) -> Option<Arc<Browser>> {
-        self.browser.lock().await.clone()
+        self.browser
+            .lock()
+            .await
+            .clone()
+            .filter(|b| !b.cdp.is_closed())
     }
 
     pub async fn open_session(&self, opts: OpenOptions) -> Result<Arc<Session>> {
         let b = self.browser().await?;
-        if b.routes.lock().open.len() >= self.cfg.max_sessions {
-            return Err(Error::new(Code::SessionLimit, "too many open sessions")
-                .hint("close sessions you no longer need"));
-        }
-        let warm = b.warm.lock().pop_front();
-        let s = match warm {
-            Some(s) => s,
-            None => b.create_session(&self.cfg).await?,
+        let full = || {
+            Error::new(Code::SessionLimit, "too many open sessions")
+                .hint("close sessions you no longer need")
         };
+        if b.routes.lock().open.len() >= self.cfg.max_sessions {
+            return Err(full());
+        }
+        let s = b.take_session(&self.cfg).await?;
         b.refill(&self.cfg);
         let sids: Vec<Arc<str>> = {
             let mut st = s.state.lock();
@@ -111,8 +121,15 @@ impl Engine {
                 s.apply_resource_rules(&sid);
             }
         }
-        b.routes.lock().open.insert(s.id.clone(), s.clone());
-        Ok(s)
+        {
+            let mut r = b.routes.lock();
+            if r.open.len() < self.cfg.max_sessions {
+                r.open.insert(s.id.clone(), s.clone());
+                return Ok(s);
+            }
+        }
+        b.dispose(&s).await;
+        Err(full())
     }
 
     pub async fn session(&self, id: &str) -> Result<Arc<Session>> {
@@ -150,14 +167,11 @@ impl Engine {
         let b = self.browser.lock().await.take();
         if let Some(b) = b {
             b.warm.lock().clear();
-            let _ = b
-                .cdp
-                .call_with_timeout(None, "Browser.close", json!({}), Duration::from_secs(3))
-                .await;
-            let mut r = b.routes.lock();
-            r.open.clear();
-            r.by_context.clear();
-            r.by_sid.clear();
+            // Nothing in the browser is worth a graceful exit: sessions live in
+            // memory and the profile is scratch.
+            *b.routes.lock() = Routes::default();
+            let process = b.process.lock().take();
+            let _ = tokio::task::spawn_blocking(move || drop(process)).await;
         }
     }
 }
@@ -184,7 +198,8 @@ impl Browser {
         let opts = LaunchOptions {
             executable: cfg.executable.clone(),
             headless: cfg.headless,
-            extra_args: vec![format!("--window-size={w},{h}")],
+            window_size: Some((w, h)),
+            extra_args: vec![],
         };
         // Process creation blocks; keep it off the async workers.
         let (process, cdp, events) =
@@ -192,19 +207,12 @@ impl Browser {
                 .await
                 .map_err(|e| Error::new(Code::Internal, e.to_string()))??;
         let version = cdp.call(None, "Browser.getVersion", json!({})).await?;
-        // Headless and windowed runs must look the same to a site, or a session
-        // moved between the two gets logged out.
-        let user_agent = version["userAgent"]
-            .as_str()
-            .unwrap_or_default()
-            .replace("HeadlessChrome", "Chrome");
         let b = Arc::new(Self {
             cdp: cdp.clone(),
-            user_agent,
             routes: Mutex::default(),
             warm: Mutex::default(),
             warming: tokio::sync::Mutex::new(()),
-            _process: process,
+            process: Mutex::new(Some(process)),
         });
         tokio::spawn(route_events(Arc::downgrade(&b), events));
         cdp.call(
@@ -233,6 +241,24 @@ impl Browser {
                 }
             }
         });
+    }
+
+    /// A ready session from the pool, or a new one. Creation runs in its own task:
+    /// if the caller gives up, the session joins the pool instead of leaking.
+    async fn take_session(self: &Arc<Self>, cfg: &EngineConfig) -> Result<Arc<Session>> {
+        loop {
+            if let Some(s) = self.warm.lock().pop_front() {
+                return Ok(s);
+            }
+            let (this, cfg) = (self.clone(), cfg.clone());
+            tokio::spawn(async move {
+                let s = this.create_session(&cfg).await?;
+                this.warm.lock().push_back(s);
+                Ok::<_, Error>(())
+            })
+            .await
+            .map_err(|e| Error::new(Code::Internal, e.to_string()))??;
+        }
     }
 
     async fn create_session(self: &Arc<Self>, cfg: &EngineConfig) -> Result<Arc<Session>> {
@@ -265,9 +291,8 @@ impl Browser {
             None,
             "Browser.setDownloadBehavior",
             json!({
-                "behavior": "allowAndName",
+                "behavior": "deny",
                 "browserContextId": context,
-                "downloadPath": downloads,
                 "eventsEnabled": true,
             }),
         );
@@ -293,7 +318,6 @@ impl Browser {
             context.clone(),
             egress,
             downloads,
-            self.user_agent.clone(),
             cfg.max_tabs,
         );
         self.routes.lock().by_context.insert(context, s.clone());
@@ -320,7 +344,8 @@ impl Browser {
                 json!({ "browserContextId": s.context_id }),
             )
             .await;
-        // Leaves the directory alone when it holds downloads.
+        s.egress.close();
+        // Leaves the directory alone when it holds files the agent asked for.
         let _ = std::fs::remove_dir(&s.downloads);
     }
 }
@@ -329,6 +354,7 @@ async fn route_events(browser: Weak<Browser>, mut events: mpsc::UnboundedReceive
     while let Some(ev) = events.recv().await {
         let Some(b) = browser.upgrade() else { return };
         route(&b, ev);
+        b.cdp.event_handled();
     }
 }
 
@@ -354,10 +380,7 @@ fn route(b: &Arc<Browser>, ev: Event) {
             match (owner, from, kind) {
                 (Some(s), None, "page") => s.attach_page(sid, info),
                 (Some(s), Some(parent), _) => s.attach_child(parent, sid, info),
-                (Some(_), None, _) => {
-                    b.cdp
-                        .send(Some(&sid), "Runtime.runIfWaitingForDebugger", json!({}));
-                }
+                (Some(s), None, _) => s.attach_worker(sid),
                 (None, _, _) => {
                     // Nothing of ours: the default context, or a closing session.
                     b.cdp
@@ -381,7 +404,14 @@ fn route(b: &Arc<Browser>, ev: Event) {
         }
         ("Browser.downloadWillBegin", None) => {
             let frame = p["frameId"].as_str().unwrap_or_default();
-            if let Some(s) = all_sessions(b).into_iter().find(|s| s.owns_frame(frame)) {
+            // The frame may be gone already (a link opened in a new tab closes it),
+            // so fall back to the only session that is expecting a file.
+            let all = all_sessions(b);
+            let owner = all.iter().find(|s| s.owns_frame(frame)).or_else(|| {
+                let mut wanting = all.iter().filter(|s| s.wants_download());
+                wanting.next().filter(|_| wanting.next().is_none())
+            });
+            if let Some(s) = owner {
                 s.download_started(
                     p["guid"].as_str().unwrap_or_default(),
                     p["suggestedFilename"].as_str().unwrap_or_default(),
@@ -390,11 +420,10 @@ fn route(b: &Arc<Browser>, ev: Event) {
         }
         ("Browser.downloadProgress", None) => {
             let (guid, state) = (str_field(p, "guid"), str_field(p, "state"));
-            if state != "inProgress" {
-                for s in all_sessions(b) {
-                    if s.download_progress(guid, state) {
-                        break;
-                    }
+            let received = p["receivedBytes"].as_f64().unwrap_or(0.0) as u64;
+            for s in all_sessions(b) {
+                if s.download_progress(guid, state, received) {
+                    break;
                 }
             }
         }

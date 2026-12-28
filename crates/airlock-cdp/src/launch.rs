@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tempfile::TempDir;
@@ -20,6 +21,7 @@ pub struct LaunchOptions {
     /// Explicit browser binary; autodetected when `None`.
     pub executable: Option<PathBuf>,
     pub headless: bool,
+    pub window_size: Option<(u32, u32)>,
     pub extra_args: Vec<String>,
 }
 
@@ -48,24 +50,39 @@ impl BrowserProcess {
 
     pub fn kill(&self) {
         let mut child = self.child.lock();
+        // SAFETY: the child leads its own process group and has not been reaped,
+        // so the id cannot have been recycled.
+        #[cfg(unix)]
+        if let Ok(None) = child.try_wait() {
+            unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+        }
         let _ = child.kill();
-        let _ = child.wait();
+        // Windows can take many seconds to finish tearing down a killed browser,
+        // and nothing depends on it.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
 impl Drop for BrowserProcess {
     fn drop(&mut self) {
-        self.kill();
+        // The job first: it takes the renderers and GPU process down together with
+        // the browser, so none of them is left holding files.
         #[cfg(windows)]
         self._job.terminate();
+        self.kill();
         if let Some(dir) = self.profile.take() {
-            // Child processes release file locks slightly after the parent dies.
             let path = dir.keep();
-            for _ in 0..20 {
+            let start = Instant::now();
+            // Windows releases file locks a moment after a process dies. Whatever
+            // is left after that is swept by the next launch.
+            while start.elapsed() < Duration::from_millis(500) {
                 if std::fs::remove_dir_all(&path).is_ok() || !path.exists() {
                     return;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(30));
             }
             tracing::warn!("could not remove scratch profile {}", path.display());
         }
@@ -160,6 +177,7 @@ fn base_args(profile: &Path, headless: bool) -> Vec<String> {
         // The default context is never used. Point it at a dead proxy so nothing
         // can leave through it by accident.
         "--proxy-server=http://127.0.0.1:9",
+        "--proxy-bypass-list=<-loopback>",
         // Back/forward cache and prerendering create documents outside the
         // lifecycle we track, and prerendering issues unrequested traffic.
         "--disable-features=BackForwardCache,Prerender2,SpeculationRulesPrefetchFuture,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication,InterestFeedContentSuggestions",
@@ -173,6 +191,66 @@ fn base_args(profile: &Path, headless: bool) -> Vec<String> {
         args.push("--hide-scrollbars".into());
     }
     args
+}
+
+fn user_agent(major: u32, edge: bool) -> String {
+    let os = if cfg!(windows) {
+        "Windows NT 10.0; Win64; x64"
+    } else if cfg!(target_os = "macos") {
+        "Macintosh; Intel Mac OS X 10_15_7"
+    } else {
+        "X11; Linux x86_64"
+    };
+    let suffix = if edge {
+        format!(" Edg/{major}.0.0.0")
+    } else {
+        String::new()
+    };
+    format!(
+        "Mozilla/5.0 ({os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36{suffix}"
+    )
+}
+
+#[cfg(windows)]
+fn browser_major(exe: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the buffer outlives every pointer into it, and the root block of a
+    // version resource is a VS_FIXEDFILEINFO.
+    unsafe {
+        let len = GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut());
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if GetFileVersionInfoW(path.as_ptr(), 0, len, buf.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let mut info: *mut VS_FIXEDFILEINFO = std::ptr::null_mut();
+        let mut size = 0;
+        let root = [u16::from(b'\\'), 0];
+        let ok = VerQueryValueW(
+            buf.as_ptr().cast(),
+            root.as_ptr(),
+            (&raw mut info).cast(),
+            &mut size,
+        );
+        if ok == 0 || info.is_null() || (size as usize) < size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        Some(info.read_unaligned().dwFileVersionMS >> 16)
+    }
+}
+
+#[cfg(unix)]
+fn browser_major(exe: &Path) -> Option<u32> {
+    let out = Command::new(exe).arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.split_whitespace()
+        .find_map(|w| w.split_once('.')?.0.parse().ok())
 }
 
 const PROFILE_PREFIX: &str = "airlock-profile-";
@@ -231,6 +309,19 @@ pub fn launch(
         .prefix(&format!("{PROFILE_PREFIX}{}-", std::process::id()))
         .tempdir()?;
     let mut args = base_args(profile.path(), opts.headless);
+    if let Some((w, h)) = opts.window_size {
+        args.push(format!("--window-size={w},{h}"));
+    }
+    // Headless Chrome names itself differently. A session that moves between a
+    // headless and a visible browser must keep one identity, or sites log it out.
+    if opts.headless
+        && let Some(major) = browser_major(&exe)
+    {
+        let edge = exe
+            .file_stem()
+            .is_some_and(|s| s.to_string_lossy().contains("edge"));
+        args.push(format!("--user-agent={}", user_agent(major, edge)));
+    }
     args.extend(opts.extra_args.iter().cloned());
 
     let mut cmd = Command::new(exe);
@@ -239,9 +330,12 @@ pub fn launch(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let (child, reader, writer) = spawn_with_pipes(cmd)?;
+    #[cfg_attr(unix, expect(unused_mut))]
+    let (mut child, reader, writer) = spawn_with_pipes(cmd)?;
     #[cfg(windows)]
-    let job = win::Job::assign(&child)?;
+    let job = win::Job::assign(&child).inspect_err(|_| {
+        let _ = child.kill();
+    })?;
 
     let (cdp, events) = Cdp::new(reader, writer);
     Ok((
@@ -299,6 +393,7 @@ fn spawn_with_pipes(mut cmd: Command) -> io::Result<(Child, File, File)> {
     let (child_in, our_out) = io::pipe()?;
     let (our_in, child_out) = io::pipe()?;
     let (r, w) = (child_in.as_raw_fd(), child_out.as_raw_fd());
+    cmd.process_group(0);
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         cmd.pre_exec(move || {

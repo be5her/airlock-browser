@@ -22,6 +22,8 @@ pub(crate) struct NetEntry {
     pub status: u16,
     pub size: u64,
     pub body: Option<Arc<str>>,
+    /// Outline of the body, computed once so that listing stays cheap.
+    pub shape: String,
 }
 
 #[derive(Debug)]
@@ -65,9 +67,12 @@ impl NetLog {
         self.pending.remove(key);
     }
 
-    pub fn push(&mut self, req: PendingRequest, size: u64, body: Option<String>) {
+    pub fn push(&mut self, req: PendingRequest, size: u64, body: Option<(String, String)>) {
         self.next += 1;
-        let body: Option<Arc<str>> = body.map(Into::into);
+        let (body, shape): (Option<Arc<str>>, _) = match body {
+            Some((b, s)) => (Some(b.into()), s),
+            None => (None, "body not kept".into()),
+        };
         self.total += body.as_ref().map_or(0, |b| b.len());
         self.entries.push_back(NetEntry {
             id: self.next,
@@ -77,6 +82,7 @@ impl NetLog {
             status: req.status,
             size,
             body,
+            shape,
         });
         while self.entries.len() > MAX_ENTRIES || self.total > MAX_TOTAL {
             let Some(old) = self.entries.pop_front() else {
@@ -173,7 +179,7 @@ mod tests {
                     json: true,
                 },
                 0,
-                Some("x".repeat(100_000)),
+                Some(("x".repeat(100_000), String::new())),
             );
         }
         assert!(log.total <= MAX_TOTAL);

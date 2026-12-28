@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use crate::egress::Denial;
 use crate::error::{Code, Error, Result};
 use crate::keys::Chord;
-use crate::network::{select, shape};
-use crate::session::{DialogAnswer, FrameRef, Session, strip_query};
+use crate::network::select;
+use crate::redact;
+use crate::session::{DialogAnswer, FrameRef, Session};
 use crate::snapshot::{DEFAULT_MAX_CHARS, clip};
 
 const ACTION_CAP: Duration = Duration::from_secs(5);
@@ -41,7 +42,25 @@ pub struct Step {
     #[serde(default)]
     pub double: bool,
     pub checked: Option<bool>,
-    pub dialog: Option<String>,
+    pub dialog: Option<DialogChoice>,
+    /// Save files this step makes the page offer.
+    #[serde(default)]
+    pub download: bool,
+    /// `navigate`: open a new tab instead of reusing the active one.
+    #[serde(default)]
+    pub new_tab: bool,
+    /// `wait`: until `text` is no longer on the page.
+    #[serde(default)]
+    pub gone: bool,
+    /// `navigate`, `reload`: load images, media and fonts from now on.
+    pub visual: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum DialogChoice {
+    Accept,
+    Dismiss,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq)]
@@ -81,52 +100,58 @@ pub struct ActOutcome {
 
 /// Wraps page-controlled text so it cannot pass for instructions from the user
 /// or from us. The nonce keeps a page from closing the block early.
-fn untrusted(body: &str) -> String {
+pub(crate) fn untrusted(body: &str) -> String {
     let nonce: u32 = rand::random();
     format!("<page untrusted=\"true\" id=\"{nonce:08x}\">\n{body}</page id=\"{nonce:08x}\">\n")
 }
 
 fn page_error(v: &Value, r: &str) -> Option<Error> {
     let code = Code::from_page(v["err"].as_str()?);
-    let name = v["facts"]["name"].as_str().unwrap_or_default();
+    // Role and code are ours; names, labels and options are the page's.
     let role = v["facts"]["role"].as_str().unwrap_or("element");
-    let what = if name.is_empty() {
-        format!("{r} ({role})")
-    } else {
-        format!("{r} ({role} {:?})", clip(name, 60))
-    };
+    let what = format!("{r} ({role})");
+    let mut detail = String::new();
+    if let Some(name) = v["facts"]["name"].as_str().filter(|n| !n.is_empty()) {
+        let _ = write!(detail, "{r} is named {:?}. ", clip(name, 60));
+    }
+    if let Some(by) = v["by"].as_str() {
+        let _ = write!(detail, "It is covered by: {by}. ");
+    }
+    if v["options"].is_array() {
+        let _ = write!(
+            detail,
+            "Its options are: {}",
+            clip(&v["options"].to_string(), 4000)
+        );
+    }
     let e = match code {
         Code::StaleRef => Error::new(code, format!("{r} is no longer on the page"))
             .hint("use refs from the latest page content"),
         Code::ElementDisabled => Error::new(code, format!("{what} is disabled"))
             .hint("something else on the page probably has to be filled in first"),
-        Code::ElementObscured => Error::new(
-            code,
-            format!(
-                "{what} is covered by {}",
-                v["by"].as_str().unwrap_or("another element")
-            ),
-        )
-        .hint("dismiss or close the covering element first"),
+        Code::ElementObscured => Error::new(code, format!("{what} is covered by another element"))
+            .hint("dismiss or close the covering element first"),
         Code::ElementNotVisible => Error::new(code, format!("{what} is not visible")),
-        Code::OptionNotFound => Error::new(
-            code,
-            format!("no such option in {r}; available: {}", v["options"]),
-        ),
+        Code::OptionNotFound => Error::new(code, format!("no such option in {r}")),
         Code::InvalidValue => Error::new(code, format!("{what} rejected the value")).hint(
             "date inputs take YYYY-MM-DD, time HH:MM, month YYYY-MM, week YYYY-Www, color #rrggbb",
         ),
         _ => Error::new(code, format!("{what}: {code}")),
     };
-    Some(e)
+    Some(e.from_page(detail))
 }
 
 /// Only web pages: never `file:`, `chrome:`, `data:` or `javascript:`.
 pub(crate) fn parse_web_url(raw: &str) -> Result<url::Url> {
     let raw = raw.trim();
     let parsed = match url::Url::parse(raw) {
-        Ok(u) if u.cannot_be_a_base() || u.host_str().is_none() && u.scheme() != "file" => {
-            // `localhost:3000/x` parses as scheme "localhost".
+        // `localhost:3000/x` parses as scheme "localhost". What follows the colon
+        // tells a port from a real scheme.
+        Ok(u)
+            if u.cannot_be_a_base()
+                && !matches!(u.scheme(), "javascript" | "data" | "blob" | "about")
+                && u.path().starts_with(|c: char| c.is_ascii_digit()) =>
+        {
             url::Url::parse(&format!("https://{raw}"))
         }
         Err(url::ParseError::RelativeUrlWithoutBase) => url::Url::parse(&format!("https://{raw}")),
@@ -165,14 +190,47 @@ impl Session {
             )
         };
 
-        let mut error = None;
+        // Runs even if the caller cancels us halfway.
+        struct Reset<'a>(&'a Session);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.state.lock();
+                st.dialog = DialogAnswer::Dismiss;
+                st.last_used = std::time::Instant::now();
+                if st.download_quota > 0 {
+                    st.download_quota = 0;
+                    drop(st);
+                    self.0.cdp.send(
+                        None,
+                        "Browser.setDownloadBehavior",
+                        json!({ "behavior": "deny", "browserContextId": self.0.context_id, "eventsEnabled": true }),
+                    );
+                }
+            }
+        }
+        let _reset = Reset(self);
+
+        let mut error: Option<Error> = None;
         let mut done = 0;
         for step in steps {
-            self.state.lock().dialog = match step.dialog.as_deref() {
-                Some("accept") => DialogAnswer::Accept(step.text.clone()),
+            self.state.lock().dialog = match step.dialog {
+                Some(DialogChoice::Accept) => DialogAnswer::Accept(step.text.clone()),
                 _ => DialogAnswer::Dismiss,
             };
-            match self.step(step).await {
+            // Later steps that only fill fields don't need a full settle between them.
+            let quick = steps.get(done + 1).is_some_and(|next| {
+                matches!(step.action.as_str(), "type" | "select")
+                    && !step.submit
+                    && matches!(next.action.as_str(), "type" | "select" | "check")
+            });
+            if step.download {
+                self.allow_downloads(true).await;
+            }
+            let result = self.step(step, quick).await;
+            if step.download {
+                self.finish_downloads().await;
+            }
+            match result {
                 Ok(()) => done += 1,
                 Err(e) => {
                     error = Some(e);
@@ -180,8 +238,6 @@ impl Session {
                 }
             }
         }
-        self.state.lock().dialog = DialogAnswer::Dismiss;
-
         let mut text = match &error {
             None if steps.len() == 1 => "ok\n".to_string(),
             None => format!("ok: {done} steps\n"),
@@ -200,14 +256,16 @@ impl Session {
         };
 
         // Report the page even after a failure: it usually explains the failure.
-        match self.report(&mut seen, before, max_chars).await {
+        match self
+            .report(&mut seen, before, max_chars, error.as_ref())
+            .await
+        {
             Ok(page) => text.push_str(&page),
             Err(e) => {
                 let _ = writeln!(text, "page unavailable: {e}");
                 error.get_or_insert(e);
             }
         }
-        self.state.lock().last_used = std::time::Instant::now();
         Ok(ActOutcome { text, error })
     }
 
@@ -216,39 +274,57 @@ impl Session {
         seen: &mut std::collections::HashMap<u32, crate::snapshot::PageView>,
         before: (u32, Option<(u64, String)>),
         max_chars: Option<usize>,
+        error: Option<&Error>,
     ) -> Result<String> {
         let max = max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(200, 200_000);
         let tab = self.active_tab()?;
         let view = self.read_page(tab).await?;
         let (navs, status) = self.with_tab(tab, |t| (t.navigations, t.status))?;
-        let mut body = String::new();
         let moved = tab != before.0 || before.1.as_ref().is_none_or(|(n, _)| *n != navs);
+        let mut head = String::new();
         if moved {
-            let _ = write!(body, "now on t{tab}");
+            let _ = write!(head, "now on t{tab}");
             if let Some(s) = status {
-                let _ = write!(body, " (HTTP {s})");
+                let _ = write!(head, " (HTTP {s})");
             }
-            body.push('\n');
+            head.push('\n');
         }
-        for n in self.take_notices() {
-            let _ = writeln!(body, "notice: {n}");
+        let mut body = String::new();
+        self.preamble(&view, &mut head, &mut body);
+        if let Some(d) = error
+            .and_then(|e| e.page_detail.as_deref())
+            .filter(|d| !d.is_empty())
+        {
+            let _ = writeln!(body, "about the failed step: {d}");
         }
-        body.push_str(&view.header());
         let diff = (!moved)
             .then(|| seen.get(&tab).and_then(|old| view.diff_from(old, max)))
             .flatten();
         match diff {
             Some(d) => {
-                body.push_str("changes since you last looked:\n");
+                head.push_str("page content below shows only changes since you last looked\n");
                 body.push_str(&d);
             }
             None => {
-                body.push('\n');
                 body.push_str(&view.full(0, max));
             }
         }
         seen.insert(tab, view);
-        Ok(untrusted(&body))
+        Ok(head + &untrusted(&body))
+    }
+
+    /// Everything that precedes page content. What we know goes to `head`; what
+    /// the page said goes to `body`.
+    fn preamble(&self, view: &crate::snapshot::PageView, head: &mut String, body: &mut String) {
+        for n in self.take_notices() {
+            let _ = writeln!(head, "notice: {}", n.text);
+            if let Some(p) = n.page {
+                let _ = writeln!(body, "{p}");
+            }
+        }
+        head.push_str(&self.tab_line());
+        head.push_str(&view.header());
+        let _ = writeln!(body, "title: {}", view.title);
     }
 
     pub async fn observe(self: &Arc<Self>, o: &ObserveOptions) -> Result<Observation> {
@@ -256,7 +332,10 @@ impl Session {
         let mut seen = self.op.lock().await;
         let tab = self.active_tab()?;
         match o.mode {
-            ObserveMode::Network => self.observe_network(o, max).map(Observation::Text),
+            ObserveMode::Network => {
+                self.bodies_ready().await;
+                self.observe_network(o, max).map(Observation::Text)
+            }
             ObserveMode::Screenshot => {
                 let sid = self.tab_sid(tab)?;
                 let r = self
@@ -274,22 +353,18 @@ impl Session {
             }
             ObserveMode::Page | ObserveMode::Diff => {
                 let view = self.read_page(tab).await?;
-                let mut body = String::new();
-                for n in self.take_notices() {
-                    let _ = writeln!(body, "notice: {n}");
-                }
-                body.push_str(&view.header());
+                let (mut head, mut body) = (String::new(), String::new());
+                self.preamble(&view, &mut head, &mut body);
                 let diff = (o.mode == ObserveMode::Diff)
                     .then(|| seen.get(&tab).and_then(|old| view.diff_from(old, max)))
                     .flatten();
-                body.push('\n');
                 body.push_str(&match (&o.find, diff) {
-                    (Some(q), _) => view.find(q, max),
+                    (Some(q), _) => view.find(q, o.offset, max),
                     (None, Some(d)) => d,
                     (None, None) => view.full(o.offset, max),
                 });
                 seen.insert(tab, view);
-                Ok(Observation::Text(untrusted(&body)))
+                Ok(Observation::Text(head + &untrusted(&body)))
             }
         }
     }
@@ -298,34 +373,42 @@ impl Session {
         let st = self.state.lock();
         let Some(id) = o.id else {
             let find = o.find.as_deref().unwrap_or_default().to_lowercase();
-            let mut out = String::new();
-            for e in st
+            let mut lines: Vec<String> = st
                 .net
                 .list()
                 .rev()
                 .filter(|e| e.url.to_lowercase().contains(&find))
-                .take(40)
-            {
-                let what = match &e.body {
-                    Some(b) => serde_json::from_str::<Value>(b)
-                        .map(|v| shape(&v))
-                        .unwrap_or_else(|_| "not valid JSON".into()),
-                    None => "body not kept".into(),
-                };
-                let _ = writeln!(
-                    out,
-                    "id={} t{} {} {} {} ({} bytes) {}",
-                    e.id,
-                    e.tab,
-                    e.method,
-                    e.status,
-                    strip_query(&e.url),
-                    e.size,
-                    clip(&what, 300)
-                );
+                .map(|e| {
+                    format!(
+                        "id={} t{} {} {} {} ({} bytes) {}",
+                        e.id,
+                        e.tab,
+                        e.method,
+                        e.status,
+                        clip(&redact::url(&e.url), 200),
+                        e.size,
+                        clip(&e.shape, 300)
+                    )
+                })
+                .skip(o.offset)
+                .collect();
+            if lines.is_empty() {
+                return Ok("no matching JSON responses captured\n".into());
             }
-            if out.is_empty() {
-                return Ok("no JSON responses captured yet\n".into());
+            let mut out = String::new();
+            let total = lines.len();
+            for (i, l) in lines.drain(..).enumerate() {
+                if out.len() + l.len() > max && i > 0 {
+                    let _ = writeln!(
+                        out,
+                        "(… {} more; continue with offset={})",
+                        total - i,
+                        o.offset + i
+                    );
+                    break;
+                }
+                out.push_str(&l);
+                out.push('\n');
             }
             return Ok(untrusted(&out));
         };
@@ -338,8 +421,9 @@ impl Session {
             .clone()
             .ok_or_else(|| Error::bad("that response was too large to keep"))?;
         drop(st);
-        let v: Value = serde_json::from_str(&body)
+        let mut v: Value = serde_json::from_str(&body)
             .map_err(|_| Error::bad("that response is not valid JSON"))?;
+        redact::json(&mut v);
         let v = match o.path.as_deref() {
             Some(p) => select(&v, p).ok_or_else(|| Error::bad(format!("nothing at path {p:?}")))?,
             None => v,
@@ -359,16 +443,19 @@ impl Session {
         Ok(untrusted(&format!("{chunk}{tail}")))
     }
 
-    async fn step(self: &Arc<Self>, s: &Step) -> Result<()> {
+    async fn step(self: &Arc<Self>, s: &Step, quick: bool) -> Result<()> {
         // Navigation is how one recovers from a crashed or missing tab.
         if s.action == "navigate" {
             return self.navigate(s).await;
         }
         let tab = self.active_tab()?;
+        // The frame that was acted on is the one whose reaction matters.
+        let mut acted: Option<String> = None;
         match s.action.as_str() {
             "click" => {
                 let r = self.need_ref(tab, s).await?;
                 self.click(tab, s, &r).await?;
+                acted = Some(r.frame);
             }
             "hover" => {
                 let r = self.need_ref(tab, s).await?;
@@ -378,6 +465,7 @@ impl Session {
             "type" => {
                 let r = self.need_ref(tab, s).await?;
                 self.type_text(tab, s, &r).await?;
+                acted = Some(r.frame);
             }
             "select" => {
                 let r = self.need_ref(tab, s).await?;
@@ -393,14 +481,18 @@ impl Session {
                     &format!("selectOption({}, {})", r.n, json!(wanted)),
                 )
                 .await?;
+                acted = Some(r.frame);
             }
             "check" => {
                 let r = self.need_ref(tab, s).await?;
                 let want = s.checked.unwrap_or(true);
                 let call = format!("checkedState({})", r.n);
-                if self.on_element(tab, s, &r, &call).await?["checked"] != want {
+                if self.on_element(tab, s, &r, &call).await?["checked"] == want {
+                    return Ok(());
+                }
+                {
                     self.click(tab, s, &r).await?;
-                    self.settle(tab, ACTION_CAP).await;
+                    self.settle(tab, Some(&r.frame), ACTION_CAP).await;
                     if let Ok(v) = self.on_element(tab, s, &r, &call).await
                         && v["checked"] != want
                     {
@@ -439,6 +531,9 @@ impl Session {
                     return Err(Error::bad("direction must be up, down, top, bottom or to"));
                 }
                 let pages = s.pages.unwrap_or(1.0).clamp(0.1, 20.0);
+                if dir == "to" && s.target.is_none() {
+                    return Err(Error::bad("scroll to needs ref"));
+                }
                 let (frame, n) = match &s.target {
                     Some(_) => {
                         let r = self.need_ref(tab, s).await?;
@@ -478,6 +573,7 @@ impl Session {
                 let Some(entry) = entry.filter(|e| e["url"] != "about:blank") else {
                     return Err(Error::bad(format!("no page to go {} to", s.action)));
                 };
+                self.expect_navigation(tab)?;
                 self.cdp
                     .call(
                         Some(&sid),
@@ -485,14 +581,15 @@ impl Session {
                         json!({ "entryId": entry["id"] }),
                     )
                     .await?;
-                self.settle(tab, NAV_CAP).await;
+                self.wait_for_page(tab).await;
                 return Ok(());
             }
             "reload" => {
                 let sid = self.tab_sid(tab)?;
-                self.mark_loading(tab)?;
+                self.set_visual(s.visual);
+                self.expect_navigation(tab)?;
                 self.cdp.call(Some(&sid), "Page.reload", json!({})).await?;
-                self.settle(tab, NAV_CAP).await;
+                self.wait_for_page(tab).await;
                 return Ok(());
             }
             "wait" => return self.wait(tab, s).await,
@@ -526,30 +623,65 @@ impl Session {
                 ));
             }
         }
-        self.after_action(tab).await;
+        if quick {
+            self.settle_briefly(tab, acted.as_deref(), ACTION_CAP).await;
+        } else {
+            self.after_action(tab, acted.as_deref()).await;
+        }
         Ok(())
     }
 
     /// Settles the tab that was acted on, then any tab it opened.
-    async fn after_action(&self, tab: u32) {
-        let settled = self.settle(tab, ACTION_CAP).await;
+    async fn after_action(&self, tab: u32, frame: Option<&str>) {
+        let settled = self.settle(tab, frame, ACTION_CAP).await;
         // A navigation deserves more patience than an in-page update.
         let navigating = self.with_tab(tab, |t| !t.dom_ready).unwrap_or(false);
-        if settled.timed_out && navigating && self.settle(tab, NAV_CAP).await.timed_out {
-            self.notice("the page is still loading");
+        if settled.timed_out && navigating {
+            self.wait_for_page(tab).await;
         }
         let active = self.state.lock().active;
         if active != tab && active != 0 {
-            self.settle(active, NAV_CAP).await;
+            self.wait_for_page(active).await;
         }
     }
 
-    fn mark_loading(&self, tab: u32) -> Result<()> {
-        self.with_tab(tab, |t| {
-            t.loading = true;
-            t.dom_ready = false;
-            t.status = None;
-        })
+    async fn wait_for_page(&self, tab: u32) {
+        if self.settle(tab, None, NAV_CAP).await.timed_out {
+            self.notice("the page is still loading");
+        }
+    }
+
+    /// Gives a download that was asked for time to start and finish.
+    async fn finish_downloads(&self) {
+        for i in 0..1200 {
+            let started = self.state.lock().download_quota < crate::session::MAX_DOWNLOADS;
+            if !self.downloading() && (started || i > 20) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if self.downloading() {
+            self.notice("a download is still running; it will be reported when it finishes");
+        }
+        self.state.lock().download_quota = 0;
+        // Denying now would cancel a file that is still arriving.
+        if !self.downloading() {
+            self.allow_downloads(false).await;
+        }
+    }
+
+    fn set_visual(&self, visual: Option<bool>) {
+        let sids: Vec<_> = {
+            let mut st = self.state.lock();
+            match visual {
+                Some(v) if v != st.visual => st.visual = v,
+                _ => return,
+            }
+            st.tabs.values().map(|t| t.sid.clone()).collect()
+        };
+        for sid in sids {
+            self.apply_resource_rules(&sid);
+        }
     }
 
     async fn navigate(self: &Arc<Self>, s: &Step) -> Result<()> {
@@ -558,7 +690,9 @@ impl Session {
                 .as_deref()
                 .ok_or_else(|| Error::bad("navigate needs url"))?,
         )?;
+        self.set_visual(s.visual);
         let tab = match self.active_tab() {
+            Ok(_) if s.new_tab => self.new_tab().await?,
             Ok(t) => t,
             Err(e) if matches!(e.code, Code::TabNotFound | Code::PageCrashed) => {
                 self.new_tab().await?
@@ -570,7 +704,8 @@ impl Session {
 
     async fn navigate_tab(&self, tab: u32, url: &url::Url) -> Result<()> {
         let sid = self.tab_sid(tab)?;
-        self.with_tab(tab, |t| t.status = None)?;
+        let mark = self.egress.denial_mark();
+        self.expect_navigation(tab)?;
         let r = self
             .cdp
             .call(
@@ -578,23 +713,35 @@ impl Session {
                 "Page.navigate",
                 json!({ "url": url.as_str(), "transitionType": "typed" }),
             )
-            .await?;
+            .await;
+        if r.is_err() || r.as_ref().is_ok_and(|r| r["loaderId"].is_null()) {
+            // Failed, or moved within the same document: nothing will load.
+            self.navigation_over(tab);
+        }
+        let r = r?;
         if let Some(err) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
-            if r["isDownload"] == true || err == "net::ERR_ABORTED" {
-                // The server answered with a file or an empty response.
-                tokio::time::sleep(Duration::from_millis(150)).await;
+            self.navigation_over(tab);
+            if r["isDownload"] == true {
                 return Ok(());
             }
-            return Err(self.navigation_error(url.as_str(), err));
+            if err == "net::ERR_ABORTED" {
+                // Downloads and 204 responses end this way. Say so either way.
+                self.notice("the address did not open a page: it returned a file or nothing");
+                return Ok(());
+            }
+            return Err(self.navigation_error(url.as_str(), err, mark));
         }
-        if self.settle(tab, NAV_CAP).await.timed_out {
-            self.notice("the page is still loading");
-        }
+        self.wait_for_page(tab).await;
         Ok(())
     }
 
-    fn navigation_error(&self, url: &str, err: &str) -> Error {
-        if let Some((host, why)) = self.blocked_reason(url) {
+    fn navigation_error(&self, url: &str, err: &str, mark: u64) -> Error {
+        // The refused host may be one the site redirected to.
+        let refused = self
+            .egress
+            .denied_since(mark)
+            .or_else(|| self.blocked_reason(url));
+        if let Some((host, why)) = refused {
             let e = Error::new(
                 Code::OriginBlocked,
                 format!("{host} is blocked: {}", why.reason()),
@@ -608,7 +755,7 @@ impl Session {
         }
         let e = Error::new(
             Code::NavigationFailed,
-            format!("{}: {err}", strip_query(url)),
+            format!("{}: {err}", redact::url(url)),
         );
         match err {
             "net::ERR_TUNNEL_CONNECTION_FAILED" | "net::ERR_NAME_NOT_RESOLVED" => {
@@ -639,7 +786,7 @@ impl Session {
     async fn locate(&self, tab: u32, s: &Step, r: &FrameRef) -> Result<(f64, f64)> {
         let main = self.with_tab(tab, |t| t.main_frame.clone())?;
         if r.frame != main {
-            self.scroll_frame_into_view(tab, &r.frame).await?;
+            self.reveal_frame(tab, &r.frame).await?;
         }
         let v = self
             .on_element(tab, s, r, &format!("point({})", r.n))
@@ -653,28 +800,6 @@ impl Session {
         let (dx, dy) = self.frame_offset(tab, &r.frame).await?;
         let c = |k: &str| v[k].as_f64().unwrap_or(0.0);
         Ok((c("x") + dx, c("y") + dy))
-    }
-
-    async fn scroll_frame_into_view(&self, tab: u32, frame: &str) -> Result<()> {
-        let parent = self.with_tab(tab, |t| {
-            let p = t.frames.get(frame)?.parent.clone()?;
-            Some(t.frames.get(&p)?.sid.clone())
-        })?;
-        if let Some(sid) = parent {
-            let o = self
-                .cdp
-                .call(Some(&sid), "DOM.getFrameOwner", json!({ "frameId": frame }))
-                .await?;
-            let _ = self
-                .cdp
-                .call(
-                    Some(&sid),
-                    "DOM.scrollIntoViewIfNeeded",
-                    json!({ "backendNodeId": o["backendNodeId"] }),
-                )
-                .await;
-        }
-        Ok(())
     }
 
     async fn mouse(&self, tab: u32, kind: &str, x: f64, y: f64, clicks: u32) -> Result<()> {
@@ -731,6 +856,9 @@ impl Session {
                 self.press(&r.sid, &Chord::parse("Delete")?).await?;
             }
         } else {
+            if s.append && f["needsEnd"] == true {
+                self.press(&r.sid, &Chord::parse("End")?).await?;
+            }
             self.cdp
                 .call(Some(&r.sid), "Input.insertText", json!({ "text": text }))
                 .await?;
@@ -741,6 +869,8 @@ impl Session {
                 for c in text.chars() {
                     let key = match c {
                         '\n' => Chord::parse("Enter")?,
+                        ' ' => Chord::parse("Space")?,
+                        '\t' | '\r' => continue,
                         c => Chord::parse(&c.to_string())?,
                     };
                     self.press(&r.sid, &key).await?;
@@ -779,7 +909,7 @@ impl Session {
         let Some(text) = &s.text else {
             let ms = s.ms.unwrap_or(1000);
             tokio::time::sleep(Duration::from_millis(ms).min(MAX_WAIT)).await;
-            self.settle(tab, ACTION_CAP).await;
+            self.settle(tab, None, ACTION_CAP).await;
             return Ok(());
         };
         let limit = Duration::from_millis(s.ms.unwrap_or(10_000)).min(MAX_WAIT);
@@ -787,20 +917,25 @@ impl Session {
         let call = format!("hasText({})", json!(text));
         loop {
             let frames: Vec<String> = self.with_tab(tab, |t| t.frames.keys().cloned().collect())?;
+            let mut found = false;
             for f in frames {
-                if let Ok(Ok(v)) =
-                    tokio::time::timeout(Duration::from_secs(2), self.page_call(tab, &f, &call))
-                        .await
-                    && v == true
-                {
-                    self.settle(tab, ACTION_CAP).await;
-                    return Ok(());
+                let ask = self.page_call(tab, &f, &call);
+                if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(2), ask).await {
+                    found |= v == true;
                 }
+            }
+            if found != s.gone {
+                self.settle(tab, None, ACTION_CAP).await;
+                return Ok(());
             }
             if start.elapsed() > limit {
                 return Err(Error::new(
                     Code::Timeout,
-                    format!("{text:?} did not appear within {} ms", limit.as_millis()),
+                    format!(
+                        "{text:?} did not {} within {} ms",
+                        if s.gone { "disappear" } else { "appear" },
+                        limit.as_millis()
+                    ),
                 ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -815,7 +950,7 @@ impl Session {
         }
         for (id, t) in &st.tabs {
             let mark = if *id == st.active { "*" } else { "" };
-            let _ = write!(s, "\n  t{id}{mark} {}", strip_query(&t.url));
+            let _ = write!(s, "\n  t{id}{mark} {}", redact::url(&t.url));
         }
         s
     }
@@ -846,6 +981,8 @@ mod tests {
         for bad in [
             "file:///c:/windows/win.ini",
             "javascript:alert(1)",
+            "javascript:80",
+            "about:blank",
             "data:text/html,hi",
             "chrome://settings",
             "view-source:https://a.b",

@@ -4,6 +4,20 @@
 (docOrdinal) => {
   if (globalThis.__airlock) return globalThis.__airlock.doc;
 
+  // Named form controls shadow a form's own properties (<input name=action>), in
+  // this world too. Forms are therefore only touched through prototype methods.
+  const getter = (proto, key) => {
+    const g = Object.getOwnPropertyDescriptor(proto, key).get;
+    return (o) => g.call(o);
+  };
+  const childNodesOf = getter(Node.prototype, 'childNodes');
+  const parentNodeOf = getter(Node.prototype, 'parentNode');
+  const isConnectedOf = getter(Node.prototype, 'isConnected');
+  const elementsOf = getter(HTMLFormElement.prototype, 'elements');
+  const attr = (el, name) => Element.prototype.getAttribute.call(el, name);
+  const rectOf = (el) => Element.prototype.getBoundingClientRect.call(el);
+  const isForm = (n) => n instanceof HTMLFormElement;
+
   const ids = new WeakMap();
   const els = new Map();
   let next = 1;
@@ -16,18 +30,32 @@
     }
     return n;
   };
+  // Forget elements the page has discarded, once there are enough to matter.
+  let sweepAt = 5000;
+  const sweep = () => {
+    if (els.size < sweepAt) return;
+    for (const [n, w] of els) if (!w.deref()?.isConnected) els.delete(n);
+    sweepAt = Math.max(5000, els.size * 2);
+  };
   const resolve = (n) => {
     const el = els.get(n)?.deref();
-    return el && el.isConnected ? el : null;
+    return el && isConnectedOf(el) ? el : null;
   };
 
-  let lastMutation = performance.now();
+  // "Show password" toggles flip the type to text; remember what was a password.
+  // The watcher started before the page's first script did.
+  const seenPassword = globalThis.__airlockPasswords || new WeakSet();
+  const notePasswords = (root) => { for (const el of root.querySelectorAll('input[type=password]')) seenPassword.add(el); };
+  notePasswords(document);
+
+  let lastMutation = document.readyState === 'loading' ? performance.now() : -1e9;
   new MutationObserver(() => { lastMutation = performance.now(); })
     .observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
 
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META', 'HEAD', 'TITLE', 'BR', 'WBR', 'SOURCE', 'TRACK', 'PARAM', 'DATALIST', 'OBJECT', 'EMBED']);
   const ROLES = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'slider', 'spinbutton', 'treeitem', 'gridcell']);
   const LANDMARK = { NAV: 'navigation', MAIN: 'main', ASIDE: 'complementary', DIALOG: 'dialog', FORM: 'form' };
+  const INTERACTIVE = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[onclick],iframe,' + [...ROLES].map((r) => `[role=${r}]`).join();
   const LANDMARK_ROLES = new Set(['navigation', 'main', 'complementary', 'dialog', 'alertdialog', 'form', 'search', 'alert', 'status']);
 
   // Page text must stay on one line and must not be able to imitate an element
@@ -36,21 +64,21 @@
     .replace(/\[(?=\s*\d*(e\d*)?\s*$|\s*\d+e\d)/g, '\uff3b');
   // Nor may a whole line imitate our structural markers.
   const MARKERS = { '=': '\uff1d', '-': '\u2013', '#': '\uff03', '(': '\uff08', '<': '\uff1c' };
-  const defang = (t) => t.replace(/^(?:==|---|#|\(iframe|<\/?page)/, (m) => MARKERS[m[0]] + m.slice(1));
+  const defang = (t) => t.replace(/^(?:==|---|#|\(iframe|<\/?page)/i, (m) => MARKERS[m[0]] + m.slice(1));
   const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '\u2026' : s);
   const quote = (s, n = 100) => JSON.stringify(clip(clean(s).trim(), n));
 
-  const SECRET_AC = /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)(\s|$)/;
-  const SECRET_NAME = /passw|passcode|\bpin\b|otp|cvv|cvc|secret|card.?number|security.?code|api.?key|token|\bssn\b/i;
+  const SECRET_AC = /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)(\s|$)/i;
+  const SECRET_NAME = /passw|passcode|passphrase|\bpin\b|\botp\b|one.?time|verification.?code|cvv|cvc|secret|card.?number|security.?code|api.?key|token|\bssn\b/i;
   const isSecret = (el) => {
-    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
-    if (el.type === 'password') return true;
-    if (seenPassword.has(el)) return true;
+    const tag = el.tagName;
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
+    if (el.type === 'password' || seenPassword.has(el)) return true;
     if (SECRET_AC.test(el.autocomplete || '')) return true;
-    return SECRET_NAME.test(`${el.name} ${el.id} ${el.getAttribute('aria-label') || ''} ${el.placeholder || ''}`);
+    const mask = getComputedStyle(el).webkitTextSecurity;
+    if (mask && mask !== 'none') return true;
+    return SECRET_NAME.test(`${el.name} ${el.id} ${el.placeholder || ''} ${nameOf(el)}`);
   };
-  // "Show password" toggles flip type to text; remember what was a password.
-  const seenPassword = new WeakSet();
 
   const labelText = (el) => {
     let out = '';
@@ -65,10 +93,11 @@
       if (n.tagName === 'svg' || n.tagName === 'SVG') { out += ' ' + (n.querySelector('title')?.textContent || '') + ' '; return; }
       if (n.tagName === 'INPUT') { if (/^(button|submit|reset)$/.test(n.type)) out += ' ' + n.value + ' '; return; }
       if (n.checkVisibility && !n.checkVisibility()) return;
-      for (const c of (n.shadowRoot || n).childNodes) visit(c);
+      const slotted = n.tagName === 'SLOT' ? n.assignedNodes() : [];
+      for (const c of slotted.length ? slotted : childNodesOf(n.shadowRoot || n)) visit(c);
       out += ' ';
     };
-    for (const c of (el.shadowRoot || el).childNodes) visit(c);
+    for (const c of childNodesOf(el.shadowRoot || el)) visit(c);
     return clean(out).trim();
   };
 
@@ -129,7 +158,7 @@
       const u = new URL(href, document.baseURI);
       if (u.protocol === 'javascript:') return '';
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return u.protocol;
-      const p = u.pathname + (u.search ? '?\u2026' : '') + (u.hash && u.hash.length > 1 ? clip(u.hash, 24) : '');
+      const p = u.pathname.replace(/[[\]\s]/g, encodeURIComponent) + (u.search ? '?\u2026' : '') + (u.hash && u.hash.length > 1 ? clip(u.hash.split(/[=&?[\]\s]/)[0], 24) : '');
       return clip(u.origin === location.origin ? p : u.host + p, 90);
     } catch { return ''; }
   };
@@ -177,7 +206,33 @@
 
   const NODE_BUDGET = 60000;
 
+  const deepActive = () => {
+    let a = document.activeElement;
+    while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+    return a && a !== document.body && a !== document.documentElement ? a : null;
+  };
+
+  const SAFE_CLIP = /^(none|auto|)$/;
+  // Styles that hide content from people but not from a DOM walk: a favourite
+  // spot for injected instructions.
+  const concealed = (el, cs, native) => {
+    if (native) return false;
+    if (parseFloat(cs.opacity) < 0.05) return true;
+    if (parseFloat(cs.fontSize) < 1 && !el.childElementCount) return true;
+    if (cs.clipPath.startsWith('inset(') && /inset\((100|[5-9]\d)%/.test(cs.clipPath)) return true;
+    if (cs.transform !== 'none' && /^matrix\(0, 0, 0, 0,/.test(cs.transform)) return true;
+    const positioned = cs.position === 'absolute' || cs.position === 'fixed';
+    const clips = cs.overflowX !== 'visible' || cs.overflowY !== 'visible' || !SAFE_CLIP.test(cs.clip);
+    if (!positioned && !clips) return false;
+    const r = rectOf(el);
+    if (clips && r.width <= 1 && r.height <= 1) return true;
+    if (clips && (r.width < 1 || r.height < 1) && cs.display !== 'inline') return true;
+    return positioned && (r.right + scrollX < -200 || r.bottom + scrollY < -200 || r.left + scrollX > innerWidth * 4);
+  };
+
   const snap = () => {
+    sweep();
+    const active = deepActive();
     const lines = [];
     let buf = '';
     let budget = NODE_BUDGET;
@@ -196,12 +251,22 @@
         const a = el.assignedNodes();
         if (a.length) { for (const c of a) walk(c, st); return; }
       }
-      for (const c of el.childNodes) walk(c, st);
+      for (const c of childNodesOf(el)) walk(c, st);
     };
 
     // st: { vis: text here is visible, ptr: an ancestor already is a pointer target }
     const walk = (node, st) => {
       if (budget-- <= 0) { truncated = true; return; }
+      if (isForm(node)) {
+        const cs = getComputedStyle(node);
+        if (cs.display === 'none' || concealed(node, cs, false)) return;
+        flush();
+        const name = attr(node, 'aria-label');
+        lines.push(`== form${name ? ' ' + quote(name, 60) : ''} ==`);
+        for (const c of childNodesOf(node)) walk(c, { vis: cs.visibility === 'visible', ptr: st.ptr });
+        flush();
+        return;
+      }
       if (node.nodeType === 3) {
         if (st.vis && node.data.trim()) buf += clean(node.data);
         else if (buf && !buf.endsWith(' ')) buf += ' ';
@@ -217,16 +282,11 @@
 
       let role = roleOf(el);
       const native = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
-      if (cs.opacity === '0' && !native) return;
-      if (!role && !st.ptr && cs.cursor === 'pointer' && vis) role = 'clickable';
-      if (!role && (el.hasAttribute('onclick') || el.tabIndex >= 0) && vis && tag !== 'IFRAME' && el !== document.body && el !== document.documentElement) {
-        role = el.hasAttribute('onclick') ? 'clickable' : '';
-      }
-      if (cs.position === 'absolute' || cs.position === 'fixed') {
-        // Visually hidden or parked off-screen: a favourite spot for injected text.
-        const r = el.getBoundingClientRect();
-        if (!native && ((r.width <= 1 && r.height <= 1 && cs.overflow !== 'visible') ||
-            r.right + scrollX < -200 || r.bottom + scrollY < -200)) return;
+      if (concealed(el, cs, native)) return;
+      if (!role && vis && tag !== 'IFRAME' && el !== document.body && el !== document.documentElement) {
+        if (!st.ptr && cs.cursor === 'pointer' || el.hasAttribute('onclick')) role = 'clickable';
+        // Focusable on purpose and holding nothing else to click: a custom control.
+        else if (el.getAttribute('tabindex') === '0' && !el.querySelector(INTERACTIVE)) role = 'clickable';
       }
 
       const display = cs.display;
@@ -242,23 +302,21 @@
         lines.push(`== ${lm}${n ? ' ' + quote(n, 60) : ''} ==`);
       } else if (block) flush();
 
-      if (el === document.activeElement && el !== document.body) focused = el;
+      if (el === active) focused = el;
 
       if (role && vis) {
         const name = nameOf(el);
         const r = el.getBoundingClientRect();
         const sized = r.width > 0 && r.height > 0;
-        const leaf = native || role === 'textbox' ||
-          !el.querySelector('a[href],button,input,select,textarea,[role=button],[role=link],[role=checkbox],[contenteditable=true]');
+        // Collapse a control into one token only when that loses nothing.
+        const leaf = native || role === 'textbox' || (name.length <= 100 && !el.querySelector(INTERACTIVE) &&
+          !(el.shadowRoot || el).querySelector('h1,h2,h3,h4,p,li,table'));
         if (sized || native || tag === 'A') {
-          if (leaf) {
-            if (name || native || role !== 'clickable') buf += ' ' + token(el, role, name) + ' ';
-            else walkChildren(el, { vis, ptr: true });
-          } else {
-            // A container that is itself clickable and holds other controls.
-            buf += ' ' + token(el, role, '') + ' ';
+          if (!leaf) {
+            buf += ' ' + token(el, role, el.getAttribute('aria-label') || '') + ' ';
             walkChildren(el, { vis, ptr: true });
-          }
+          } else if (name || role !== 'clickable') buf += ' ' + token(el, role, name) + ' ';
+          else walkChildren(el, { vis, ptr: true });
         } else walkChildren(el, { vis, ptr: true });
       } else if (tag === 'IMG') {
         if (el.alt && vis) buf += ` (img ${quote(el.alt, 80)}) `;
@@ -293,6 +351,8 @@
     };
   };
 
+  const seen = (el) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+
   const tick = () => new Promise((r) => { let d = false; const f = () => { if (!d) { d = true; r(); } }; requestAnimationFrame(f); setTimeout(f, 40); });
 
   const describe = (el) => {
@@ -310,30 +370,38 @@
     return el;
   };
   const composedContains = (a, b) => {
-    for (let n = b; n; n = n.parentNode || n.host || null) if (n === a) return true;
+    for (let n = b; n; n = parentNodeOf(n) || n.host || null) if (n === a) return true;
     return false;
   };
 
   // What the policy layer needs to know about an element before touching it.
   const facts = (el) => {
-    const form = el.form || el.closest('form');
-    const role = roleOf(el) || el.tagName.toLowerCase();
+    const f = el.form instanceof HTMLFormElement ? el.form : el.closest('form');
+    const form = isForm(f) ? f : null;
     const submits = !!form && ((el.tagName === 'BUTTON' && el.type === 'submit') || (el.tagName === 'INPUT' && /^(submit|image)$/.test(el.type)));
+    let target = null;
+    if (form) {
+      const own = (k) => (submits ? attr(el, 'form' + k) : null) || attr(form, k);
+      let action = document.URL;
+      try { action = new URL(own('action') || document.URL, document.baseURI).href; } catch { /* unparsable: submits nowhere */ }
+      const controls = [...elementsOf(form)].filter((c) => c.tagName === 'INPUT');
+      target = {
+        action,
+        method: (own('method') || 'get').toLowerCase(),
+        hasPassword: controls.some((c) => c.type === 'password' || seenPassword.has(c)),
+        hasPayment: controls.some((c) => /\bcc-/.test(attr(c, 'autocomplete') || '')),
+      };
+    }
     return {
-      role,
+      role: roleOf(el) || el.tagName.toLowerCase(),
       name: clip(clean(nameOf(el)).trim(), 200),
       tag: el.tagName.toLowerCase(),
-      type: el.type || '',
+      type: typeof el.type === 'string' ? el.type : '',
       secret: isSecret(el),
       disabled: isDisabled(el),
       submits,
       href: el.closest('a[href]')?.href || null,
-      form: form ? {
-        action: form.action && typeof form.action === 'string' ? form.action : location.href,
-        method: (form.getAttribute('method') || 'get').toLowerCase(),
-        hasPassword: !!form.querySelector('input[type=password]'),
-        hasPayment: !!form.querySelector('[autocomplete*="cc-"]'),
-      } : null,
+      form: target,
     };
   };
 
@@ -347,7 +415,7 @@
     if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) {
       const r = el.getBoundingClientRect();
       const cs = getComputedStyle(el);
-      if ((r.width < 2 || r.height < 2 || cs.opacity === '0' || cs.visibility !== 'visible') && el.labels?.length) target = el.labels[0];
+      if ((r.width < 2 || r.height < 2 || parseFloat(cs.opacity) < 0.05 || cs.visibility !== 'visible') && el.labels?.length) target = el.labels[0];
     }
     target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     let r;
@@ -372,6 +440,8 @@
       const hit = deepHit(x, y);
       if (!hit) continue;
       if (composedContains(target, hit) || composedContains(el, hit)) return { x, y, facts: f };
+      // Clicking anywhere on its label works a control just as well.
+      if ([...(el.labels || [])].some((l) => composedContains(l, hit))) return { x, y, facts: f };
       obscured = obscured || hit;
     }
     if (!sawViewport) return { err: 'ELEMENT_NOT_VISIBLE', facts: f };
@@ -393,6 +463,7 @@
     if (!editable) return { err: 'NOT_EDITABLE', facts: f };
     el.scrollIntoView({ block: 'center', behavior: 'instant' });
     el.focus();
+    let needsEnd = false;
     const direct = input && /^(date|time|datetime-local|month|week|color|range)$/.test(el.type);
     if (!direct) {
       if (el.isContentEditable) {
@@ -403,9 +474,12 @@
         s.removeAllRanges();
         s.addRange(range);
       } else if (clear) el.select();
-      else { try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* email/number inputs */ } }
+      else {
+        // Email and number inputs have no selection API; the caller presses End.
+        try { el.setSelectionRange(el.value.length, el.value.length); } catch { needsEnd = true; }
+      }
     }
-    return { ok: true, direct, facts: f, empty: el.isContentEditable ? !el.textContent : !el.value };
+    return { ok: true, direct, needsEnd, facts: f, empty: el.isContentEditable ? !el.textContent : !el.value };
   };
 
   const focusOnly = (n) => {
@@ -419,8 +493,13 @@
   const setValue = (n, v) => {
     const el = resolve(n);
     if (!el) return { err: 'STALE_REF' };
+    const old = el.value;
     el.value = v;
-    if (el.value !== v && el.type !== 'range') return { err: 'INVALID_VALUE', hint: `${el.type} input rejected the value` };
+    // Browsers normalise (#FF0000 becomes #ff0000); an outright reject leaves the
+    // field empty, or a colour input black.
+    const refused = el.type === 'color' ? el.value.toLowerCase() !== v.toLowerCase() : v !== '' && !el.value;
+    if (refused) el.value = old;
+    if (refused) return { err: 'INVALID_VALUE', hint: `${el.type} input rejected the value` };
     fire(el, 'input');
     fire(el, 'change');
     return { ok: true };
@@ -498,17 +577,19 @@
 
   const hasText = (t) => {
     const want = clean(t).trim().toLowerCase();
-    return clean(document.body?.innerText || '').toLowerCase().includes(want);
+    if (clean(document.body?.innerText || '').toLowerCase().includes(want)) return true;
+    // innerText stops at shadow roots.
+    return snap().lines.join(' ').toLowerCase().includes(want);
   };
 
   const quietFor = () => performance.now() - lastMutation;
   const factsOf = (n) => { const el = resolve(n); return el ? { facts: facts(el) } : { err: 'STALE_REF' }; };
-  const activeFacts = () => { const a = document.activeElement; return a && a !== document.body ? { facts: facts(a) } : { facts: null }; };
+  const activeFacts = () => { const a = deepActive(); return { facts: a ? facts(a) : null }; };
   const elementOf = (n) => resolve(n);
 
   globalThis.__airlock = {
     doc: docOrdinal, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
-    scrollBy, reveal, hasText, quietFor, factsOf, activeFacts, elementOf,
+    scrollBy, reveal, hasText, quietFor, factsOf, activeFacts, elementOf, seen,
   };
   return docOrdinal;
 }

@@ -15,6 +15,7 @@ use crate::tools::{INSTRUCTIONS, Toolbox};
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_MESSAGE: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_CALLS: usize = 32;
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -148,6 +149,8 @@ where
             break;
         }
     }
+    // The client may close stdin right after its last request; let answers out.
+    let _ = tokio::time::timeout(DRAIN, async { while calls.join_next().await.is_some() {} }).await;
     calls.shutdown().await;
     drop(tx);
     let _ = out.await;

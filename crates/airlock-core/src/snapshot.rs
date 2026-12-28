@@ -4,6 +4,7 @@
 use std::fmt::Write;
 use std::time::Duration;
 
+use crate::redact;
 use serde::Deserialize;
 use similar::{Algorithm, ChangeTag, TextDiff};
 
@@ -38,8 +39,9 @@ pub(crate) struct PageView {
 pub const DEFAULT_MAX_CHARS: usize = 16_000;
 
 impl PageView {
+    /// Facts we vouch for; the page's own words are not among them.
     pub fn header(&self) -> String {
-        let mut s = format!("url: {}\ntitle: {}\n", self.url, self.title);
+        let mut s = format!("url: {}\n", redact::url(&self.url));
         if let Some(sc) = self.scroll.filter(|s| s.h > s.vh + 4) {
             let _ = writeln!(s, "scroll: {}/{} (viewport {})", sc.y, sc.h - sc.vh, sc.vh);
         }
@@ -57,7 +59,7 @@ impl PageView {
     }
 
     /// Lines containing any of the `|`-separated terms, with their line numbers.
-    pub fn find(&self, query: &str, max_chars: usize) -> String {
+    pub fn find(&self, query: &str, offset: usize, max_chars: usize) -> String {
         let terms: Vec<String> = query
             .split('|')
             .map(|t| t.trim().to_lowercase())
@@ -79,7 +81,7 @@ impl PageView {
                 self.lines.len()
             );
         }
-        paginate(&hits, 0, max_chars)
+        paginate(&hits, offset, max_chars)
     }
 
     /// `None` when the page changed so much that a diff would not be shorter.
@@ -138,7 +140,11 @@ fn paginate(lines: &[String], offset: usize, max_chars: usize) -> String {
         let l = &lines[i];
         if out.is_empty() && l.len() > max_chars {
             // A single enormous line would otherwise never fit any page.
-            let _ = writeln!(out, "{}", clip(l, max_chars / 4));
+            let _ = writeln!(
+                out,
+                "{}",
+                clip(l, max_chars / l.chars().last().map_or(1, char::len_utf8))
+            );
             i += 1;
             break;
         }
@@ -152,7 +158,7 @@ fn paginate(lines: &[String], offset: usize, max_chars: usize) -> String {
     if i < lines.len() {
         let _ = writeln!(
             out,
-            "(… {} more lines; continue with offset={i}, or use find)",
+            "(… {} more lines; continue with offset={i})",
             lines.len() - i
         );
     }

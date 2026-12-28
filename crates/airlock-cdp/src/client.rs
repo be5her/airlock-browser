@@ -91,6 +91,8 @@ struct Shared {
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Pending>>,
     out: std::sync::mpsc::Sender<Vec<u8>>,
+    events_received: AtomicU64,
+    events_handled: AtomicU64,
     closed: AtomicBool,
     closed_tx: watch::Sender<bool>,
 }
@@ -124,6 +126,8 @@ impl Cdp {
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             out: out_tx,
+            events_received: AtomicU64::new(0),
+            events_handled: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             closed_tx,
         });
@@ -185,6 +189,7 @@ impl Cdp {
                             let _ = p.tx.send(res);
                         }
                     } else if let Some(method) = msg.method {
+                        shared.events_received.fetch_add(1, Ordering::SeqCst);
                         let _ = event_tx.send(Event {
                             session: msg.session_id,
                             method,
@@ -214,13 +219,7 @@ impl Cdp {
         timeout: Duration,
     ) -> Call {
         let (tx, rx) = oneshot::channel();
-        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut msg = json!({ "id": id, "method": method, "params": params });
-        if let Some(s) = session {
-            msg["sessionId"] = s.into();
-        }
-        let mut bytes = serde_json::to_vec(&msg).expect("json");
-        bytes.push(0);
+        let (id, bytes) = self.encode(session, method, params);
 
         self.shared.pending.lock().insert(
             id,
@@ -247,7 +246,34 @@ impl Cdp {
 
     /// Sends a command whose reply nobody needs.
     pub fn send(&self, session: Option<&str>, method: &str, params: Value) {
-        drop(self.call(session, method, params));
+        let (_, bytes) = self.encode(session, method, params);
+        let _ = self.shared.out.send(bytes);
+    }
+
+    fn encode(&self, session: Option<&str>, method: &str, params: Value) -> (u64, Vec<u8>) {
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(s) = session {
+            msg["sessionId"] = s.into();
+        }
+        let mut bytes = serde_json::to_vec(&msg).expect("json");
+        bytes.push(0);
+        (id, bytes)
+    }
+
+    /// Called by the event consumer after each event.
+    pub fn event_handled(&self) {
+        self.shared.events_handled.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Resolves once every event received so far has been handled. The browser
+    /// sends events before the reply to a later command, so after awaiting a reply
+    /// this guarantees that state derived from events is at least that recent.
+    pub async fn caught_up(&self) {
+        let target = self.shared.events_received.load(Ordering::SeqCst);
+        while self.shared.events_handled.load(Ordering::SeqCst) < target && !self.is_closed() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     pub fn is_closed(&self) -> bool {

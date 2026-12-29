@@ -2415,7 +2415,27 @@ impl Session {
         let ask = self
             .cdp
             .call(Some(sid), "Runtime.evaluate", json!({ "expression": "0" }));
-        if tokio::time::timeout(PATIENCE, ask).await.is_err() {
+        // One that the page has stopped never answers.
+        let gone = async {
+            loop {
+                let mut changed = std::pin::pin!(self.changed.notified());
+                changed.as_mut().enable();
+                {
+                    let st = self.state.lock();
+                    if !st.sids.contains_key(sid) && !st.shared.contains_key(sid) {
+                        return;
+                    }
+                }
+                changed.await;
+            }
+        };
+        let done = async {
+            tokio::select! {
+                _ = ask => {}
+                () = gone => {}
+            }
+        };
+        if tokio::time::timeout(PATIENCE, done).await.is_err() {
             let _ = self.with_tab(tab, |t| t.endless.insert(sid.clone()));
         }
     }

@@ -251,15 +251,38 @@ fn workers_with_a_script_of_their_own_are_not_waited_for_in_vain() {
         .await;
         let mut a = Agent::open(&s.url("app", "/")).await;
         let go = a.find("button \"Go\"");
-        let mut fastest = f64::MAX;
         for turn in 0..4 {
             let start = Instant::now();
             let said = a.act(json!([{ "action": "click", "ref": go }])).await;
-            fastest = fastest.min(start.elapsed().as_secs_f64());
+            let took = start.elapsed().as_secs_f64();
+            // Also when the page stops it while it is being asked.
+            assert!(took < 2.0, "took {took} s");
             let want = format!("words of the worker and a part {turn}");
             assert!(said.contains(&want), "{said}");
         }
-        assert!(fastest < 1.5, "took {fastest} s");
+        a.close().await;
+    });
+}
+
+#[test]
+fn a_worker_that_never_stops_holds_up_one_step_only() {
+    run(async {
+        let s = site(|_| {
+            page(
+                "new Worker(URL.createObjectURL(new Blob(['for (;;);'])));
+                const go = () => say('clicked')",
+            )
+        })
+        .await;
+        let mut a = Agent::open(&s.url("app", "/")).await;
+        let go = a.find("button \"Go\"");
+        for turn in 0..3 {
+            let start = Instant::now();
+            let said = a.act(json!([{ "action": "click", "ref": go }])).await;
+            assert!(said.contains(&format!("clicked {turn}")), "{said}");
+            let took = start.elapsed().as_secs_f64();
+            assert!(took < 2.0, "took {took} s");
+        }
         a.close().await;
     });
 }

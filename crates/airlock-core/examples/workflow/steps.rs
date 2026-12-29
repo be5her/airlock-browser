@@ -86,7 +86,8 @@ pub const LOCAL: &[Step] = &[
         Type("\"Search the site\"", "copper", false),
         &["value=\"copper\""],
     ),
-    s(Wait("copper suggestion 7"), &["copper suggestion 7"]),
+    s(Wait("copper suggestion 7"), &["ok"]),
+    s(Find("copper suggestion 7"), &["copper suggestion 7"]),
     s(
         Type("\"Search the site\"", "copper island", true),
         &["# Results for copper island", "Result 29"],

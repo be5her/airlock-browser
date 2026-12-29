@@ -235,7 +235,7 @@ fn a_signed_in_session_stays_on_its_sites() {
                 "{what}: {t}"
             );
             let t = a.page().await;
-            assert!(t.contains("Leave") && !t.contains("t2"), "{what}: {t}");
+            assert!(t.contains("Leave") && !t.contains("tabs: "), "{what}: {t}");
         }
         a.try_act(json!([{ "action": "navigate", "url": s.url("other", "/x") }]))
             .await;

@@ -74,6 +74,18 @@ impl App {
     }
 }
 
+struct Start {
+    /// The event loop runs. What is sent to it earlier can get lost.
+    running: bool,
+    /// The main window was asked for before that.
+    show_main: bool,
+}
+
+static START: Mutex<Start> = Mutex::new(Start {
+    running: false,
+    show_main: false,
+});
+
 const MAIN: &str = "main";
 const APPROVALS: &str = "approvals";
 
@@ -95,6 +107,13 @@ fn window(
 /// Shows the main window, soon. Not at once: callers may be inside a message from another
 /// program or from a page, where making a window hangs the app on Windows.
 fn show_main(app: &AppHandle) {
+    {
+        let mut start = START.lock();
+        if !start.running {
+            start.show_main = true;
+            return;
+        }
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let handle = app.clone();
@@ -427,7 +446,17 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("the app can start");
-    app.run(|_, e| {
+    app.run(|app, e| {
+        if let RunEvent::Ready = e {
+            let wanted = {
+                let mut start = START.lock();
+                start.running = true;
+                start.show_main
+            };
+            if wanted {
+                show_main(app);
+            }
+        }
         // Without windows it keeps running in the tray.
         if let RunEvent::ExitRequested {
             api, code: None, ..

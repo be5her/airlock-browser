@@ -154,7 +154,11 @@ const click = (text) =>
 const shows = (text, seconds = 60) => until(`the text ${text}`, seconds, () => page(`document.body.innerText.includes(${JSON.stringify(text)})`));
 
 const app = join(folder, 'airlock-app.exe');
+// Known and rare: an app that is opened, or whose debugging port is asked, while it makes its
+// first window can stall there. This is about updates, so let it start first.
+await sleep(5000);
 spawn(app, [], { env, detached: true, stdio: 'ignore' }).unref();
+await sleep(3000);
 await click('Settings');
 await shows(`Airlock ${OLD}`);
 await click('Check for updates');

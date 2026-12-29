@@ -1,0 +1,823 @@
+// Runs in an isolated world of every frame: it shares the DOM with the page but
+// none of its JavaScript, so a page cannot patch or observe it.
+// Evaluated as `(source)(tag)`, where `tag` is a random prefix that makes this
+// document's refs impossible for a page to guess; installs `globalThis.__airlock`.
+(tagOfDoc) => {
+  if (globalThis.__airlock) return globalThis.__airlock.doc;
+
+  // Named form controls shadow a form's own properties (<input name=action>), in
+  // this world too. Forms are therefore only touched through prototype methods.
+  const getter = (proto, key) => {
+    const g = Object.getOwnPropertyDescriptor(proto, key).get;
+    return (o) => g.call(o);
+  };
+  const childNodesOf = getter(Node.prototype, 'childNodes');
+  const parentNodeOf = getter(Node.prototype, 'parentNode');
+  const isConnectedOf = getter(Node.prototype, 'isConnected');
+  const elementsOf = getter(HTMLFormElement.prototype, 'elements');
+  const attr = (el, name) => Element.prototype.getAttribute.call(el, name);
+  const rectOf = (el) => Element.prototype.getBoundingClientRect.call(el);
+  const isForm = (n) => n instanceof HTMLFormElement;
+
+  const ids = new WeakMap();
+  const els = new Map();
+  let next = 1;
+  const idOf = (el) => {
+    let n = ids.get(el);
+    if (!n) {
+      n = next++;
+      ids.set(el, n);
+      els.set(n, new WeakRef(el));
+    }
+    return n;
+  };
+  // Forget elements the page has discarded, once there are enough to matter.
+  let sweepAt = 5000;
+  const sweep = () => {
+    if (els.size < sweepAt) return;
+    for (const [n, w] of els) if (!w.deref()?.isConnected) els.delete(n);
+    sweepAt = Math.max(5000, els.size * 2);
+  };
+  const resolve = (n) => {
+    const el = els.get(n)?.deref();
+    return el && isConnectedOf(el) ? el : null;
+  };
+
+  // "Show password" toggles flip the type to text; remember what was a password.
+  // The watcher started before the page's first script did.
+  const seenPassword = globalThis.__airlockPasswords || new WeakSet();
+  const notePasswords = (root) => { for (const el of root.querySelectorAll('input[type=password]')) seenPassword.add(el); };
+  notePasswords(document);
+
+  let lastMutation = document.readyState === 'loading' ? performance.now() : -1e9;
+  new MutationObserver(() => { lastMutation = performance.now(); })
+    .observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META', 'HEAD', 'TITLE', 'BR', 'WBR', 'SOURCE', 'TRACK', 'PARAM', 'DATALIST', 'OBJECT', 'EMBED']);
+  const ROLES = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'slider', 'spinbutton', 'treeitem', 'gridcell']);
+  const LANDMARK = { NAV: 'navigation', MAIN: 'main', ASIDE: 'complementary', DIALOG: 'dialog', FORM: 'form' };
+  const INTERACTIVE = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[onclick],iframe,' + [...ROLES].map((r) => `[role=${r}]`).join();
+  const LANDMARK_ROLES = new Set(['navigation', 'main', 'complementary', 'dialog', 'alertdialog', 'form', 'search', 'alert', 'status']);
+
+  // Page text must stay on one line and must not be able to imitate an element
+  // token, even when split across text nodes.
+  const clean = (s) => s.replace(/[\p{Cf}\u034f\u115f\u1160\u3164]+/gu, '').replace(/\s+/g, ' ')
+    .replace(/\[(?=\s*[a-z]{0,4}\d*\s*$|\s*[a-z]{3,4}\d)/g, '\\[').replace(/<(?=\/?page)/gi, '&lt;');
+  // Nor may a whole line imitate our structural markers.
+  const MARKERS = { '=': '\uff1d', '-': '\u2013', '#': '\uff03', '(': '\uff08', '<': '\uff1c' };
+  const defang = (t) => t.replace(/^(?:==|---|#|\(iframe|<\/?page)/i, (m) => MARKERS[m[0]] + m.slice(1));
+  const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '\u2026' : s);
+  const quote = (s, n = 100) => JSON.stringify(clip(clean(s).trim(), n));
+
+  const SECRET_AC = /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)(\s|$)/i;
+  const SECRET_NAME = /passw|passcode|passphrase|\bpin\b|\botp\b|one.?time|verification.?code|cvv|cvc|secret|card.?number|security.?code|api.?key|token|\bssn\b/i;
+  const isSecret = (el) => {
+    const tag = el.tagName;
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
+    if (el.type === 'password' || seenPassword.has(el)) return true;
+    if (SECRET_AC.test(el.autocomplete || '')) return true;
+    const mask = getComputedStyle(el).webkitTextSecurity;
+    if (mask && mask !== 'none') return true;
+    return SECRET_NAME.test(`${el.name} ${el.id} ${el.placeholder || ''} ${nameOf(el)}`);
+  };
+
+  const labelText = (el) => {
+    let out = '';
+    const visit = (n) => {
+      if (out.length > 400) return;
+      if (n.nodeType === 3) { out += n.data; return; }
+      if (n.nodeType !== 1 || SKIP.has(n.tagName)) return;
+      if (n.tagName === 'SELECT' || n.tagName === 'TEXTAREA') return;
+      const al = n.getAttribute('aria-label');
+      if (al) { out += ' ' + al + ' '; return; }
+      if (n.tagName === 'IMG') { out += ' ' + (n.alt || '') + ' '; return; }
+      if (n.tagName === 'svg' || n.tagName === 'SVG') { out += ' ' + (n.querySelector('title')?.textContent || '') + ' '; return; }
+      if (n.tagName === 'INPUT') { if (/^(button|submit|reset)$/.test(n.type)) out += ' ' + n.value + ' '; return; }
+      if (n.checkVisibility && !n.checkVisibility()) return;
+      const slotted = n.tagName === 'SLOT' ? n.assignedNodes() : [];
+      for (const c of slotted.length ? slotted : childNodesOf(n.shadowRoot || n)) visit(c);
+      out += ' ';
+    };
+    for (const c of childNodesOf(el.shadowRoot || el)) visit(c);
+    return clean(out).trim();
+  };
+
+  const nameOf = (el) => {
+    const by = el.getAttribute('aria-labelledby');
+    if (by) {
+      const root = el.getRootNode();
+      const t = by.split(/\s+/).map((id) => root.getElementById?.(id)).filter(Boolean)
+        .map((n) => n.getAttribute('aria-label') || labelText(n)).join(' ').trim();
+      if (t) return t;
+    }
+    const al = el.getAttribute('aria-label');
+    if (al && al.trim()) return al;
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
+      if (tag === 'INPUT' && /^(submit|button|reset)$/.test(el.type)) return el.value || el.title || el.type;
+      if (tag === 'INPUT' && el.type === 'image') return el.alt || el.title || 'submit';
+      const ls = el.labels;
+      if (ls && ls.length) {
+        const t = [...ls].map(labelText).join(' ').trim();
+        if (t) return t;
+      }
+      return el.placeholder || el.title || el.getAttribute('aria-placeholder') || el.name || '';
+    }
+    return labelText(el) || el.title || el.getAttribute('aria-placeholder') || el.getAttribute('data-placeholder') || '';
+  };
+
+  const roleOf = (el) => {
+    const r = (el.getAttribute('role') || '').trim().split(/\s+/)[0].toLowerCase();
+    if (ROLES.has(r)) return r;
+    switch (el.tagName) {
+      case 'A': return el.hasAttribute('href') ? 'link' : '';
+      case 'BUTTON': return 'button';
+      case 'SUMMARY': return 'disclosure';
+      case 'SELECT': return 'select';
+      case 'TEXTAREA': return 'textbox';
+      case 'INPUT': switch (el.type) {
+        case 'hidden': return '';
+        case 'button': case 'submit': case 'reset': case 'image': return 'button';
+        case 'checkbox': return 'checkbox';
+        case 'radio': return 'radio';
+        case 'range': return 'slider';
+        case 'file': return 'file';
+        case 'text': return 'textbox';
+        default: return el.type;
+      }
+    }
+    if (el.isContentEditable && !el.parentElement?.isContentEditable) return 'textbox';
+    return '';
+  };
+
+  const isDisabled = (el) => el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true' || !!el.closest('[inert]');
+
+  // Query strings and fragments routinely carry tokens, so only their presence
+  // is reported.
+  const shortUrl = (href) => {
+    try {
+      const u = new URL(href, document.baseURI);
+      if (u.protocol === 'javascript:') return '';
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return u.protocol;
+      const p = u.pathname.replace(/[[\]\s]/g, encodeURIComponent) + (u.search ? '?\u2026' : '') + (u.hash && u.hash.length > 1 ? clip(u.hash.split(/[=&?[\]\s]/)[0], 24) : '');
+      return clip(u.origin === location.origin ? p : u.host + p, 90);
+    } catch { return ''; }
+  };
+
+  const token = (el, role, name) => {
+    let s = `[${tagOfDoc}${idOf(el)} ${role}`;
+    if (name) s += ' ' + quote(name);
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      if (el.type === 'password') seenPassword.add(el);
+      if (el.type === 'checkbox' || el.type === 'radio') {
+        s += el.indeterminate ? ' mixed' : el.checked ? ' checked' : ' unchecked';
+      } else if (el.type === 'file') {
+        if (el.files.length) s += ` files=${el.files.length}`;
+      } else if (role !== 'button') {
+        if (el.value) s += isSecret(el) ? ' value=(hidden, filled)' : ' value=' + quote(el.value, 120);
+        else if (el.placeholder && name !== el.placeholder) s += ' placeholder=' + quote(el.placeholder, 60);
+      }
+    } else if (tag === 'SELECT') {
+      const sel = [...el.selectedOptions].map((o) => clean(o.label).trim());
+      s += ' value=' + quote(sel.join(', '));
+      const opts = [...el.options].filter((o) => !o.disabled);
+      s += ` options(${opts.length})=` + opts.slice(0, 12).map((o) => quote(o.label, 40)).join('|') + (opts.length > 12 ? '|\u2026' : '');
+    } else if (role === 'textbox' && el.isContentEditable) {
+      const t = clean(el.innerText).trim();
+      if (t) s += ' value=' + quote(t, 200);
+    }
+    if (role === 'link' && tag === 'A') { const u = shortUrl(el.href); if (u) s += ' ' + u; }
+    const a = (k) => el.getAttribute('aria-' + k);
+    if (tag !== 'INPUT' && a('checked')) s += a('checked') === 'true' ? ' checked' : ' unchecked';
+    if (a('selected') === 'true') s += ' selected';
+    if (a('pressed') === 'true') s += ' pressed';
+    if (a('expanded')) s += a('expanded') === 'true' ? ' expanded' : ' collapsed';
+    if (a('current') && a('current') !== 'false') s += ' current';
+    if (tag === 'SUMMARY') s += el.parentElement?.open ? ' expanded' : ' collapsed';
+    if (isDisabled(el)) s += ' disabled';
+    if (el.required) s += ' required';
+    if (el.readOnly) s += ' readonly';
+    if (a('invalid') === 'true' || (el.matches?.(':user-invalid'))) {
+      s += ' invalid';
+      if (el.validationMessage) s += '=' + quote(el.validationMessage, 80);
+    }
+    return s + ']';
+  };
+
+  const NODE_BUDGET = 60000;
+
+  const deepActive = () => {
+    let a = document.activeElement;
+    while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+    return a && a !== document.body && a !== document.documentElement ? a : null;
+  };
+
+  const SAFE_CLIP = /^(none|auto|)$/;
+  // Styles that hide content from people but not from a DOM walk: a favourite
+  // spot for injected instructions.
+  const concealed = (el, cs, native) => {
+    if (native) return false;
+    if (parseFloat(cs.opacity) < 0.05) return true;
+    if (parseFloat(cs.fontSize) < 1 && !el.childElementCount) return true;
+    if (cs.clipPath.startsWith('inset(') && /inset\((100|[5-9]\d)%/.test(cs.clipPath)) return true;
+    if (cs.transform !== 'none' && /^matrix\(0, 0, 0, 0,/.test(cs.transform)) return true;
+    if (parseFloat(cs.textIndent) < -200) return true;
+    if (el.parentElement?.tagName === 'DETAILS' && !el.checkVisibility()) return true;
+    const positioned = cs.position !== 'static';
+    const clips = cs.overflowX !== 'visible' || cs.overflowY !== 'visible' || !SAFE_CLIP.test(cs.clip);
+    if (!positioned && !clips) return false;
+    const r = rectOf(el);
+    if (clips && r.width <= 1 && r.height <= 1) return true;
+    if (clips && (r.width < 1 || r.height < 1) && cs.display !== 'inline') return true;
+    return positioned && (r.right + scrollX < -200 || r.bottom + scrollY < -200 || r.left + scrollX > innerWidth * 4);
+  };
+
+  const snap = () => {
+    sweep();
+    const active = deepActive();
+    const lines = [];
+    let buf = '';
+    let budget = NODE_BUDGET;
+    let truncated = false;
+    let focused = null;
+    const flush = (prefix = '') => {
+      const t = buf.replace(/ {2,}/g, ' ').trim();
+      buf = '';
+      if (t) lines.push(prefix + defang(t));
+    };
+
+    const walkChildren = (el, st) => {
+      const root = el.shadowRoot;
+      if (root) { for (const c of root.childNodes) walk(c, st); return; }
+      if (el.tagName === 'SLOT') {
+        const a = el.assignedNodes();
+        if (a.length) { for (const c of a) walk(c, st); return; }
+      }
+      const shut = el.tagName === 'DETAILS' && !el.open;
+      for (const c of childNodesOf(el)) if (!shut || c.nodeType === 1) walk(c, st);
+    };
+
+    // st: { vis: text here is visible, ptr: an ancestor already is a pointer target }
+    const walk = (node, st) => {
+      if (budget-- <= 0) { truncated = true; return; }
+      if (isForm(node)) {
+        const cs = getComputedStyle(node);
+        if (cs.display === 'none' || concealed(node, cs, false)) return;
+        flush();
+        const name = attr(node, 'aria-label');
+        lines.push(`== form${name ? ' ' + quote(name, 60) : ''} ==`);
+        for (const c of childNodesOf(node)) walk(c, { vis: cs.visibility === 'visible', ptr: st.ptr });
+        flush();
+        return;
+      }
+      if (node.nodeType === 3) {
+        if (st.vis && node.data.trim()) buf += clean(node.data);
+        else if (buf && !buf.endsWith(' ')) buf += ' ';
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const el = node;
+      const tag = el.tagName;
+      if (SKIP.has(tag)) { if (tag === 'BR') flush(); return; }
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none') return;
+      // Text painted in no colour at all is not there for people.
+      const vis = cs.visibility === 'visible' && !(/^rgba\(.*, 0\)$/.test(cs.color) && cs.backgroundClip !== 'text');
+
+      let role = roleOf(el);
+      const native = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+      if (concealed(el, cs, native)) return;
+      if (!role && vis && tag !== 'IFRAME' && el !== document.body && el !== document.documentElement) {
+        if (!st.ptr && cs.cursor === 'pointer' || el.hasAttribute('onclick')) role = 'clickable';
+        // Focusable on purpose and holding nothing else to click: a custom control.
+        else if (el.getAttribute('tabindex') === '0' && !el.querySelector(INTERACTIVE)) role = 'clickable';
+      }
+
+      const display = cs.display;
+      const block = !(display.startsWith('inline') || display === 'contents' || display === 'table-cell');
+      if (display === 'table-cell' && buf.trim() && !buf.endsWith('| ')) buf += ' | ';
+
+      const h = /^H([1-6])$/.exec(tag) || (el.getAttribute('role') === 'heading' ? [0, el.getAttribute('aria-level') || '2'] : null);
+      const lmRole = (el.getAttribute('role') || '').toLowerCase();
+      const lm = LANDMARK_ROLES.has(lmRole) ? lmRole : LANDMARK[tag];
+      if (lm && vis) {
+        flush();
+        const n = el.getAttribute('aria-label') || '';
+        lines.push(`== ${lm}${n ? ' ' + quote(n, 60) : ''} ==`);
+      } else if (block) flush();
+
+      if (el === active) focused = el;
+
+      if (role && vis) {
+        const name = nameOf(el);
+        const r = el.getBoundingClientRect();
+        const sized = r.width > 0 && r.height > 0;
+        // Collapse a control into one token only when that loses nothing.
+        const leaf = native || role === 'textbox' || (name.length <= 100 && !el.querySelector(INTERACTIVE) &&
+          !(el.shadowRoot || el).querySelector('h1,h2,h3,h4,p,li,table'));
+        if (sized || native || tag === 'A') {
+          if (!leaf) {
+            buf += ' ' + token(el, role, el.getAttribute('aria-label') || '') + ' ';
+            walkChildren(el, { vis, ptr: true });
+          } else if (name || role !== 'clickable') buf += ' ' + token(el, role, name) + ' ';
+          else walkChildren(el, { vis, ptr: true });
+        } else walkChildren(el, { vis, ptr: true });
+      } else if (tag === 'IMG') {
+        if (el.alt && vis) buf += ` (img ${quote(el.alt, 80)}) `;
+      } else if (tag === 'svg' || tag === 'SVG') {
+        const t = el.getAttribute('aria-label') || el.querySelector('title')?.textContent;
+        if (t && vis) buf += ` (img ${quote(t, 80)}) `;
+      } else if (tag === 'CANVAS' || tag === 'VIDEO' || tag === 'AUDIO') {
+        buf += ` [${tagOfDoc}${idOf(el)} ${tag.toLowerCase()}] `;
+      } else if (tag === 'IFRAME' || tag === 'FRAME') {
+        if (vis) { flush(); lines.push(`(iframe ${quote(el.title || el.name || '', 60)} ${shortUrl(el.src)})`); }
+      } else {
+        walkChildren(el, { vis, ptr: st.ptr || role === 'clickable' });
+      }
+
+      if (block) {
+        flush(h ? '#'.repeat(Math.min(6, +h[1] || 2)) + ' ' : tag === 'LI' ? '- ' : '');
+      }
+    };
+
+    if (document.body) walk(document.body, { vis: true, ptr: false });
+    flush();
+    // Drop landmark headers that turned out to be empty.
+    const out = lines.filter((l, i) => !(l.startsWith('== ') && (i + 1 >= lines.length || lines[i + 1].startsWith('== '))));
+    const se = document.scrollingElement || document.documentElement;
+    return {
+      lines: out,
+      title: clip(clean(document.title).trim(), 200),
+      url: clip(location.href, 2000),
+      focused: focused ? `${tagOfDoc}${idOf(focused)}` : null,
+      scroll: se ? { y: Math.round(scrollY), h: se.scrollHeight, vh: innerHeight } : null,
+      truncated,
+    };
+  };
+
+  const seen = (el) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+
+  const tick = () => new Promise((r) => { let d = false; const f = () => { if (!d) { d = true; r(); } }; requestAnimationFrame(f); setTimeout(f, 40); });
+
+  const describe = (el) => {
+    const role = roleOf(el) || el.tagName.toLowerCase();
+    return clip(`${role} ${quote(nameOf(el), 60)}`, 90);
+  };
+
+  const deepHit = (x, y) => {
+    let el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+  const composedContains = (a, b) => {
+    for (let n = b; n; n = parentNodeOf(n) || n.host || null) if (n === a) return true;
+    return false;
+  };
+
+  // What the policy layer needs to know about an element before touching it.
+  const PAYFRAMES = ['stripe.com', 'braintree', 'adyen.com', 'checkout.com', 'paypal.com', 'squarecdn.com', 'squareup.com', 'klarna', 'worldpay.com', 'mollie.com']
+    .map((h) => `iframe[src*="${h}"]`).join();
+  const facts = (el) => {
+    // Whatever is inside a button is the button.
+    el = el.closest('button') || el;
+    const f = el.form instanceof HTMLFormElement ? el.form : el.closest('form');
+    const form = isForm(f) ? f : null;
+    const submits = !!form && ((el.tagName === 'BUTTON' && el.type === 'submit') || (el.tagName === 'INPUT' && /^(submit|image)$/.test(el.type)));
+    let target = null;
+    if (form) {
+      const own = (k) => (submits ? attr(el, 'form' + k) : null) || attr(form, k);
+      let action = document.URL;
+      try { action = new URL(own('action') || document.URL, document.baseURI).href; } catch { /* unparsable: submits nowhere */ }
+      const controls = [...elementsOf(form)].filter((c) => c.tagName === 'INPUT');
+      target = {
+        action,
+        method: (own('method') || 'get').toLowerCase(),
+        hasPassword: controls.some((c) => c.type === 'password' || seenPassword.has(c)),
+        hasPayment: controls.some((c) => /\bcc-/.test(attr(c, 'autocomplete') || '') || /card.?number|cvv|cvc/i.test(`${attr(c, 'name')} ${c.id} ${attr(c, 'placeholder')}`)),
+        submit: clip(clean(defaultButton(form)).trim(), 200),
+        // No address of its own: a script takes it from here.
+        scripted: !own('action'),
+      };
+    }
+    const href = el.closest('a[href]')?.href || null;
+    return {
+      role: roleOf(el) || el.tagName.toLowerCase(),
+      name: clip(clean(nameOf(el)).trim(), 200),
+      tag: el.tagName.toLowerCase(),
+      type: typeof el.type === 'string' ? el.type : '',
+      secret: isSecret(el),
+      password: el.type === 'password' || seenPassword.has(el) || /(current|new)-password/i.test(attr(el, 'autocomplete') || ''),
+      disabled: isDisabled(el),
+      submits,
+      // Enter here presses the form's default button.
+      enters: !!form && (el.tagName === 'SELECT' || (el.tagName === 'INPUT' && !/^(submit|image|button|reset|file)$/.test(el.type))),
+      href,
+      // The link opens another page, instead of being a button in disguise.
+      elsewhere: !!href && /^https?:/.test(href) && href.split('#')[0] !== document.URL.split('#')[0]
+        && el.tagName !== 'BUTTON' && !el.closest('a[href]').hasAttribute('onclick'),
+      // Card fields often live in a frame of the payment service.
+      payframe: !!document.querySelector(PAYFRAMES),
+      multiline: el.tagName === 'TEXTAREA' || el.isContentEditable,
+      hint: clip(clean(`${attr(el, 'title') || ''} ${attr(el, 'data-testid') || ''} ${attr(el, 'name') || ''} ${attr(el, 'id') || ''} ${attr(el, 'class') || ''}`).trim(), 300),
+      form: target,
+    };
+  };
+
+  const defaultButton = (form) => {
+    const b = [...elementsOf(form)].find((c) => (c.tagName === 'BUTTON' && c.type === 'submit') || (c.tagName === 'INPUT' && /^(submit|image)$/.test(c.type)));
+    return b ? nameOf(b) || b.value || '' : '';
+  };
+
+  // What a sign-in page asks for. Only the top document is asked.
+  const loginForm = () => {
+    const inputs = [];
+    const buttons = [];
+    const look = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (el.tagName === 'INPUT' && !/^(submit|image)$/.test(el.type)) inputs.push(el);
+        else if (el.tagName === 'INPUT') buttons.push(el);
+        else if (el.tagName === 'BUTTON' || attr(el, 'role') === 'button') buttons.push(el);
+        if (el.shadowRoot) look(el.shadowRoot);
+      }
+    };
+    look(document);
+    const usable = (el) => {
+      const r = rectOf(el);
+      return r.width > 4 && r.height > 4 && !isDisabled(el) && !el.readOnly && getComputedStyle(el).visibility === 'visible';
+    };
+    const auto = (el) => (attr(el, 'autocomplete') || '').toLowerCase();
+    const about = (el) => `${attr(el, 'name') || ''} ${el.id} ${attr(el, 'placeholder') || ''} ${nameOf(el)}`;
+    const all = inputs.filter(usable);
+    const text = all.filter((el) => /^(text|email|tel|number|url|)$/.test(el.type) || el.type === 'password');
+    const short = text.filter((el) => el.maxLength === 1);
+    const isCode = (el) => auto(el).includes('one-time-code')
+      || (/otp|2fa|mfa|two.?factor|one.?time|verification|authenticat|security.?code|passcode|\bcode\b/i.test(about(el)) && !/zip|post|promo|coupon|country|area/i.test(about(el))
+        && ((el.maxLength > 0 && el.maxLength <= 10) || el.inputMode === 'numeric' || /^(tel|number)$/.test(el.type)));
+    const out = (stage, more) => ({ stage, host: location.hostname, ...more });
+    const button = (form, field) => {
+      const near = buttons.filter((b) => usable(b) && (form ? b.form === form || form.contains(b) : true));
+      const b = near.find((b) => b.type === 'submit' && b.form)
+        || near.find((b) => /^(log|sign).?(in|on)\b|^(next|continue|submit|verify|confirm|anmelden|weiter|suivant|continuar|siguiente|avanti)\b/i.test((nameOf(b) || b.value || '').trim()));
+      return b && b !== field ? idOf(b) : 0;
+    };
+    const passwords = text.filter((el) => el.type === 'password' && !isCode(el) && el.maxLength !== 1);
+    if (passwords.length > 1 || passwords.some((el) => auto(el).includes('new-password'))) return out('other');
+    if (passwords.length) {
+      const p = passwords[0];
+      const before = text.filter((el) => el !== p && el.form === p.form && !isCode(el) && (p.compareDocumentPosition(el) & 2));
+      const u = before.find((el) => /username|email/.test(auto(el))) || before.at(-1);
+      return u ? out('both', { user: idOf(u), password: idOf(p), button: button(p.form, p) })
+        : out('password', { password: idOf(p), button: button(p.form, p) });
+    }
+    const code = short.length >= 6 && short.length <= 8 ? short : text.filter(isCode).slice(0, 1);
+    if (code.length) return out('code', { code: code.map(idOf), button: button(code[0].form, code[0]) });
+    const page = `${location.pathname} ${text[0]?.form ? attr(text[0].form, 'action') || '' : ''} ${document.title}`;
+    const u = text.find((el) => auto(el).includes('username'))
+      || (/log.?in|sign.?in|log.?on|auth|sso|session|anmeld|connexion|acceso/i.test(page)
+        && text.find((el) => el.type === 'email' || /user|login|identifier|e-?mail|account.?(name|id)/i.test(about(el))));
+    return u ? out('user', { user: idOf(u), button: button(u.form, u) }) : out('none');
+  };
+
+  // Checks the place and fills the field in one go, so that nothing can come between.
+  // `kind` is user, password or code.
+  const fillLogin = (n, value, kind, place) => {
+    const el = resolve(n);
+    if (!el || !el.isConnected) return { err: 'the field is gone' };
+    if (location.origin !== place.origin) return { err: 'the page is not the one it is for' };
+    if (kind === 'password' && el.type !== 'password') return { err: 'the field would show it' };
+    if (kind === 'code' && !loginForm().code?.includes(n)) return { err: 'the field is not for a code' };
+    if (el.form instanceof HTMLFormElement) {
+      // Buttons can send a form elsewhere than the form itself says.
+      const senders = [...elementsOf(el.form)].filter((c) => (c.tagName === 'BUTTON' && c.type === 'submit') || (c.tagName === 'INPUT' && /^(submit|image)$/.test(c.type)));
+      const ways = [[el.form, 'action', 'target'], ...senders.map((b) => [b, 'formaction', 'formtarget'])];
+      for (const [from, action, target] of ways) {
+        let to;
+        try { to = new URL(attr(from, action) || document.URL, document.baseURI); } catch { return { err: 'the form leads nowhere' }; }
+        const ours = place.sites.some((s) => to.hostname === s || to.hostname.endsWith(`.${s}`));
+        if (!ours || (to.protocol !== location.protocol && to.protocol !== 'https:')) return { err: 'the form sends it to another site' };
+        const where = attr(from, target) || attr(document.querySelector('base[target]') || from, 'target') || '';
+        if (!/^(_self|_top|_parent)?$/i.test(where)) return { err: 'the form sends it to another window or frame' };
+      }
+    }
+    if (kind !== 'user') seenPassword.add(el);
+    el.focus();
+    el.value = value;
+    fire(el, 'input');
+    fire(el, 'change');
+    return el.value === value ? { ok: true } : { err: 'the field did not take it' };
+  };
+  const pressLogin = (n) => { resolve(n)?.click(); return {}; };
+
+  // Loads the pictures that were left out so far.
+  const showImages = () => {
+    for (const i of document.images) {
+      if (i.complete && !i.naturalWidth && (i.src || i.srcset)) {
+        if (attr(i, 'srcset')) i.srcset = i.srcset;
+        else i.src = i.src;
+      }
+    }
+  };
+
+  // What the user is shown when asked about a step: the form as it is filled in, or
+  // else the surroundings of the element.
+  const summary = (n) => {
+    const el = n ? resolve(n) : deepActive();
+    if (!el) return { fields: [], context: '' };
+    const f = el.form instanceof HTMLFormElement ? el.form : el.closest('form');
+    const box = (isForm(f) && f) || el.closest('[role=dialog],[role=alertdialog],dialog,tr,[role=row],li,article,fieldset');
+    const fields = [];
+    if (box) {
+      const all = isForm(box) ? [...elementsOf(box), ...box.querySelectorAll('[contenteditable=""],[contenteditable=true]')] : box.querySelectorAll('input,select,textarea,[contenteditable=""],[contenteditable=true]');
+      for (const c of all) {
+        if (fields.length >= 40) break;
+        const tag = c.tagName;
+        if (tag === 'BUTTON' || tag === 'FIELDSET' || tag === 'OUTPUT' || tag === 'OBJECT') continue;
+        if (tag === 'INPUT' && /^(submit|button|image|reset)$/.test(c.type)) continue;
+        if (/^(checkbox|radio)$/.test(c.type) && !c.checked) continue;
+        const v = tag === 'SELECT' ? [...c.selectedOptions].map((o) => o.label).join(', ')
+          : c.type === 'file' ? [...c.files].map((x) => x.name).join(', ')
+            : /^(checkbox|radio)$/.test(c.type) ? 'yes' : c.isContentEditable ? c.innerText : c.value;
+        if (!v) continue;
+        const hidden = tag === 'INPUT' && c.type === 'hidden';
+        const name = clean(nameOf(c)).trim() || attr(c, 'name') || c.id || '';
+        // Hidden fields are mostly plumbing, but one can change what happens.
+        const text = clean(String(v)).trim();
+        const long = hidden && text.length > 60 ? `${text.slice(0, 60)}\u2026 (${text.length} characters)` : clip(text, 500);
+        fields.push([clip(name, 80) + (hidden ? ' (not shown on the page)' : ''), isSecret(c) ? '(hidden)' : long]);
+      }
+    }
+    return { fields, context: box && box !== f ? clip(clean(box.innerText || '').trim(), 500) : '' };
+  };
+
+  const point = async (n) => {
+    const el = resolve(n);
+    if (!el) return { err: 'STALE_REF' };
+    const f = facts(el);
+    if (f.disabled) return { err: 'ELEMENT_DISABLED', facts: f };
+    let target = el;
+    // Custom checkboxes hide the real input and style its label.
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      if ((r.width < 2 || r.height < 2 || parseFloat(cs.opacity) < 0.05 || cs.visibility !== 'visible') && el.labels?.length) target = el.labels[0];
+    }
+    target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    let r;
+    let prev = null;
+    // Wait for the element to stop moving.
+    for (let i = 0; i < 25; i++) {
+      await tick();
+      if (!target.isConnected) return { err: 'STALE_REF' };
+      const rs = [...target.getClientRects()].filter((q) => q.width > 0 && q.height > 0);
+      r = rs[0] || null;
+      if (r && prev && Math.abs(r.x - prev.x) < 1 && Math.abs(r.y - prev.y) < 1 && Math.abs(r.width - prev.width) < 1) break;
+      prev = r;
+    }
+    if (!r) return { err: 'ELEMENT_NOT_VISIBLE', facts: f };
+    let obscured = null;
+    let sawViewport = false;
+    for (const [fx, fy] of [[0.5, 0.5], [0.25, 0.5], [0.75, 0.5], [0.5, 0.2], [0.5, 0.8], [0.1, 0.1]]) {
+      const x = r.x + r.width * fx;
+      const y = r.y + r.height * fy;
+      if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
+      sawViewport = true;
+      const hit = deepHit(x, y);
+      if (!hit) continue;
+      if (composedContains(target, hit) || composedContains(el, hit)) return { x, y, facts: f };
+      // Clicking anywhere on its label works a control just as well.
+      if ([...(el.labels || [])].some((l) => composedContains(l, hit))) return { x, y, facts: f };
+      obscured = obscured || hit;
+    }
+    if (!sawViewport) return { err: 'ELEMENT_NOT_VISIBLE', facts: f };
+    return { err: 'ELEMENT_OBSCURED', by: obscured ? describe(obscured) : 'unknown', facts: f };
+  };
+
+  // Maps a point inside a child frame to this document, provided the frame is
+  // what one would actually hit there.
+  const hop = (frame, x, y) => {
+    const r = rectOf(frame);
+    const cs = getComputedStyle(frame);
+    const sx = frame.offsetWidth ? r.width / frame.offsetWidth : 1;
+    const sy = frame.offsetHeight ? r.height / frame.offsetHeight : 1;
+    const px = r.x + (frame.clientLeft + parseFloat(cs.paddingLeft) + x) * sx;
+    const py = r.y + (frame.clientTop + parseFloat(cs.paddingTop) + y) * sy;
+    if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) return { err: 'ELEMENT_NOT_VISIBLE' };
+    const hit = deepHit(px, py);
+    if (hit !== frame) return { err: 'ELEMENT_OBSCURED', by: hit ? describe(hit) : 'unknown' };
+    return { x: px, y: py };
+  };
+
+  // Everything about one element that the page listing shortens.
+  const detail = (n) => {
+    const el = resolve(n);
+    if (!el) return { err: 'STALE_REF' };
+    return {
+      role: roleOf(el) || el.tagName.toLowerCase(),
+      name: clean(nameOf(el)).trim(),
+      href: el.closest('a[href]')?.href || null,
+      title: el.title || null,
+      value: typeof el.value !== 'string' || !el.value ? null : isSecret(el) ? '(hidden)' : el.value,
+      options: el.tagName === 'SELECT' ? [...el.options].map((o) => clean(o.label).trim()) : null,
+      text: clip(clean(el.innerText || '').trim(), 20000),
+    };
+  };
+
+  // Screenshots show what fields and text contain, so secrets are masked while one is
+  // taken: password fields, and whatever contains the start of a known credential.
+  let masked = [];
+  const mask = (prefixes) => {
+    const least = Math.min(...prefixes.map((p) => p.length));
+    const known = prefixes.length ? new RegExp(prefixes.map((p) => p.replace(/[^\w]/g, '\\$&')).join('|')) : null;
+    const cover = (el) => {
+      masked.push([el, el.style.getPropertyValue('-webkit-text-security'), el.style.getPropertyPriority('-webkit-text-security')]);
+      el.style.setProperty('-webkit-text-security', 'disc', 'important');
+    };
+    const visit = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) visit(el.shadowRoot);
+        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+          if (el.value && (isSecret(el) || known?.test(el.value))) cover(el);
+        } else if (known && el.style && el.textContent.length >= least && known.test(el.textContent)) {
+          // The innermost element that still contains all of it.
+          if (![...el.children].some((c) => known.test(c.textContent))) cover(el);
+        }
+      }
+    };
+    visit(document);
+    return tick().then(() => masked.length);
+  };
+  const unmask = () => {
+    for (const [el, v, p] of masked) v ? el.style.setProperty('-webkit-text-security', v, p) : el.style.removeProperty('-webkit-text-security');
+    masked = [];
+  };
+
+  const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
+
+  // Focuses a field and selects its content, so the next insertText replaces it.
+  const focusField = (n, clear) => {
+    const el = resolve(n);
+    if (!el) return { err: 'STALE_REF' };
+    const f = facts(el);
+    if (f.disabled) return { err: 'ELEMENT_DISABLED', facts: f };
+    if (el.readOnly) return { err: 'ELEMENT_READONLY', facts: f };
+    const input = el.tagName === 'INPUT';
+    const editable = el.tagName === 'TEXTAREA' || el.isContentEditable ||
+      (input && !/^(checkbox|radio|button|submit|reset|image|file|hidden)$/.test(el.type));
+    if (!editable) return { err: 'NOT_EDITABLE', facts: f };
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    el.focus();
+    let needsEnd = false;
+    const direct = input && /^(date|time|datetime-local|month|week|color|range)$/.test(el.type);
+    if (!direct) {
+      if (el.isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        if (!clear) range.collapse(false);
+        const s = getSelection();
+        s.removeAllRanges();
+        s.addRange(range);
+      } else if (clear) el.select();
+      else {
+        // Email and number inputs have no selection API; the caller presses End.
+        try { el.setSelectionRange(el.value.length, el.value.length); } catch { needsEnd = true; }
+      }
+    }
+    return { ok: true, direct, needsEnd, facts: f, empty: el.isContentEditable ? !el.textContent : !el.value };
+  };
+
+  const focusOnly = (n) => {
+    const el = resolve(n);
+    if (!el) return { err: 'STALE_REF' };
+    el.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+    el.focus();
+    return { ok: true, facts: facts(el) };
+  };
+
+  const setValue = (n, v) => {
+    const el = resolve(n);
+    if (!el) return { err: 'STALE_REF' };
+    const old = el.value;
+    el.value = v;
+    // Browsers normalise (#FF0000 becomes #ff0000); an outright reject leaves the
+    // field empty, or a colour input black.
+    const refused = el.type === 'color' ? el.value.toLowerCase() !== v.toLowerCase() : v !== '' && !el.value;
+    if (refused) el.value = old;
+    if (refused) return { err: 'INVALID_VALUE', hint: `${el.type} input rejected the value` };
+    fire(el, 'input');
+    fire(el, 'change');
+    return { ok: true };
+  };
+
+  // Reports whether typing took effect without returning the content.
+  const checkTyped = (n, v) => {
+    const el = resolve(n);
+    if (!el) return { ok: true, gone: true };
+    const got = el.isContentEditable ? el.innerText : el.value;
+    return { ok: true, matches: clean(got).trim() === clean(v).trim(), empty: !got };
+  };
+
+  const selectOption = (n, wanted) => {
+    const el = resolve(n);
+    if (!el) return { err: 'STALE_REF' };
+    const f = facts(el);
+    if (el.tagName !== 'SELECT') return { err: 'NOT_A_SELECT', facts: f };
+    if (f.disabled) return { err: 'ELEMENT_DISABLED', facts: f };
+    const opts = [...el.options];
+    const norm = (s) => clean(s).trim().toLowerCase();
+    const picked = [];
+    for (const w of wanted) {
+      const o = opts.find((x) => x.value === w) || opts.find((x) => clean(x.label).trim() === w) ||
+        opts.find((x) => norm(x.label) === norm(w));
+      if (!o || o.disabled) return { err: 'OPTION_NOT_FOUND', options: opts.slice(0, 200).map((x) => clip(clean(x.label).trim(), 60)) };
+      picked.push(o);
+    }
+    if (el.multiple) for (const o of opts) o.selected = picked.includes(o);
+    else el.selectedIndex = picked[0].index;
+    fire(el, 'input');
+    fire(el, 'change');
+    return { ok: true };
+  };
+
+  const checkedState = (n) => {
+    const el = resolve(n);
+    if (!el) return { err: 'STALE_REF' };
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) return { ok: true, checked: el.checked };
+    const a = el.getAttribute('aria-checked') || el.getAttribute('aria-pressed');
+    if (a) return { ok: true, checked: a === 'true' };
+    return { err: 'NOT_CHECKABLE', facts: facts(el) };
+  };
+
+  const scrollBy = (n, dir, pages) => {
+    let el = n ? resolve(n) : null;
+    if (n && !el) return { err: 'STALE_REF' };
+    // Scroll the nearest scrollable ancestor, else the biggest scrollable area.
+    const can = (e) => e.scrollHeight > e.clientHeight + 4 && /(auto|scroll|overlay)/.test(getComputedStyle(e).overflowY);
+    while (el && !can(el)) el = el.parentElement;
+    if (!el) {
+      el = document.scrollingElement || document.documentElement;
+      if (!n && el.scrollHeight <= el.clientHeight + 4) {
+        let best = null; let area = 0;
+        for (const e of document.querySelectorAll('div,main,section,ul,article')) {
+          if (e.clientHeight > 100 && e.clientWidth * e.clientHeight > area && can(e)) { best = e; area = e.clientWidth * e.clientHeight; }
+        }
+        if (best) el = best;
+      }
+    }
+    const before = el.scrollTop;
+    const page = Math.max(100, el.clientHeight * 0.85);
+    if (dir === 'top') el.scrollTo({ top: 0, behavior: 'instant' });
+    else if (dir === 'bottom') el.scrollTo({ top: el.scrollHeight, behavior: 'instant' });
+    else el.scrollBy({ top: (dir === 'up' ? -1 : 1) * page * pages, behavior: 'instant' });
+    return { ok: true, moved: Math.round(el.scrollTop - before), y: Math.round(el.scrollTop), max: Math.round(el.scrollHeight - el.clientHeight) };
+  };
+
+  const reveal = (n) => {
+    const el = resolve(n);
+    if (!el) return { err: 'STALE_REF' };
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    return { ok: true };
+  };
+
+  const hasText = (t) => {
+    const want = clean(t).trim().toLowerCase();
+    if (clean(document.body?.innerText || '').toLowerCase().includes(want)) return true;
+    // innerText stops at shadow roots.
+    return snap().lines.join(' ').toLowerCase().includes(want);
+  };
+
+  // The same search, answering with every hit and the unbroken text around it, so
+  // that the caller can tell whether a credential is what matched.
+  const textAround = (t) => {
+    const lower = (s) => [...s].map((c) => { const l = c.toLowerCase(); return l.length === c.length ? l : c; }).join('');
+    const want = lower(clean(t).trim());
+    const hits = [];
+    for (const src of [clean(document.body?.innerText || ''), snap().lines.join(' ')]) {
+      const low = lower(src);
+      for (let i = low.indexOf(want); i >= 0 && hits.length < 100; i = low.indexOf(want, i + 1)) {
+        let a = i;
+        let b = i + want.length;
+        while (a > 0 && i - a < 20000 && src[a - 1] !== ' ') a--;
+        while (b < src.length && b - i < 20000 && src[b] !== ' ') b++;
+        hits.push(src.slice(a, b));
+        if (!want) break;
+      }
+    }
+    return { want, hits };
+  };
+
+  const quietFor = () => performance.now() - lastMutation;
+  const factsOf = (n) => { const el = resolve(n); return el ? { facts: facts(el) } : { err: 'STALE_REF' }; };
+  const activeFacts = () => { const a = deepActive(); return { facts: a ? facts(a) : null }; };
+  const elementOf = (n) => resolve(n);
+
+  globalThis.__airlock = {
+    doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
+    scrollBy, reveal, hasText, textAround, quietFor, factsOf, summary, showImages, loginForm, fillLogin, pressLogin, activeFacts, elementOf, seen, hop, detail, mask, unmask,
+  };
+  return tagOfDoc;
+}

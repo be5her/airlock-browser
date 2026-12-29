@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "approvals",
+  "description": "The window that asks about a sensitive step",
+  "windows": ["approvals"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-pending",
+    "allow-picture",
+    "allow-answer",
+    "allow-show-session"
+  ]
+}

@@ -43,6 +43,12 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev
       - uses: Swatinem/rust-cache@v2
+      # On a fresh machine the first start takes longer than the tests, and Airlock, wait for one.
+      - name: Start Chrome once
+        if: runner.os == 'Windows'
+        run: |
+          $took = Measure-Command { & "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --headless=new --no-first-run "--user-data-dir=$env:RUNNER_TEMP\chrome" --dump-dom about:blank | Out-Null }
+          "Chrome took $($took.TotalSeconds) seconds"
       - run: cargo test --workspace --locked
 
   lint:

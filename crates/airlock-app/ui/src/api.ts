@@ -37,6 +37,7 @@ export interface Account {
   alias: string;
   home: string;
   sites: string[];
+  created: number;
   saved: number | null;
   guard: Guard;
   /** Host for which a name and password are stored. */
@@ -68,6 +69,34 @@ export interface History {
 }
 
 export type Health = { state: "whole" | "open" | "cut-short" } | { state: "altered"; why: string };
+
+/** What came of a session, in numbers. */
+export interface Digest {
+  name: string;
+  health: Health;
+  /** Milliseconds since 1970 of what happened last. */
+  until: number;
+  steps: number;
+  sites: string[];
+  kinds: Kind[];
+  asked: number;
+  allowed: number;
+  refused: number;
+  unanswered: number;
+  help: number;
+  stopped: number;
+  failed: number;
+  tookOver: number;
+  /** Whether the account was still signed in, the last time that showed. */
+  login: boolean | null;
+}
+
+/** Where a search found something in a session. */
+export interface Found {
+  name: string;
+  count: number;
+  hits: { entry: number; at: number; text: string }[];
+}
 
 export interface Record {
   /** `null` where something was changed and cannot be read any more. */
@@ -148,6 +177,11 @@ export const api = {
   pastSession: (name: string) => invoke<Record>("past_session", { name }),
   /** Entries come without their pictures. */
   pastPicture: (name: string, entry: number) => invoke<string | null>("past_picture", { name, entry }),
+  /** Reads all of these records, so ask for a few at a time. */
+  digests: (names: string[]) => invoke<Digest[]>("history_digests", { names }),
+  searchHistory: (names: string[], query: string) => invoke<Found[]>("search_history", { names, query }),
+  /** Asks the user where to, and returns that, or `null` if they changed their mind. */
+  exportSession: (name: string) => invoke<string | null>("export_session", { name }),
   checkHistory: () => invoke<[name: string, health: Health][]>("check_history"),
   clearHistory: () => invoke<void>("clear_history"),
   undo: (name: string) => invoke<boolean>("undo_account", { name }),
@@ -168,10 +202,17 @@ export function useEvent(name: string, run: () => void) {
 }
 
 /** Something the app knows, read again whenever it says so and every `every` ms. */
-export function useLive<T>(read: () => Promise<T>, every: number): [T | null, () => void] {
+export function useLive<T>(read: () => Promise<T>, every: number): [T | null, () => void, string | null] {
   const [value, set] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const refresh = useCallback(() => {
-    read().then(set, (e) => console.error(e));
+    read().then(
+      (v) => {
+        set(v);
+        setError(null);
+      },
+      (e) => setError(String(e)),
+    );
   }, [read]);
   useEvent("changed", refresh);
   useEffect(() => {
@@ -179,5 +220,5 @@ export function useLive<T>(read: () => Promise<T>, every: number): [T | null, ()
     const t = setInterval(() => document.hidden || refresh(), every);
     return () => clearInterval(t);
   }, [refresh, every]);
-  return [value, refresh];
+  return [value, refresh, error];
 }

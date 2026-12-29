@@ -60,6 +60,13 @@ jobs:
           cache: npm
           cache-dependency-path: crates/airlock-app/ui/package-lock.json
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: npm ci --prefix crates/airlock-app/ui
       - run: node scripts/release/update-test.mjs
         timeout-minutes: 45
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: window
+          path: release/pictures

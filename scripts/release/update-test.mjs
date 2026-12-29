@@ -76,13 +76,13 @@ const server = createServer((q, a) => {
   createReadStream(file).pipe(a);
 }).listen(PORT, '127.0.0.1');
 
-const home = join(work, 'home');
-const env = {
-  ...process.env,
-  AIRLOCK_HOME: home,
-  AIRLOCK_UPDATE_FEED: `http://127.0.0.1:${PORT}`,
-  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG}`,
-};
+// The installer starts the app without these variables, so everything else has to be where a
+// user would have it.
+const env = { ...process.env, AIRLOCK_UPDATE_FEED: `http://127.0.0.1:${PORT}` };
+const home = join(process.env.LOCALAPPDATA, 'Airlock');
+assert.ok(!existsSync(home), 'a machine without Airlock');
+// A policy, since WebView2 takes no arguments from the environment of an elevated program.
+execFileSync('reg', ['add', 'HKLM\\Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments', '/v', 'airlock-app.exe', '/d', `--remote-debugging-port=${DEBUG}`, '/f']);
 const folder = join(process.env.LOCALAPPDATA, 'Programs', 'Airlock');
 const UNINSTALL = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Airlock';
 const installed = () => /DisplayVersion\s+REG_SZ\s+(\S+)/.exec(execFileSync('reg', ['query', UNINSTALL], { encoding: 'utf8' }))?.[1];
@@ -90,7 +90,7 @@ const installed = () => /DisplayVersion\s+REG_SZ\s+(\S+)/.exec(execFileSync('reg
 execFileSync(setup(OLD), ['/S'], { env });
 assert.equal(installed(), OLD);
 assert.ok(existsSync(join(folder, 'airlock.exe')) && existsSync(join(folder, 'airlock-app.exe')), 'installed into its own folder');
-assert.ok(!existsSync(join(process.env.LOCALAPPDATA, 'Airlock', 'airlock-app.exe')), 'not into the data folder');
+assert.ok(!existsSync(join(home, 'airlock-app.exe')), 'not into the data folder');
 console.log('update-test: installed');
 
 // The agent. It starts the app in the background.
@@ -111,8 +111,8 @@ assert.equal(hello.result.serverInfo.version, OLD);
 agent.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
 assert.ok((await call('tools/list')).result.tools.length > 0);
 
-// Runs code in the main window.
-async function page(code) {
+// Asks the main window something over the DevTools protocol.
+async function devtools(method, params) {
   const targets = await (await fetch(`http://127.0.0.1:${DEBUG}/json`)).json();
   const target = targets.find((t) => t.type === 'page' && !t.url.includes('approvals') && t.url.includes('tauri.localhost'));
   if (!target) throw new Error(`no main window among ${targets.map((t) => t.url).join(', ')}`);
@@ -120,10 +120,10 @@ async function page(code) {
   try {
     return await new Promise((done, fail) => {
       socket.onerror = () => fail(new Error('no connection to the window'));
-      socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: code, returnByValue: true } }));
+      socket.onopen = () => socket.send(JSON.stringify({ id: 1, method, params }));
       socket.onmessage = (e) => {
-        const r = JSON.parse(e.data).result;
-        r.exceptionDetails ? fail(new Error(r.exceptionDetails.exception?.description ?? 'error in the window')) : done(r.result.value);
+        const { result, error } = JSON.parse(e.data);
+        error ? fail(new Error(error.message)) : done(result);
       };
       setTimeout(() => fail(new Error('the window does not answer')), 5000);
     });
@@ -131,6 +131,22 @@ async function page(code) {
     socket.close();
   }
 }
+async function page(code) {
+  const r = await devtools('Runtime.evaluate', { expression: code, returnByValue: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? 'error in the window');
+  return r.result.value;
+}
+const pictures = join(root, 'release', 'pictures');
+mkdirSync(pictures, { recursive: true });
+async function picture(name) {
+  await page('document.querySelector(".updates")?.scrollIntoView()');
+  writeFileSync(join(pictures, `${name}.png`), Buffer.from((await devtools('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+}
+process.on('uncaughtException', (e) => {
+  console.error(e);
+  console.error(execFileSync('powershell', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | ? Name -match 'airlock|msedgewebview2|setup' | % CommandLine"], { encoding: 'utf8' }));
+  process.exit(1);
+});
 const click = (text) =>
   until(`a button ${text}`, 60, () =>
     page(`(() => { const b = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled); b?.click(); return !!b; })()`),
@@ -143,17 +159,21 @@ await click('Settings');
 await shows(`Airlock ${OLD}`);
 await click('Check for updates');
 await shows(`Airlock ${NEW} is available`);
+await picture('available');
 await click(`Download ${NEW}`);
 await shows('The update could not be downloaded');
 console.log('update-test: refused the file that was tampered with');
 await click(`Download ${NEW}`);
 await shows(`Airlock ${NEW} is downloaded`);
+await picture('downloaded');
 await click(`Restart to install ${NEW}`);
+await picture('asked');
 await click('Restart now');
 
 await until('the new version', 120, () => installed() === NEW);
 await click('Settings');
 await shows(`Airlock ${NEW}`);
+await picture('updated');
 console.log('update-test: updated, and the window is back');
 
 // The same agent goes on, though its program was replaced under it.

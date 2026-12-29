@@ -43,6 +43,16 @@ const WORKER: &str = "const w = new Worker(URL.createObjectURL(new Blob([
     'onmessage = () => { setTimeout(() => postMessage(1), 10) }'])));
     w.onmessage = () => say('a worker');
     const go = () => { out.textContent = 'working'; w.postMessage(1); }";
+const COMPUTING: &str = "const w = new Worker(URL.createObjectURL(new Blob([
+    'onmessage = () => { const t = Date.now(); while (Date.now() - t < 400); postMessage(1); }'])));
+    w.onmessage = () => say('a computing worker');
+    const go = () => { out.textContent = 'working'; w.postMessage(1); }";
+const SHARED: &str = "const go = () => {
+    out.textContent = 'working';
+    const w = new SharedWorker('/shared.js?' + Math.random());
+    w.port.onmessage = () => say('a shared worker');
+    w.port.postMessage(1);
+}";
 const STORE: &str = "let db;
     const open = indexedDB.open('notes', 1);
     open.onupgradeneeded = () => open.result.createObjectStore('notes');
@@ -83,6 +93,16 @@ async fn late_pages() -> Site {
         "/timer" => page(TIMER),
         "/fetches" => page(FETCHES),
         "/worker" => page(WORKER),
+        "/computing" => page(COMPUTING),
+        "/shared" => page(SHARED),
+        "/shared.js" => typed(
+            "text/javascript",
+            "onconnect = (e) => {
+                const p = e.ports[0];
+                p.onmessage = async () => { await fetch('/api/s?' + Math.random()); p.postMessage(1); };
+            }",
+        )
+        .delay(40),
         "/store" => page(STORE),
         "/digest" => page(DIGEST),
         "/frames" => page(FRAMES),
@@ -122,6 +142,7 @@ fn work_outside_of_the_page_is_waited_for() {
         let s = late_pages().await;
         tokio::join!(
             go(&s, "/worker", "a worker"),
+            go(&s, "/computing", "a computing worker"),
             go(&s, "/store", "saved"),
             go(&s, "/digest", "a digest"),
         );
@@ -201,6 +222,56 @@ fn frames_of_other_sites_are_there_without_a_long_wait() {
         }
         assert!(fastest < 0.9, "took {fastest} s");
         a.close().await;
+    });
+}
+
+/// The script of a worker is asked for by the page, and arrives at the worker.
+#[test]
+fn workers_with_a_script_of_their_own_are_not_waited_for_in_vain() {
+    run(async {
+        let s = site(|r| match r.path.split('?').next().unwrap_or_default() {
+            "/worker.js" => typed(
+                "text/javascript",
+                "importScripts('/part.js?' + Math.random());
+                fetch('/data?' + Math.random()).then((r) => r.text()).then((t) => postMessage(t + part));",
+            )
+            .delay(60),
+            "/part.js" => typed("text/javascript", "const part = ' and a part'").delay(60),
+            "/data" => typed("text/plain", "words of the worker").delay(80),
+            _ => html(
+                "<button onclick=go()>Go</button><p id=out>-</p><script>
+                let n = 0;
+                const go = () => {
+                    out.textContent = 'working';
+                    const w = new Worker('/worker.js?' + Math.random());
+                    w.onmessage = (e) => { out.textContent = e.data + ' ' + n++; w.terminate(); };
+                }</script>",
+            ),
+        })
+        .await;
+        let mut a = Agent::open(&s.url("app", "/")).await;
+        let go = a.find("button \"Go\"");
+        let mut fastest = f64::MAX;
+        for turn in 0..4 {
+            let start = Instant::now();
+            let said = a.act(json!([{ "action": "click", "ref": go }])).await;
+            fastest = fastest.min(start.elapsed().as_secs_f64());
+            let want = format!("words of the worker and a part {turn}");
+            assert!(said.contains(&want), "{said}");
+        }
+        assert!(fastest < 1.5, "took {fastest} s");
+        a.close().await;
+    });
+}
+
+#[test]
+fn shared_workers_are_waited_for() {
+    run(async {
+        let s = late_pages().await;
+        let start = Instant::now();
+        go(&s, "/shared", "a shared worker").await;
+        let took = start.elapsed().as_secs_f64();
+        assert!(took < 5.0, "took {took} s");
     });
 }
 

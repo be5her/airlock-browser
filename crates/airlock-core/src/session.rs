@@ -76,6 +76,9 @@ pub(crate) struct State {
     pub acting: bool,
     /// CDP session to tab, for pages and the frames and workers beneath them.
     sids: HashMap<Arc<str>, u32>,
+    /// Shared workers belong to no tab. This is the one whose page started them, for
+    /// waiting only.
+    shared: HashMap<Arc<str>, u32>,
     pub notices: VecDeque<Notice>,
     /// JSON bodies being fetched; readers wait for them briefly.
     pub bodies_pending: u32,
@@ -234,6 +237,8 @@ pub(crate) struct Tab {
     listens: bool,
     /// Its load event has come.
     loaded: bool,
+    /// Workers that never stop computing.
+    endless: HashSet<Arc<str>>,
 }
 
 struct Pending {
@@ -243,6 +248,8 @@ struct Pending {
     /// The document of a frame in another process has arrived there. It is done when that
     /// is parsed.
     landed: bool,
+    /// It is the script of a worker, which has begun to read it.
+    worker: bool,
     /// The user was asked about it, so it can belong to an earlier step than this one.
     asked: bool,
     /// Last time response headers or data arrived.
@@ -305,8 +312,9 @@ impl Watch {
                 return;
             }
         }
-        let within =
-            |(k, p): (&RequestKey, &Pending)| (p.landed && k.0 == key.0).then_some(p.depth);
+        let within = |(k, p): (&RequestKey, &Pending)| {
+            ((p.landed || p.worker) && k.0 == key.0).then_some(p.depth)
+        };
         let frame = self.open.iter().find_map(within);
         let depth = match self.last_end {
             _ if direct => 0,
@@ -322,6 +330,7 @@ impl Watch {
                 depth,
                 program,
                 landed: false,
+                worker: false,
                 asked: false,
                 fed,
             };
@@ -359,10 +368,27 @@ impl Watch {
             depth: 0,
             program: false,
             landed: false,
+            worker: false,
             asked: true,
             fed: None,
         };
         self.open.insert(key, p);
+    }
+
+    /// The script of a worker is asked for by the page, but the rest is reported by the
+    /// worker, and what that asks for while it is at it belongs to the step.
+    fn answered(&mut self, key: &RequestKey) {
+        if self.open.contains_key(key) {
+            return;
+        }
+        let page = self
+            .open
+            .iter()
+            .find(|(k, p)| k.1 == key.1 && p.program && !p.landed);
+        let page = page.map(|(k, _)| k.clone());
+        if let Some(p) = page.and_then(|k| self.open.remove(&k)) {
+            self.open.insert(key.clone(), Pending { worker: true, ..p });
+        }
     }
 
     fn ended(&mut self, key: &RequestKey) {
@@ -423,6 +449,8 @@ enum Work {
         /// Whether something may be going on that the thread of the page does not know of,
         /// for the page to evaluate.
         blind: &'static str,
+        /// Threads that work for the page.
+        workers: Vec<Arc<str>>,
         before: Before,
     },
 }
@@ -447,6 +475,41 @@ impl Tab {
     /// A popup whose first address was refused.
     fn blocked_before_loading(&self) -> bool {
         self.navigations == 0 && matches!(self.url.as_str(), "" | "about:blank")
+    }
+}
+
+impl State {
+    /// A shared worker says something about a request. The page that started it asked for
+    /// its script, and waits for what it does.
+    fn shared_worker(&mut self, sid: &Arc<str>, method: &str, p: &Value) {
+        let key = (sid.clone(), str_of(p, "requestId").to_string());
+        if method == "Network.responseReceived" && !self.shared.contains_key(sid) {
+            let asked = |t: &Tab| t.watch.open.iter().any(|(k, p)| k.1 == key.1 && p.program);
+            let tab = self.tabs.iter().find(|(_, t)| asked(t));
+            if let Some(tab) = tab.map(|(id, _)| *id) {
+                self.shared.insert(sid.clone(), tab);
+            }
+        }
+        let Some(tab) = self.shared.get(sid).and_then(|t| self.tabs.get_mut(t)) else {
+            return;
+        };
+        match method {
+            "Network.requestWillBeSent" => {
+                let (kind, req) = (str_of(p, "type"), &p["request"]);
+                let (method, url) = (str_of(req, "method"), str_of(req, "url"));
+                tab.watch.started(key, false, kind == "Other", method, url);
+            }
+            "Network.responseReceived" => {
+                tab.watch.answered(&key);
+                tab.watch.fed(&key);
+            }
+            "Network.dataReceived" => tab.watch.fed(&key),
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                tab.watch.ended(&key);
+                timing::over(&key.1);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -483,6 +546,7 @@ impl Session {
                 tags: Tags::new(),
                 acting: false,
                 sids: HashMap::new(),
+                shared: HashMap::new(),
                 notices: VecDeque::new(),
                 bodies_pending: 0,
                 download_quota: 0,
@@ -565,6 +629,7 @@ impl Session {
                         watch: Watch::new(3),
                         listens: false,
                         loaded: false,
+                        endless: HashSet::new(),
                     },
                 );
                 // A popup nobody asked for must not hijack what the agent is doing.
@@ -1213,6 +1278,11 @@ impl Session {
     fn forget_target(&self, sid: &str) {
         let mut st = self.state.lock();
         st.blank.remove(sid);
+        if let Some(tab) = st.shared.remove(sid)
+            && let Some(t) = st.tabs.get_mut(&tab)
+        {
+            t.watch.open.retain(|(s, _), _| &**s != sid);
+        }
         let Some(tab) = st.sids.remove(sid) else {
             return;
         };
@@ -1269,6 +1339,7 @@ impl Session {
         let mut guard = self.state.lock();
         let st = &mut *guard;
         let Some(&tab_id) = st.sids.get(sid) else {
+            st.shared_worker(sid, method, p);
             return;
         };
         let Some(tab) = st.tabs.get_mut(&tab_id) else {
@@ -1324,6 +1395,7 @@ impl Session {
                     tab.watch = Watch::new(5);
                     tab.listens = false;
                     tab.loaded = false;
+                    tab.endless.clear();
                     tab.frames.clear();
                 }
                 if parent.is_some() || *sid != tab.sid {
@@ -1460,7 +1532,11 @@ impl Session {
                 push_notice(st, format!("tab t{tab_id} crashed"), None);
             }
             "Network.requestWillBeSent" => {
-                let kind = str_of(p, "type");
+                // What a worker imports is not called a script.
+                let kind = match str_of(p, "type") {
+                    "Other" if !tab.frames.values().any(|f| f.sid == *sid) => "Script",
+                    k => k,
+                };
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
                 if matches!(kind, "Document" | "XHR" | "Fetch" | "Script" | "Stylesheet") {
                     let req = &p["request"];
@@ -1499,6 +1575,7 @@ impl Session {
                     tab.status = Some(status);
                 }
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
+                tab.watch.answered(&key);
                 // The document of a frame may have to wait for a process of its own.
                 if p["type"] != "Document" || p["frameId"] == tab.main_frame.as_str() {
                     tab.watch.fed(&key);
@@ -2190,7 +2267,7 @@ impl Session {
             }
             let mut changed = std::pin::pin!(self.changed.notified());
             changed.as_mut().enable();
-            let (frames, blind, before) = match self.at_work(tab, frame) {
+            let (frames, blind, workers, before) = match self.at_work(tab, frame) {
                 Work::Gone => return Settled { timed_out: false },
                 Work::Busy(w) => {
                     why = w;
@@ -2202,9 +2279,16 @@ impl Session {
                 Work::Quiet {
                     frames,
                     blind,
+                    workers,
                     before,
-                } => (frames, blind, before),
+                } => (frames, blind, workers, before),
             };
+            // A worker answers when it is not computing. What it found has then been sent.
+            let free = join_all(workers.iter().map(|w| self.worker_free(tab, w)));
+            tokio::select! {
+                _ = tokio::time::timeout(cap.saturating_sub(start.elapsed()), free) => {}
+                () = self.dialog_asks(tab) => continue,
+            }
             let since = *quiet_since.get_or_insert_with(Instant::now);
             let restless = RESTLESS.saturating_sub(since.elapsed());
             if restless.is_zero() {
@@ -2264,7 +2348,7 @@ impl Session {
         let st = &mut *guard;
         // The user decides now how it goes on, and that can take a while.
         let waiting = st.consent.held > 0;
-        let (sids, tabs) = (&st.sids, &mut st.tabs);
+        let (sids, tabs) = (st.sids.iter().chain(&st.shared), &mut st.tabs);
         let Some(t) = tabs.get_mut(&tab).filter(|t| !t.crashed && !waiting) else {
             return Work::Gone;
         };
@@ -2301,7 +2385,9 @@ impl Session {
         // Programs are translated outside of the page's thread, workers have their own, and
         // what comes over a socket nobody announces.
         let worker = |s: &Arc<str>| !t.frames.values().any(|f| f.sid == *s);
-        let blind = if t.listens || sids.iter().any(|(s, on)| *on == tab && worker(s)) {
+        let workers = sids.filter(|(s, on)| **on == tab && worker(s));
+        let workers: Vec<_> = workers.map(|(s, _)| s.clone()).collect();
+        let blind = if t.listens || !workers.is_empty() {
             "true"
         } else {
             match t.watch.program {
@@ -2315,7 +2401,22 @@ impl Session {
         Work::Quiet {
             frames,
             blind,
+            workers: workers
+                .into_iter()
+                .filter(|w| !t.endless.contains(w))
+                .collect(),
             before,
+        }
+    }
+
+    /// Waits until a worker has nothing to compute. One that never stops is asked once.
+    async fn worker_free(&self, tab: u32, sid: &Arc<str>) {
+        const PATIENCE: Duration = Duration::from_millis(2500);
+        let ask = self
+            .cdp
+            .call(Some(sid), "Runtime.evaluate", json!({ "expression": "0" }));
+        if tokio::time::timeout(PATIENCE, ask).await.is_err() {
+            let _ = self.with_tab(tab, |t| t.endless.insert(sid.clone()));
         }
     }
 

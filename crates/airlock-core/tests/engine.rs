@@ -311,6 +311,42 @@ fn private_network_is_unreachable_by_any_route() {
     });
 }
 
+/// Controls can shadow what a form is asked for, and styles can hide text from people only.
+#[test]
+fn a_page_is_read_as_people_see_it() {
+    run(async {
+        let s = pages(&[(
+            "/",
+            r#"<style>.x{position:absolute}</style>
+            <form><input name=nextSibling><input name=firstChild><input name=nodeType></form><p>after the form</p>
+            <p>plain <b style="text-indent:-999px">indented inline</b> <i style="overflow:hidden">clipped inline</i></p>
+            <p style="clip:rect(0,0,0,0)">clip without a position</p>
+            <p style="color:transparent">HID1<b style="color:#000">coloured again</b></p>
+            <p style="visibility:hidden">HID2<b style="visibility:visible">visible again</b></p>
+            <p style="text-indent:-999px">HID3</p><p style="font-size:0">HID4</p>
+            <p style="opacity:.01"><b>HID5</b></p><p style="transform:scale(0)">HID6</p>
+            <p class=x style="clip:rect(0,0,0,0);width:1px;height:1px">HID7</p>
+            <p class=x style="left:-999px">HID8</p><span class=x style="left:-999px">HID9</span>
+            <p style="width:1px;height:1px;overflow:hidden">HID10</p><p style="clip-path:inset(100%)">HID11</p>
+            <div style="color:transparent;cursor:pointer">HID12</div>"#,
+        )])
+        .await;
+        let a = Agent::open(&s.url("app", "/")).await;
+        for seen in [
+            "after the form",
+            "indented inline",
+            "clipped inline",
+            "clip without a position",
+            "coloured again",
+            "visible again",
+        ] {
+            assert!(a.last.contains(seen), "{seen}: {}", a.last);
+        }
+        assert!(!a.last.contains("HID"), "{}", a.last);
+        a.close().await;
+    });
+}
+
 #[test]
 fn page_text_cannot_forge_structure() {
     run(async {

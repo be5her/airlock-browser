@@ -12,6 +12,7 @@
     return (o) => g.call(o);
   };
   const childNodesOf = getter(Node.prototype, 'childNodes');
+  const nextOf = getter(Node.prototype, 'nextSibling');
   const parentNodeOf = getter(Node.prototype, 'parentNode');
   const isConnectedOf = getter(Node.prototype, 'isConnected');
   const elementsOf = getter(HTMLFormElement.prototype, 'elements');
@@ -158,7 +159,19 @@
 
   // Query strings and fragments routinely carry tokens, so only their presence
   // is reported.
+  // Pages repeat their links, and are read again and again.
+  let shortUrls = new Map();
+  let shortBase = '';
   const shortUrl = (href) => {
+    if (shortBase !== document.baseURI || shortUrls.size > 5000) {
+      shortBase = document.baseURI;
+      shortUrls = new Map();
+    }
+    let short = shortUrls.get(href);
+    if (short === undefined) shortUrls.set(href, short = shortenUrl(href));
+    return short;
+  };
+  const shortenUrl = (href) => {
     try {
       const u = new URL(href, document.baseURI);
       if (u.protocol === 'javascript:') return '';
@@ -220,20 +233,26 @@
   const SAFE_CLIP = /^(none|auto|)$/;
   // Styles that hide content from people but not from a DOM walk: a favourite
   // spot for injected instructions.
-  const concealed = (el, cs, native) => {
+  // Every style that is looked up costs, so nothing is that has no effect on the element.
+  const concealed = (el, cs, display, native) => {
     if (native) return false;
     if (parseFloat(cs.opacity) < 0.05) return true;
-    if (parseFloat(cs.fontSize) < 1 && !el.childElementCount) return true;
+    if (!el.childElementCount && parseFloat(cs.fontSize) < 1) return true;
     if (cs.clipPath.startsWith('inset(') && /inset\((100|[5-9]\d)%/.test(cs.clipPath)) return true;
-    if (cs.transform !== 'none' && /^matrix\(0, 0, 0, 0,/.test(cs.transform)) return true;
-    if (parseFloat(cs.textIndent) < -200) return true;
+    const inline = display === 'inline';
+    if (!inline) {
+      const transform = cs.transform;
+      if (transform !== 'none' && /^matrix\(0, 0, 0, 0,/.test(transform)) return true;
+      if (parseFloat(cs.textIndent) < -200) return true;
+    }
     if (el.parentElement?.tagName === 'DETAILS' && !el.checkVisibility()) return true;
-    const positioned = cs.position !== 'static';
-    const clips = cs.overflowX !== 'visible' || cs.overflowY !== 'visible' || !SAFE_CLIP.test(cs.clip);
+    const position = cs.position;
+    const positioned = position !== 'static';
+    const clips = !inline && (cs.overflow !== 'visible' || (position === 'absolute' || position === 'fixed') && !SAFE_CLIP.test(cs.clip));
     if (!positioned && !clips) return false;
     const r = rectOf(el);
     if (clips && r.width <= 1 && r.height <= 1) return true;
-    if (clips && (r.width < 1 || r.height < 1) && cs.display !== 'inline') return true;
+    if (clips && (r.width < 1 || r.height < 1)) return true;
     return positioned && (r.right + scrollX < -200 || r.bottom + scrollY < -200 || r.left + scrollX > innerWidth * 4);
   };
 
@@ -259,24 +278,25 @@
         if (a.length) { for (const c of a) walk(c, st); return; }
       }
       const shut = el.tagName === 'DETAILS' && !el.open;
-      for (const c of childNodesOf(el)) if (!shut || c.nodeType === 1) walk(c, st);
+      for (let c = el.firstChild; c; c = nextOf(c)) if (!shut || c.nodeType === 1) walk(c, st);
     };
 
-    // st: { vis: text here is visible, ptr: an ancestor already is a pointer target }
+    // st: { vis(): text here is visible, ptr: an ancestor already is a pointer target }
     const walk = (node, st) => {
       if (budget-- <= 0) { truncated = true; return; }
       if (isForm(node)) {
         const cs = getComputedStyle(node);
-        if (cs.display === 'none' || concealed(node, cs, false)) return;
+        const display = cs.display;
+        if (display === 'none' || concealed(node, cs, display, false)) return;
         flush();
         const name = attr(node, 'aria-label');
         lines.push(`== form${name ? ' ' + quote(name, 60) : ''} ==`);
-        for (const c of childNodesOf(node)) walk(c, { vis: cs.visibility === 'visible', ptr: st.ptr });
+        for (const c of childNodesOf(node)) walk(c, { vis: () => cs.visibility === 'visible', ptr: st.ptr });
         flush();
         return;
       }
       if (node.nodeType === 3) {
-        if (st.vis && node.data.trim()) buf += clean(node.data);
+        if (node.data.trim() && st.vis()) buf += clean(node.data);
         else if (buf && !buf.endsWith(' ')) buf += ' ';
         return;
       }
@@ -285,27 +305,29 @@
       const tag = el.tagName;
       if (SKIP.has(tag)) { if (tag === 'BR') flush(); return; }
       const cs = getComputedStyle(el);
-      if (cs.display === 'none') return;
+      const display = cs.display;
+      if (display === 'none') return;
       // Text painted in no colour at all is not there for people.
-      const vis = cs.visibility === 'visible' && !(/^rgba\(.*, 0\)$/.test(cs.color) && cs.backgroundClip !== 'text');
+      let painted;
+      const vis = () => painted ??= cs.visibility === 'visible' && !(/^rgba\(.*, 0\)$/.test(cs.color) && cs.backgroundClip !== 'text');
 
       let role = roleOf(el);
       const native = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
-      if (concealed(el, cs, native)) return;
-      if (!role && vis && tag !== 'IFRAME' && el !== document.body && el !== document.documentElement) {
-        if (!st.ptr && cs.cursor === 'pointer' || el.hasAttribute('onclick')) role = 'clickable';
-        // Focusable on purpose and holding nothing else to click: a custom control.
-        else if (el.getAttribute('tabindex') === '0' && !el.querySelector(INTERACTIVE)) role = 'clickable';
+      if (concealed(el, cs, display, native)) return;
+      if (!role && tag !== 'IFRAME' && el !== document.body && el !== document.documentElement) {
+        const clickable = !st.ptr && cs.cursor === 'pointer' || el.hasAttribute('onclick')
+          // Focusable on purpose and holding nothing else to click: a custom control.
+          || el.getAttribute('tabindex') === '0' && !el.querySelector(INTERACTIVE);
+        if (clickable && vis()) role = 'clickable';
       }
 
-      const display = cs.display;
       const block = !(display.startsWith('inline') || display === 'contents' || display === 'table-cell');
       if (display === 'table-cell' && buf.trim() && !buf.endsWith('| ')) buf += ' | ';
 
       const h = /^H([1-6])$/.exec(tag) || (el.getAttribute('role') === 'heading' ? [0, el.getAttribute('aria-level') || '2'] : null);
       const lmRole = (el.getAttribute('role') || '').toLowerCase();
       const lm = LANDMARK_ROLES.has(lmRole) ? lmRole : LANDMARK[tag];
-      if (lm && vis) {
+      if (lm && vis()) {
         flush();
         const n = el.getAttribute('aria-label') || '';
         lines.push(`== ${lm}${n ? ' ' + quote(n, 60) : ''} ==`);
@@ -313,7 +335,7 @@
 
       if (el === active) focused = el;
 
-      if (role && vis) {
+      if (role && vis()) {
         const name = nameOf(el);
         const r = el.getBoundingClientRect();
         const sized = r.width > 0 && r.height > 0;
@@ -328,14 +350,14 @@
           else walkChildren(el, { vis, ptr: true });
         } else walkChildren(el, { vis, ptr: true });
       } else if (tag === 'IMG') {
-        if (el.alt && vis) buf += ` (img ${quote(el.alt, 80)}) `;
+        if (el.alt && vis()) buf += ` (img ${quote(el.alt, 80)}) `;
       } else if (tag === 'svg' || tag === 'SVG') {
         const t = el.getAttribute('aria-label') || el.querySelector('title')?.textContent;
-        if (t && vis) buf += ` (img ${quote(t, 80)}) `;
+        if (t && vis()) buf += ` (img ${quote(t, 80)}) `;
       } else if (tag === 'CANVAS' || tag === 'VIDEO' || tag === 'AUDIO') {
         buf += ` [${tagOfDoc}${idOf(el)} ${tag.toLowerCase()}] `;
       } else if (tag === 'IFRAME' || tag === 'FRAME') {
-        if (vis) { flush(); lines.push(`(iframe ${quote(el.title || el.name || '', 60)} ${shortUrl(el.src)})`); }
+        if (vis()) { flush(); lines.push(`(iframe ${quote(el.title || el.name || '', 60)} ${shortUrl(el.src)})`); }
       } else {
         walkChildren(el, { vis, ptr: st.ptr || role === 'clickable' });
       }
@@ -345,7 +367,7 @@
       }
     };
 
-    if (document.body) walk(document.body, { vis: true, ptr: false });
+    if (document.body) walk(document.body, { vis: () => true, ptr: false });
     flush();
     // Drop landmark headers that turned out to be empty.
     const out = lines.filter((l, i) => !(l.startsWith('== ') && (i + 1 >= lines.length || lines[i + 1].startsWith('== '))));

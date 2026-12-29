@@ -106,10 +106,15 @@ cargo run --release --example workflow -p airlock-core -- local --steps   # made
 cargo run --release --example workflow -p airlock-core -- live --steps    # public sites; run it rarely
 ```
 
-`--steps` shows where the time of each step went: `net` is the time in which a request of
-the step was open, `settle.*` what Airlock was waiting for. To compare two versions, keep a
-copy of `target/release/examples/workflow` of each. This runs them by turns, five times
-each, and also reports lines that only one of them read:
+`--steps` shows where the time of each step went: `net` is the time in which a request was
+open that the step waited for, `settle.*` what Airlock was waiting for. `--probe` also reads
+the page all the time, which slows the run down, and marks requests with a star after which
+the text changed. At the end it splits the run into the time for the documents, for requests
+that changed the text, for those that did not, and the rest. `--only 0,32,33` runs just
+these steps.
+
+To compare two versions, keep a copy of `target/release/examples/workflow` of each. This
+runs them by turns, five times each, and also reports lines that only one of them read:
 
 ```sh
 workflow compare local 5 old.exe new.exe

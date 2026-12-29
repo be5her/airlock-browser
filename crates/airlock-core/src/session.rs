@@ -13,7 +13,7 @@ use futures_util::future::join_all;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::account::Binding;
 use crate::approvals::{Approvals, Outcome, PageSays, Question};
@@ -34,6 +34,8 @@ const WATCH: &str = include_str!("watch.js");
 pub(crate) const HELD: Duration = Duration::from_secs(5 * 60);
 const MAIN_WORLD: &str = include_str!("main_world.js");
 const WORLD: &str = "airlock";
+/// How long nothing may happen for a page to be done. The same as in inject.js.
+const STILL: Duration = Duration::from_millis(60);
 pub(crate) const MAX_DOWNLOADS: u32 = 10;
 const MAX_DOWNLOAD_BYTES: u64 = 2 << 30;
 
@@ -53,6 +55,8 @@ pub struct Session {
     pub(crate) state: Mutex<State>,
     /// Serialises agent operations; holds what the agent last saw of each tab.
     pub(crate) op: tokio::sync::Mutex<HashMap<u32, PageView>>,
+    /// Told when the browser reported something about a tab.
+    changed: Notify,
     /// Whoever holds it asks about an ordinary change; the others wait for the answer.
     changes: tokio::sync::Mutex<()>,
 }
@@ -114,6 +118,8 @@ pub(crate) struct Consent {
     serial: u64,
     /// Requests and dialogs stopped until the user answers.
     pub held: u32,
+    /// How many of them the user has answered.
+    pub answers: u64,
     /// The last of these requests.
     pub waiting: String,
     /// Digests of requests the user did not agree to.
@@ -224,11 +230,21 @@ pub(crate) struct Tab {
     /// Requests that may have carried a form.
     pub posts: u32,
     watch: Watch,
+    /// The page listens to something that speaks without being asked.
+    listens: bool,
+    /// Its load event has come.
+    loaded: bool,
 }
 
 struct Pending {
     since: Instant,
     depth: u8,
+    program: bool,
+    /// The document of a frame in another process has arrived there. It is done when that
+    /// is parsed.
+    landed: bool,
+    /// The user was asked about it, so it can belong to an earlier step than this one.
+    asked: bool,
     /// Last time response headers or data arrived.
     fed: Option<Instant>,
 }
@@ -241,6 +257,8 @@ struct Watch {
     held: bool,
     /// When a watched request last finished, and how deep in the chain it was.
     last_end: Option<(Instant, u8)>,
+    /// When a script last arrived.
+    program: Option<Instant>,
     max_depth: u8,
     open: HashMap<RequestKey, Pending>,
     /// GET addresses already requested. Asking again is polling.
@@ -254,6 +272,7 @@ impl Watch {
             since: Instant::now(),
             held: false,
             last_end: None,
+            program: None,
             max_depth,
             open: HashMap::new(),
             polled: HashSet::new(),
@@ -261,7 +280,14 @@ impl Watch {
         }
     }
 
-    fn started(&mut self, key: RequestKey, page_loading: bool, method: &str, url: &str) {
+    fn started(
+        &mut self,
+        key: RequestKey,
+        page_loading: bool,
+        program: bool,
+        method: &str,
+        url: &str,
+    ) {
         let direct = page_loading || self.held || self.since.elapsed() < Duration::from_millis(150);
         if method == "GET" {
             // A follow-up that only changes the query is a poll with a cache buster.
@@ -279,21 +305,73 @@ impl Watch {
                 return;
             }
         }
+        let within =
+            |(k, p): (&RequestKey, &Pending)| (p.landed && k.0 == key.0).then_some(p.depth);
+        let frame = self.open.iter().find_map(within);
         let depth = match self.last_end {
             _ if direct => 0,
+            _ if frame.is_some() => frame.unwrap_or_default(),
             Some((at, depth)) if at.elapsed() < Duration::from_millis(100) => depth + 1,
             _ => return,
         };
         if depth <= self.max_depth {
             let since = Instant::now();
             let fed = None;
-            self.open.insert(key, Pending { since, depth, fed });
+            let p = Pending {
+                since,
+                depth,
+                program,
+                landed: false,
+                asked: false,
+                fed,
+            };
+            self.open.insert(key, p);
         }
+    }
+
+    /// The document of a frame arrived in the process with session `sid`. The end of its
+    /// request is not reported if that is not the one that asked for it.
+    fn landed(&mut self, sid: &Arc<str>, request: &str) {
+        let key = self.open.keys().find(|k| k.1 == request && k.0 != *sid);
+        if let Some(key) = key.cloned() {
+            let p = self.open.remove(&key);
+            let p = p.map(|p| Pending {
+                since: Instant::now(),
+                landed: true,
+                fed: None,
+                ..p
+            });
+            self.open.extend(p.map(|p| ((sid.clone(), key.1), p)));
+        }
+    }
+
+    /// The document of the frames of `sid` is parsed.
+    fn parsed(&mut self, sid: &Arc<str>) {
+        let landed = |(k, p): (&RequestKey, &Pending)| (p.landed && k.0 == *sid).then(|| k.clone());
+        let done: Vec<_> = self.open.iter().filter_map(landed).collect();
+        done.iter().for_each(|k| self.ended(k));
+    }
+
+    /// The user has answered, which can be many steps after it was made.
+    fn released(&mut self, key: RequestKey) {
+        let p = Pending {
+            since: Instant::now(),
+            depth: 0,
+            program: false,
+            landed: false,
+            asked: true,
+            fed: None,
+        };
+        self.open.insert(key, p);
     }
 
     fn ended(&mut self, key: &RequestKey) {
         if let Some(p) = self.open.remove(key) {
-            self.last_end = Some((Instant::now(), p.depth));
+            let now = Instant::now();
+            self.last_end = Some((now, p.depth));
+            if p.program {
+                self.program = Some(now);
+            }
         }
     }
 
@@ -329,6 +407,27 @@ pub(crate) struct FrameRef {
     pub frame: String,
     pub sid: Arc<str>,
     pub n: u32,
+}
+
+/// What a tab is doing.
+enum Work {
+    Gone,
+    Busy(Why),
+    /// Nothing the browser knows of. The pages of `frames` are to be asked.
+    Quiet {
+        frames: Vec<String>,
+        /// Whether something may be going on that the thread of the page does not know of,
+        /// for the page to evaluate.
+        blind: &'static str,
+        before: Before,
+    },
+}
+
+/// Tells whether anything happened in between.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Before {
+    navigations: u64,
+    last_end: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -395,6 +494,7 @@ impl Session {
                 uploads: Vec::new(),
             }),
             op: tokio::sync::Mutex::new(HashMap::new()),
+            changed: Notify::new(),
             changes: tokio::sync::Mutex::new(()),
         })
     }
@@ -459,6 +559,8 @@ impl Session {
                         posted: false,
                         posts: 0,
                         watch: Watch::new(3),
+                        listens: false,
+                        loaded: false,
                     },
                 );
                 // A popup nobody asked for must not hijack what the agent is doing.
@@ -594,6 +696,8 @@ impl Session {
             {
                 t.ready = true;
             }
+            drop(st);
+            this.changed.notify_waiters();
         });
     }
 
@@ -864,6 +968,7 @@ impl Session {
             }
         };
         let id = p["requestId"].clone();
+        let key = (sid.clone(), str_of(p, "networkId").to_string());
         let Some(kind) = kind else {
             if own && agents {
                 push_notice(
@@ -916,7 +1021,7 @@ impl Session {
         let serial = st.consent.serial;
         drop(st);
         let fields = body.map(body_fields).unwrap_or_default();
-        let key = format!("request {kind:?} {digest:x?}");
+        let asks = format!("request {kind:?} {digest:x?}");
         let (this, sid, url) = (self.clone(), sid.clone(), url.to_string());
         tokio::spawn(async move {
             // Ordinary changes come in bunches, and one answer is enough for a bunch.
@@ -947,7 +1052,7 @@ impl Session {
             // The request itself waits, so there is no hurry.
             let got = match settled {
                 Some(o) => o,
-                None => this.ask(q, key, None, None).await,
+                None => this.ask(q, asks, None, None).await,
             };
             {
                 let mut st = this.state.lock();
@@ -968,6 +1073,8 @@ impl Session {
                     );
                 }
             }
+            // First, so that nobody finds the page idle in between.
+            this.answered(tab, Some(key));
             if got == Outcome::Allowed {
                 this.cdp.send(
                     Some(&sid),
@@ -977,19 +1084,25 @@ impl Session {
             } else {
                 this.fail_request(&sid, &id);
             }
-            this.answered(tab);
         });
         true
     }
 
-    /// One thing less that waits for the user. What it stopped starts only now.
-    fn answered(&self, tab: u32) {
-        let mut st = self.state.lock();
+    /// One thing less that waits for the user. What it stopped starts only now, be it a
+    /// request or what a dialog held up.
+    fn answered(&self, tab: u32, request: Option<RequestKey>) {
+        let mut guard = self.state.lock();
+        let st = &mut *guard;
         st.consent.held -= 1;
+        st.consent.answers += 1;
+        let request = request.filter(|k| st.net.is_open(k));
         if let Some(t) = st.tabs.get_mut(&tab) {
             let now = Instant::now();
             t.watch.since = now;
             t.watch.open.values_mut().for_each(|p| p.since = now);
+            if let Some(key) = request {
+                t.watch.released(key);
+            }
         }
     }
 
@@ -1034,7 +1147,7 @@ impl Session {
             }
             this.cdp
                 .send(Some(&sid), "Page.handleJavaScriptDialog", reply);
-            this.answered(tab);
+            this.answered(tab, None);
         });
     }
 
@@ -1089,6 +1202,11 @@ impl Session {
     }
 
     pub(crate) fn detach(&self, sid: &str) {
+        self.forget_target(sid);
+        self.changed.notify_waiters();
+    }
+
+    fn forget_target(&self, sid: &str) {
         let mut st = self.state.lock();
         st.blank.remove(sid);
         let Some(tab) = st.sids.remove(sid) else {
@@ -1127,6 +1245,11 @@ impl Session {
     }
 
     pub(crate) fn on_event(self: &Arc<Self>, sid: &Arc<str>, method: &str, p: &Value) {
+        self.handle_event(sid, method, p);
+        self.changed.notify_waiters();
+    }
+
+    fn handle_event(self: &Arc<Self>, sid: &Arc<str>, method: &str, p: &Value) {
         // Needs an answer whatever state the tab is in: the page waits for it.
         if method == "Fetch.requestPaused" {
             if !self.intercept(sid, p) {
@@ -1195,7 +1318,12 @@ impl Session {
                     tab.expecting = false;
                     tab.hung = false;
                     tab.watch = Watch::new(5);
+                    tab.listens = false;
+                    tab.loaded = false;
                     tab.frames.clear();
+                }
+                if parent.is_some() || *sid != tab.sid {
+                    tab.watch.landed(sid, str_of(f, "loaderId"));
                 }
                 let order = tab.frames.len() as u32;
                 let entry = tab.frames.entry(id).or_insert(Frame {
@@ -1236,6 +1364,12 @@ impl Session {
             "Page.domContentEventFired" if *sid == tab.sid => {
                 tab.dom_ready = true;
                 tab.watch.since = Instant::now();
+            }
+            "Page.domContentEventFired" => tab.watch.parsed(sid),
+            // By then the page's scripts have run.
+            "Page.loadEventFired" if *sid == tab.sid => {
+                tab.loaded = true;
+                tab.watch.program = None;
             }
             "Page.javascriptDialogOpening" if !self.interactive && st.control.user => {
                 st.control.dialog = Some(OpenDialog {
@@ -1327,7 +1461,10 @@ impl Session {
                 if matches!(kind, "Document" | "XHR" | "Fetch" | "Script" | "Stylesheet") {
                     let req = &p["request"];
                     let (method, url) = (str_of(req, "method"), str_of(req, "url"));
-                    tab.watch.started(key.clone(), !tab.dom_ready, method, url);
+                    let loading = !tab.dom_ready;
+                    let program = kind == "Script" || url.ends_with(".wasm");
+                    tab.watch
+                        .started(key.clone(), loading, program, method, url);
                     timing::request(&key.1, true, url);
                     tab.posts += u32::from(kind == "Document" || method != "GET");
                     if kind == "Document" && p["frameId"] == tab.main_frame.as_str() {
@@ -1347,6 +1484,7 @@ impl Session {
                     );
                 }
             }
+            "Network.webSocketCreated" => tab.listens = true,
             "Network.responseReceived" => {
                 let r = &p["response"];
                 let status = r["status"].as_u64().unwrap_or(0) as u16;
@@ -1354,7 +1492,10 @@ impl Session {
                     tab.status = Some(status);
                 }
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
-                tab.watch.fed(&key);
+                // The document of a frame may have to wait for a process of its own.
+                if p["type"] != "Document" || p["frameId"] == tab.main_frame.as_str() {
+                    tab.watch.fed(&key);
+                }
                 st.net.responded(&key, status, str_of(r, "mimeType"));
             }
             "Network.dataReceived" => {
@@ -1590,6 +1731,8 @@ impl Session {
         let target = str_of(&r, "targetId").to_string();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
             {
                 let st = self.state.lock();
                 if let Some((id, _)) = st
@@ -1603,7 +1746,7 @@ impl Session {
             if Instant::now() > deadline {
                 return Err(Error::new(Code::Timeout, "the new tab never became ready"));
             }
-            tokio::time::sleep(Duration::from_millis(4)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(50), changed).await;
         }
     }
 
@@ -2002,19 +2145,17 @@ impl Session {
         Ok(view)
     }
 
-    /// Waits until the page has reacted: navigation finished, requests answered,
-    /// DOM quiet. Returns as soon as that holds.
+    /// Waits until the page has reacted: navigation finished, requests answered, nothing
+    /// left to do. Returns as soon as that holds.
     pub(crate) async fn settle(&self, tab: u32, frame: Option<&str>, cap: Duration) -> Settled {
         const TICK: Duration = Duration::from_millis(12);
-        const NET_QUIET: Duration = Duration::from_millis(60);
-        const DOM_QUIET_MS: f64 = 60.0;
+        /// Tickers and animations never go quiet; don't insist.
+        const RESTLESS: Duration = Duration::from_millis(500);
+        const PATIENCE: Duration = Duration::from_millis(2500);
         let start = Instant::now();
-        let mut dom_since: Option<Instant> = None;
+        let mut quiet_since: Option<Instant> = None;
         let mut reasons = Reasons::new();
-        // Give handlers a moment to start a request or a navigation.
-        tokio::time::sleep(Duration::from_millis(10)).await;
         self.input_done(tab, frame).await;
-        let mut confirmed = false;
         let mut why = Why::Quiet;
         loop {
             reasons.spent(why);
@@ -2022,81 +2163,157 @@ impl Session {
             if start.elapsed() > cap {
                 return Settled { timed_out: true };
             }
-            enum S {
-                Gone,
-                Busy(Why),
-                Quiet(String),
-            }
-            let s = {
-                let mut st = self.state.lock();
-                // The user decides now how it goes on, and that can take a while.
-                let waiting = st.consent.held > 0;
-                match st.tabs.get_mut(&tab) {
-                    None => S::Gone,
-                    Some(t) if t.crashed || waiting => S::Gone,
-                    Some(t) => {
-                        let patience = if t.dom_ready {
-                            Duration::from_secs(3)
-                        } else {
-                            Duration::from_secs(15)
-                        };
-                        let going = |t: Instant| t.elapsed() < Duration::from_secs(1);
-                        if !t.ready || !t.dom_ready || t.going.is_some_and(going) {
-                            S::Busy(Why::Loading)
-                        } else if t.watch.busy(patience) {
-                            S::Busy(Why::Requests)
-                        } else if t
-                            .watch
-                            .last_end
-                            .is_some_and(|(at, _)| at.elapsed() < NET_QUIET)
-                        {
-                            S::Busy(Why::Follow)
-                        } else {
-                            S::Quiet(match frame {
-                                Some(f) if t.frames.contains_key(f) => f.to_string(),
-                                _ => t.main_frame.clone(),
-                            })
-                        }
-                    }
-                }
-            };
-            match s {
-                S::Gone => return Settled { timed_out: false },
-                S::Busy(w) => {
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let (frames, blind, before) = match self.at_work(tab, frame) {
+                Work::Gone => return Settled { timed_out: false },
+                Work::Busy(w) => {
                     why = w;
-                    dom_since = None;
-                    confirmed = false;
+                    quiet_since = None;
+                    // Patience runs out without an event.
+                    let _ = tokio::time::timeout(TICK, changed).await;
+                    continue;
                 }
-                S::Quiet(_) if confirmed => return Settled { timed_out: false },
-                S::Quiet(main) => {
-                    let since = *dom_since.get_or_insert_with(Instant::now);
-                    // Tickers and animations never go quiet; don't insist.
-                    if since.elapsed() > Duration::from_millis(500) {
-                        return Settled { timed_out: false };
+                Work::Quiet {
+                    frames,
+                    blind,
+                    before,
+                } => (frames, blind, before),
+            };
+            let since = *quiet_since.get_or_insert_with(Instant::now);
+            let restless = RESTLESS.saturating_sub(since.elapsed());
+            if restless.is_zero() {
+                return Settled { timed_out: false };
+            }
+            let age = before
+                .last_end
+                .map_or(1e9, |t| t.elapsed().as_secs_f64() * 1e3);
+            let ask = |frame: String, top: bool, limit: Duration| async move {
+                let call = format!("rest({age}, () => {blind}, {top}, {})", limit.as_millis());
+                self.ask_once(tab, &frame, &call).await
+            };
+            let mut frames = frames.into_iter();
+            let first = frames.next().unwrap_or_default();
+            // Other sites' frames run by themselves. They get as much time as it takes to
+            // see that they are still.
+            const OTHERS: Duration = Duration::from_millis(70);
+            let others =
+                join_all(frames.map(|f| tokio::time::timeout(OTHERS * 2, ask(f, false, OTHERS))));
+            let left = cap.saturating_sub(start.elapsed());
+            let all = async { tokio::join!(ask(first, true, restless), others) };
+            let first = tokio::select! {
+                r = tokio::time::timeout(left.min(PATIENCE), all) => match r {
+                    Ok((first, _)) => first,
+                    // Out of time, which says nothing about the page.
+                    Err(_) if left < PATIENCE => return Settled { timed_out: true },
+                    Err(_) => {
+                        self.unresponsive(tab);
+                        return Settled { timed_out: true };
                     }
-                    let left = cap.saturating_sub(start.elapsed());
-                    let ask = self.page_call(tab, &main, "quietFor()");
-                    const PATIENCE: Duration = Duration::from_millis(2500);
-                    let quiet = match tokio::time::timeout(left.min(PATIENCE), ask).await {
-                        Ok(r) => r.ok().and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        // Out of time, which says nothing about the page.
-                        Err(_) if left < PATIENCE => return Settled { timed_out: true },
-                        Err(_) => {
-                            self.unresponsive(tab);
-                            return Settled { timed_out: true };
-                        }
-                    };
-                    if quiet >= DOM_QUIET_MS {
-                        // Requests the page started before answering may still be queued
-                        // on our side.
-                        self.cdp.caught_up().await;
-                        confirmed = true;
-                        continue;
-                    }
+                },
+                () = self.dialog_asks(tab) => continue,
+            };
+            match first {
+                Ok(v) if v == true => {}
+                Ok(_) => return Settled { timed_out: false },
+                // The document went away.
+                Err(_) => {
+                    let _ = tokio::time::timeout(TICK, changed).await;
+                    continue;
                 }
             }
-            tokio::time::sleep(TICK).await;
+            // Requests the page started before answering may still be queued on our side.
+            self.cdp.caught_up().await;
+            match self.at_work(tab, frame) {
+                Work::Quiet { before: now, .. } if now == before => {
+                    return Settled { timed_out: false };
+                }
+                _ => continue,
+            }
         }
+    }
+
+    /// What a tab is doing, as far as the browser told us.
+    fn at_work(&self, tab: u32, frame: Option<&str>) -> Work {
+        let mut guard = self.state.lock();
+        let st = &mut *guard;
+        // The user decides now how it goes on, and that can take a while.
+        let waiting = st.consent.held > 0;
+        let (sids, tabs) = (&st.sids, &mut st.tabs);
+        let Some(t) = tabs.get_mut(&tab).filter(|t| !t.crashed && !waiting) else {
+            return Work::Gone;
+        };
+        let patience = if t.dom_ready {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(15)
+        };
+        let going = |t: Instant| t.elapsed() < Duration::from_secs(1);
+        if !t.ready || !t.dom_ready || t.going.is_some_and(going) {
+            return Work::Busy(Why::Loading);
+        }
+        if t.watch.busy(patience) {
+            return Work::Busy(Why::Requests);
+        }
+        let first = match frame {
+            Some(f) if t.frames.contains_key(f) => f,
+            _ => &t.main_frame,
+        };
+        let mut frames = vec![first.to_string()];
+        let mut asked = HashSet::from([t.frames.get(first).map(|f| f.sid.clone())]);
+        let mut all: Vec<_> = t.frames.iter().collect();
+        all.sort_by_key(|(_, f)| f.order);
+        for (id, f) in all {
+            // One of each process will do.
+            if frames.len() < 9 && asked.insert(Some(f.sid.clone())) {
+                frames.push(id.clone());
+            }
+        }
+        let before = Before {
+            navigations: t.navigations,
+            last_end: t.watch.last_end.map(|(at, _)| at),
+        };
+        // Programs are translated outside of the page's thread, workers have their own, and
+        // what comes over a socket nobody announces.
+        let worker = |s: &Arc<str>| !t.frames.values().any(|f| f.sid == *s);
+        let blind = if t.listens || sids.iter().any(|(s, on)| *on == tab && worker(s)) {
+            "true"
+        } else {
+            match t.watch.program {
+                Some(at) if at.elapsed() >= STILL => "false",
+                Some(_) if t.loaded => "true",
+                // The page is loaded only when those have run.
+                Some(_) => "document.readyState !== 'complete'",
+                None => "false",
+            }
+        };
+        Work::Quiet {
+            frames,
+            blind,
+            before,
+        }
+    }
+
+    /// Evaluates `__airlock.<call>` in a frame, unless its document goes away.
+    async fn ask_once(&self, tab: u32, frame: &str, call: &str) -> Result<Value, CdpError> {
+        let done = async {
+            let (_, ctx) = self.ensure_world(tab, frame).await?;
+            let sid = self
+                .with_tab(tab, |t| t.frames.get(frame).map(|f| f.sid.clone()))
+                .ok()
+                .flatten()
+                .ok_or_else(|| lost("No frame"))?;
+            self.eval_in(&sid, ctx, &format!("__airlock.{call}")).await
+        };
+        let r = done.await;
+        if r.as_ref().is_err_and(CdpError::is_context_lost) {
+            let _ = self.with_tab(tab, |t| {
+                if let Some(f) = t.frames.get_mut(frame) {
+                    f.doc = None;
+                }
+            });
+        }
+        r
     }
 
     /// Waits until the page has handled the input and everything it started then has
@@ -2105,17 +2322,32 @@ impl Session {
         if self.state.lock().consent.held > 0 {
             return;
         }
-        let Ok(Some(frame)) = self.with_tab(tab, |t| {
-            t.watch.held.then(|| match frame {
+        let Ok(Some((frame, navigations))) = self.with_tab(tab, |t| {
+            let frame = match frame {
                 Some(f) if t.frames.contains_key(f) => f.to_string(),
                 _ => t.main_frame.clone(),
-            })
+            };
+            t.watch.held.then_some((frame, t.navigations))
         }) else {
             return;
         };
         // A page that is on its way out never answers; its successor counts anyway.
-        let ask = self.page_call(tab, &frame, "quietFor()");
-        let _ = tokio::time::timeout(Duration::from_millis(500), ask).await;
+        let left = async {
+            loop {
+                let mut changed = std::pin::pin!(self.changed.notified());
+                changed.as_mut().enable();
+                let on = self.with_tab(tab, |t| t.dom_ready && t.navigations == navigations);
+                if !on.unwrap_or(false) {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        tokio::select! {
+            _ = self.ask_once(tab, &frame, "quietFor()") => {}
+            () = left => {}
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
         self.cdp.caught_up().await;
         let _ = self.with_tab(tab, |t| {
             t.watch.held = false;
@@ -2127,7 +2359,12 @@ impl Session {
     pub(crate) fn watch(&self, tab: u32, fresh: bool) {
         let _ = self.with_tab(tab, |t| {
             if fresh && t.dom_ready {
-                t.watch = Watch::new(3);
+                let mut open = std::mem::take(&mut t.watch.open);
+                open.retain(|_, p| p.asked);
+                t.watch = Watch {
+                    open,
+                    ..Watch::new(3)
+                };
             } else {
                 t.watch.held = true;
                 t.watch.polled.clear();
@@ -2149,10 +2386,12 @@ impl Session {
             .call(None, "Target.closeTarget", json!({ "targetId": target }))
             .await?;
         for _ in 0..100 {
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
             if !self.state.lock().tabs.contains_key(&tab) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(10), changed).await;
         }
         Ok(())
     }
@@ -2179,7 +2418,7 @@ impl Session {
     /// A shorter wait for steps that rarely cause more than a local update:
     /// returns at once unless a request or navigation started.
     pub(crate) async fn settle_briefly(&self, tab: u32, frame: Option<&str>, cap: Duration) {
-        tokio::time::sleep(Duration::from_millis(8)).await;
+        self.input_done(tab, frame).await;
         let busy = self
             .with_tab(tab, |t| !t.dom_ready || !t.watch.open.is_empty())
             .unwrap_or(false);

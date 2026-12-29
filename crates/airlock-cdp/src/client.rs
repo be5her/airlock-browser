@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 #[derive(Debug, thiserror::Error, Clone)]
 pub enum CdpError {
@@ -93,6 +93,8 @@ struct Shared {
     out: std::sync::mpsc::Sender<Vec<u8>>,
     events_received: AtomicU64,
     events_handled: AtomicU64,
+    /// Told about every handled event.
+    handled: Notify,
     closed: AtomicBool,
     closed_tx: watch::Sender<bool>,
 }
@@ -104,6 +106,7 @@ impl Shared {
                 let _ = p.tx.send(Err(CdpError::Closed));
             }
             let _ = self.closed_tx.send(true);
+            self.handled.notify_waiters();
         }
     }
 }
@@ -128,6 +131,7 @@ impl Cdp {
             out: out_tx,
             events_received: AtomicU64::new(0),
             events_handled: AtomicU64::new(0),
+            handled: Notify::new(),
             closed: AtomicBool::new(false),
             closed_tx,
         });
@@ -265,6 +269,7 @@ impl Cdp {
     /// Called by the event consumer after each event.
     pub fn event_handled(&self) {
         self.shared.events_handled.fetch_add(1, Ordering::SeqCst);
+        self.shared.handled.notify_waiters();
     }
 
     /// Resolves once every event received so far has been handled. The browser
@@ -272,8 +277,14 @@ impl Cdp {
     /// this guarantees that state derived from events is at least that recent.
     pub async fn caught_up(&self) {
         let target = self.shared.events_received.load(Ordering::SeqCst);
-        while self.shared.events_handled.load(Ordering::SeqCst) < target && !self.is_closed() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        loop {
+            // Listening before looking, so that nothing falls in between.
+            let mut handled = std::pin::pin!(self.shared.handled.notified());
+            handled.as_mut().enable();
+            if self.shared.events_handled.load(Ordering::SeqCst) >= target || self.is_closed() {
+                return;
+            }
+            handled.await;
         }
     }
 

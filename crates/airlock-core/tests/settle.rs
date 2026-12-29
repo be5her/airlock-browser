@@ -1,0 +1,224 @@
+//! A step returns once the page is done with it, and not before: what comes late has to be
+//! in the answer, whichever way it comes.
+mod support;
+
+use std::time::Instant;
+
+use serde_json::json;
+use support::*;
+
+/// Clicks "Go" on a page with this script, and checks what the answer has.
+async fn go(s: &Site, path: &str, want: &str) {
+    let mut a = Agent::open(&s.url("app", path)).await;
+    let go = a.find("button \"Go\"");
+    for turn in 0..3 {
+        let said = a.act(json!([{ "action": "click", "ref": go }])).await;
+        assert!(said.contains(&format!("{want} {turn}")), "{path}: {said}");
+    }
+    a.close().await;
+}
+
+fn page(script: &str) -> Response {
+    html(&format!(
+        "<button onclick=go()>Go</button><p id=out>-</p><script>
+        let n = 0;
+        const say = (t) => out.textContent = t + ' ' + n++;
+        const later = (ms, f) => setTimeout(f, ms);
+        {script}</script>"
+    ))
+}
+
+/// One letter per 40 ms.
+const TIMERS: &str = "const go = () => {
+    out.textContent = '';
+    const step = (i) => later(40, () => i < 4 ? (out.append('.'), step(i + 1)) : say('four steps'));
+    step(0);
+}";
+const TIMER: &str = "const go = () => later(25, () => say('a timer'))";
+const FETCHES: &str = "const go = async () => {
+    for (let i = 0; i < 3; i++) await (await fetch('/api/' + i + '?' + Math.random())).text();
+    later(30, () => say('three answers'));
+}";
+const WORKER: &str = "const w = new Worker(URL.createObjectURL(new Blob([
+    'onmessage = () => { setTimeout(() => postMessage(1), 10) }'])));
+    w.onmessage = () => say('a worker');
+    const go = () => { out.textContent = 'working'; w.postMessage(1); }";
+const STORE: &str = "let db;
+    const open = indexedDB.open('notes', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('notes');
+    open.onsuccess = () => db = open.result;
+    const go = () => {
+        out.textContent = 'saving';
+        let left = 5;
+        const put = () => {
+            const t = db.transaction('notes', 'readwrite');
+            t.objectStore('notes').put(left, 'left');
+            t.oncomplete = () => --left ? put() : say('saved');
+        };
+        put();
+    }";
+const DIGEST: &str = "const go = async () => {
+    out.textContent = 'hashing';
+    let d = new Uint8Array(1e6);
+    for (let i = 0; i < 5; i++) await crypto.subtle.digest('SHA-512', d);
+    say('a digest');
+}";
+const FRAMES: &str = "const go = () => {
+    let i = 0;
+    const f = () => {
+        out.textContent = i;
+        ++i < 8 ? requestAnimationFrame(f) : say('eight frames');
+    };
+    f();
+}";
+const SCRIPT: &str = "const go = () => {
+    const s = document.createElement('script');
+    s.src = '/late.js?' + Math.random();
+    document.head.append(s);
+}";
+
+async fn late_pages() -> Site {
+    site(|r| match r.path.split('?').next().unwrap_or_default() {
+        "/timers" => page(TIMERS),
+        "/timer" => page(TIMER),
+        "/fetches" => page(FETCHES),
+        "/worker" => page(WORKER),
+        "/store" => page(STORE),
+        "/digest" => page(DIGEST),
+        "/frames" => page(FRAMES),
+        "/script" => page(SCRIPT),
+        "/late.js" => typed("text/javascript", "later(35, () => say('a script'))").delay(60),
+        _ => typed("text/plain", "ok").delay(40),
+    })
+    .await
+}
+
+#[test]
+fn timers_are_waited_for() {
+    run(async {
+        let s = late_pages().await;
+        tokio::join!(
+            go(&s, "/timers", "four steps"),
+            go(&s, "/timer", "a timer"),
+            go(&s, "/frames", "eight frames"),
+        );
+    });
+}
+
+#[test]
+fn requests_and_what_they_lead_to_are_waited_for() {
+    run(async {
+        let s = late_pages().await;
+        tokio::join!(
+            go(&s, "/fetches", "three answers"),
+            go(&s, "/script", "a script"),
+        );
+    });
+}
+
+#[test]
+fn work_outside_of_the_page_is_waited_for() {
+    run(async {
+        let s = late_pages().await;
+        tokio::join!(
+            go(&s, "/worker", "a worker"),
+            go(&s, "/store", "saved"),
+            go(&s, "/digest", "a digest"),
+        );
+    });
+}
+
+#[test]
+fn a_page_is_there_with_everything_it_adds_by_itself() {
+    run(async {
+        let s = site(|r| match r.path.split('?').next().unwrap_or_default() {
+            "/late" => html(
+                "<p id=a>-</p><p id=b>-</p><script>
+                setTimeout(() => { a.textContent = 'by a timer'; }, 30);
+                fetch('/data').then((r) => r.text()).then((t) => setTimeout(() => {
+                    b.textContent = t;
+                    const s = document.createElement('script');
+                    s.src = '/more.js';
+                    document.head.append(s);
+                }, 15));
+                </script><script async src=/async.js></script><p id=c>-</p><p id=d>-</p>",
+            ),
+            "/data" => typed("text/plain", "by a request").delay(80),
+            "/more.js" => typed("text/javascript", "c.textContent = 'by its script'").delay(80),
+            "/async.js" => {
+                typed("text/javascript", "d.textContent = 'by an async script'").delay(40)
+            }
+            _ => html("<p>Start"),
+        })
+        .await;
+        let mut a = Agent::open(&s.url("app", "/")).await;
+        for i in 0..4 {
+            let url = s.url("app", &format!("/late?{i}"));
+            let said = a.act(json!([{ "action": "navigate", "url": url }])).await;
+            for want in ["a timer", "a request", "its script", "an async script"] {
+                assert!(said.contains(&format!("by {want}")), "{want}: {said}");
+            }
+        }
+        a.close().await;
+    });
+}
+
+/// Frames of other sites run in processes of their own, and nobody reports the end of the
+/// request for their document there.
+#[test]
+fn frames_of_other_sites_are_there_without_a_long_wait() {
+    run(async {
+        let s = site(|r| match r.path.split('?').next().unwrap_or_default() {
+            "/frame" => html(
+                "<p id=o>-</p><script src=/slow.js></script><script>
+                fetch('/data').then((r) => r.text()).then((t) => o.textContent = t);
+                </script>",
+            )
+            .delay(60),
+            "/slow.js" => typed("text/javascript", "1").delay(150),
+            "/data" => typed("text/plain", "words of the frame").delay(80),
+            _ => html(
+                "<button onclick=go()>Go</button><script>
+                const go = () => {
+                    document.querySelector('iframe')?.remove();
+                    const f = document.createElement('iframe');
+                    f.width = f.height = 300;
+                    f.src = location.href.replace('app.', 'other.').replace(/[/]$/, '/frame');
+                    document.body.append(f);
+                }</script>",
+            ),
+        })
+        .await;
+        let mut a = Agent::open(&s.url("app", "/")).await;
+        let go = a.find("button \"Go\"");
+        let mut fastest = f64::MAX;
+        for _ in 0..4 {
+            let start = Instant::now();
+            a.act(json!([{ "action": "click", "ref": go }])).await;
+            fastest = fastest.min(start.elapsed().as_secs_f64());
+            let page = a.page().await;
+            assert!(page.contains("words of the frame"), "{page}");
+        }
+        assert!(fastest < 0.9, "took {fastest} s");
+        a.close().await;
+    });
+}
+
+/// Nothing goes on, so there is nothing to wait for.
+#[test]
+fn a_still_page_answers_at_once() {
+    run(async {
+        let s = site(|_| html("<button onclick=\"o.textContent=++n\">Go</button><p id=o>-</p><script>let n=0</script>")).await;
+        let mut a = Agent::open(&s.url("app", "/")).await;
+        let go = a.find("button \"Go\"");
+        let mut took = Vec::new();
+        for _ in 0..15 {
+            let start = Instant::now();
+            a.act(json!([{ "action": "click", "ref": go }])).await;
+            took.push(start.elapsed().as_millis());
+        }
+        took.sort();
+        assert!(took[3] < 150, "{took:?}");
+        a.close().await;
+    });
+}

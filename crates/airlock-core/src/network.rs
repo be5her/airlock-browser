@@ -63,6 +63,10 @@ impl NetLog {
         self.pending.remove(key).filter(|p| p.json)
     }
 
+    pub fn is_open(&self, key: &RequestKey) -> bool {
+        self.pending.contains_key(key)
+    }
+
     pub fn forget(&mut self, key: &RequestKey) {
         self.pending.remove(key);
     }

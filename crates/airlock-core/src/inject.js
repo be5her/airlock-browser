@@ -53,6 +53,10 @@
   new MutationObserver(() => { lastMutation = performance.now(); })
     .observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
 
+  // Pages with a database wait for it without the thread knowing.
+  let stores = false;
+  globalThis.indexedDB?.databases?.().then((d) => { stores = d.length > 0; }, () => {});
+
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META', 'HEAD', 'TITLE', 'BR', 'WBR', 'SOURCE', 'TRACK', 'PARAM', 'DATALIST', 'OBJECT', 'EMBED']);
   const ROLES = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'slider', 'spinbutton', 'treeitem', 'gridcell']);
   const LANDMARK = { NAV: 'navigation', MAIN: 'main', ASIDE: 'complementary', DIALOG: 'dialog', FORM: 'form' };
@@ -358,7 +362,11 @@
 
   const seen = (el) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
 
-  const tick = () => new Promise((r) => { let d = false; const f = () => { if (!d) { d = true; r(); } }; requestAnimationFrame(f); setTimeout(f, 40); });
+  // The next frame. Frames out of sight get none, so not for long.
+  const tick = () => new Promise((r) => {
+    const late = setTimeout(() => { cancelAnimationFrame(next); r(); }, 40);
+    const next = requestAnimationFrame(() => { clearTimeout(late); r(); });
+  });
 
   const describe = (el) => {
     const role = roleOf(el) || el.tagName.toLowerCase();
@@ -811,13 +819,54 @@
   };
 
   const quietFor = () => performance.now() - lastMutation;
+
+  // Waits until the page is done, which is when nothing has happened for STILL ms, neither
+  // here nor on the network, where the last request ended `request` ms ago. One need not
+  // watch all that time: an idle callback is told for how long the thread has nothing to do,
+  // up to 50 ms, and that counts timers. As long as `blind` says so, something may be under way
+  // that the thread does not know of, so there one has to watch.
+  // False if it goes on and on.
+  //
+  // What has just been done may lead to something SOON ms later without a trace until then,
+  // and things like encryption take a MOMENT outside of the thread.
+  const STILL = 60;
+  const FREE = 47;
+  const SOON = 30;
+  const MOMENT = 10;
+  const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
+  const idleTime = (timeout) => new Promise((r) => { requestIdleCallback((d) => r(d.didTimeout ? 0 : d.timeRemaining()), { timeout }); });
+  const rest = async (request, blind, frame, limit) => {
+    const start = performance.now();
+    // Whatever waits for the next frame.
+    if (frame) await tick();
+    if (performance.now() - start < MOMENT) await pause(Math.ceil(start + MOMENT - performance.now()));
+    for (;;) {
+      let now = performance.now();
+      const until = () => Math.max(lastMutation + STILL, start - request + STILL, start + SOON);
+      if (now >= until()) return true;
+      if (now - start > limit) return false;
+      let free = 0;
+      if (!blind() && !stores) {
+        // Sooner it could not say enough, and asking again gets only what is left of the 50.
+        if (until() - now > FREE) {
+          await pause(Math.ceil(until() - now - FREE));
+          continue;
+        }
+        free = await idleTime(until() - now + 1);
+        now = performance.now();
+        if (now + free >= until()) return true;
+      }
+      const left = until() - now;
+      await pause(free ? Math.min(left, free + 1) : left);
+    }
+  };
   const factsOf = (n) => { const el = resolve(n); return el ? { facts: facts(el) } : { err: 'STALE_REF' }; };
   const activeFacts = () => { const a = deepActive(); return { facts: a ? facts(a) : null }; };
   const elementOf = (n) => resolve(n);
 
   globalThis.__airlock = {
     doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
-    scrollBy, reveal, hasText, textAround, quietFor, factsOf, summary, showImages, loginForm, fillLogin, pressLogin, activeFacts, elementOf, seen, hop, detail, mask, unmask,
+    scrollBy, reveal, hasText, textAround, quietFor, rest, factsOf, summary, showImages, loginForm, fillLogin, pressLogin, activeFacts, elementOf, seen, hop, detail, mask, unmask,
   };
   return tagOfDoc;
 }

@@ -326,8 +326,15 @@ impl Session {
     /// Runs a step and waits for the user if it raised a question on the way: a dialog,
     /// or requests.
     async fn consented_step(self: &Arc<Self>, step: &Step, quick: bool) -> Result<()> {
+        let answers = self.state.lock().consent.answers;
         let done = self.step(step, quick).await;
-        if self.state.lock().consent.held > 0 {
+        // What the user allows meanwhile starts only then, whether they still think now or
+        // have just answered.
+        let stopped = {
+            let c = &self.state.lock().consent;
+            c.held > 0 || c.answers != answers
+        };
+        if stopped {
             self.answers_in().await?;
             if let Ok(tab) = self.active_tab() {
                 self.after_action(tab, None).await;

@@ -40,19 +40,12 @@ pub(crate) enum Why {
     Loading,
     /// Requests of the step are open.
     Requests,
-    /// One has just ended and might lead to another.
-    Follow,
     /// The page may still be changing.
     Quiet,
 }
 
 impl Why {
-    const ALL: [&'static str; 4] = [
-        "settle.loading",
-        "settle.requests",
-        "settle.follow",
-        "settle.quiet",
-    ];
+    const ALL: [&'static str; 3] = ["settle.loading", "settle.requests", "settle.quiet"];
 }
 
 impl Reasons {

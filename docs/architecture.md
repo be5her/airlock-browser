@@ -237,6 +237,20 @@ It is no proof against somebody who can use the vault's key: such a program can 
 false record. While a vault with a passphrase is locked, new sessions without an account leave no record; those
 that were open before go on being recorded.
 
+**Looking for something.** The app's history page asks for a digest of every record: its
+sites, what was asked and answered, what was stopped or failed, and whether it is unchanged.
+A search decrypts the records again and looks through all of their text. Both work through a
+few records at a time, and nothing of it is written to disk: there is no index, digests stay
+in the window's memory, and they are gone when it closes or the accounts are locked. The
+account list guesses from the last session's digest that a login has expired, unless a newer
+one was saved since.
+
+**Copies outside.** The user can save one session as text. The window only names the
+session; the app writes the text and asks for the place with the system's dialog, after
+the window has said that the file is not encrypted. Neither agents nor pages can cause it. In
+the file, what came from pages is indented behind a mark, so that it cannot pass for
+an entry of its own.
+
 If the record cannot be written, because the disk is full or far too slow, agents go on.
 The record ends there and says that it is not complete.
 
@@ -253,7 +267,9 @@ the next call.
 The two windows load only the app's own files, under a content security policy without
 inline scripts or network access. Each may call only the commands it needs
 (`capabilities/`). Text from pages and agents is shown as text, set apart from Airlock's
-own words, without characters that reorder or hide it. The buttons of a question stay off
+own words, without characters that reorder or hide it. In the history, the marks that say
+what the user answered or Airlock stopped come from the record's own kinds of entry, never from
+text, and a step with a name Airlock does not know is shown as unknown. The buttons of a question stay off
 for a moment after it appears, and none is focused.
 
 Watching a session streams the live page. Taking over passes the user's mouse and keyboard

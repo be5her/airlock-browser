@@ -2,6 +2,7 @@ import { type FormEvent, useState } from "react";
 import { api, type Overview } from "./api";
 import { words } from "./text";
 import { Outcome, useTask } from "./ui";
+import { UpdatesCard } from "./Updates";
 
 function Copy({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -143,6 +144,7 @@ export function SettingsPage({ o, refresh }: { o: Overview; refresh: () => void 
       </section>
       <Passphrase o={o} refresh={refresh} />
       <Browser o={o} refresh={refresh} />
+      <UpdatesCard u={o.update} refresh={refresh} />
     </>
   );
 }

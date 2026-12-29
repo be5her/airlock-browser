@@ -1,0 +1,65 @@
+name: CI
+
+# Runs on every pull request and on main: the interface and the release scripts, the workspace's
+# tests on each platform there are installers for, and an update of an installed copy on Windows.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interface:
+    name: Interface and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/airlock-app/ui/package-lock.json
+      - run: npm ci --prefix crates/airlock-app/ui
+      - run: npm test --prefix crates/airlock-app/ui
+      - run: npm run build --prefix crates/airlock-app/ui
+      - run: node --test scripts/release/versioning.test.mjs
+
+  workspace:
+    name: Workspace (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Windows'
+        run: cargo fmt --all --check
+      - if: runner.os == 'Windows'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  update:
+    name: Install and update (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/airlock-app/ui/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci --prefix crates/airlock-app/ui
+      - run: node scripts/release/update-test.mjs
+        timeout-minutes: 45

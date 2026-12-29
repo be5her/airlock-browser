@@ -5,6 +5,7 @@
 
 mod commands;
 mod settings;
+mod updates;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -58,6 +59,7 @@ struct App {
     shown: Mutex<Option<String>>,
     /// Whatever sends pictures to the main window, by the number of its channel.
     watching: Mutex<Option<(u32, AbortHandle)>>,
+    updates: updates::Updates,
 }
 
 impl App {
@@ -245,6 +247,7 @@ fn quit(app: &AppHandle) {
         let state = app.state::<App>();
         let _last = state.replacing.lock().await;
         state.engine().shutdown().await;
+        updates::install_on_quit(&app).await;
         app.exit(0);
     });
 }
@@ -307,6 +310,7 @@ fn setup(app: &AppHandle, background: bool) -> Result<(), Box<dyn std::error::Er
         signing_in: Mutex::default(),
         shown: Mutex::default(),
         watching: Mutex::default(),
+        updates: updates::Updates::new(app),
     });
     // Made in advance, so that a question appears at once.
     window(app, APPROVALS, "approvals.html", |b| {
@@ -321,6 +325,7 @@ fn setup(app: &AppHandle, background: bool) -> Result<(), Box<dyn std::error::Er
     let handle = app.clone();
     tauri::async_runtime::spawn(async move { update_lock_item(&handle).await });
     warm_up(app);
+    tauri::async_runtime::spawn(updates::watch(app.clone()));
     if !background {
         show_main(app);
     }
@@ -336,7 +341,9 @@ fn main() {
         )
         .init();
     let is_background = |args: &[String]| args.iter().any(|a| a == "--background");
-    let background = is_background(&std::env::args().collect::<Vec<_>>());
+    let args: Vec<_> = std::env::args().collect();
+    // After an update the user has just asked for, the window comes back.
+    let background = is_background(&args) && !args.iter().any(|a| a == updates::UPDATED);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(
             move |app, args, _dir| {
@@ -346,6 +353,7 @@ fn main() {
             },
         ))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| setup(app.handle(), background))
         .on_window_event(|w, e| match (w.label(), e) {
             // The questions stay open; the main window lists them too.
@@ -402,6 +410,11 @@ fn main() {
             commands::set_passphrase,
             commands::save_settings,
             commands::apply_settings,
+            commands::check_updates,
+            commands::download_update,
+            commands::install_update,
+            commands::open_release,
+            commands::set_beta_builds,
         ])
         .build(tauri::generate_context!())
         .expect("the app can start");

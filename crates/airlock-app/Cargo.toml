@@ -18,11 +18,17 @@ tauri-build = "2"
 [dependencies]
 airlock-core.workspace = true
 parking_lot.workspace = true
+# The version and TLS that tauri-plugin-updater uses.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
 tempfile.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true

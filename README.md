@@ -17,6 +17,15 @@ Built in four phases, each on its own stacked branch.
 | 3 | `feature/phase-3-guard-app` | Sensitive-action gate, write firewall, desktop app with approvals and takeover |
 | 4 | `feature/phase-4-power` | Read-only copies of accounts, signing in again by itself, tamper-evident history |
 
+## Install
+
+Download the installer from the [latest release](https://github.com/be5her/airlock-browser/releases/latest).
+Airlock also needs Chrome, Chromium or Edge. The installers are not code-signed yet: on Windows, choose
+*More info* and *Run anyway*; on macOS, allow it under *System Settings → Privacy & Security*.
+
+On Windows, Airlock updates itself when you tell it to. On macOS and Linux it tells you about new
+versions. How releases are made is in [docs/releasing.md](docs/releasing.md).
+
 ## Build
 
 Needs stable Rust, Node 22 or newer, and an installed Chrome, Chromium or Edge. The app

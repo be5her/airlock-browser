@@ -263,6 +263,14 @@ Allowing a step gives the page back.
 The account stays pinned to its sites, and what the user does themselves is not
 questioned. Closing the window gives the page back.
 
+## Updates
+
+The app asks GitHub for newer releases and, on Windows, installs one when the user says so. An
+installer is accepted only with a signature by the release key, made for
+exactly the version that was announced, and only if that is newer than the running one. So
+neither a changed file nor an old version under a new number is installed. Agents can neither
+see nor start an update. See [releasing.md](releasing.md).
+
 ## Threat model
 
 Trusted: the Airlock process, the browser binary, the user's OS account.

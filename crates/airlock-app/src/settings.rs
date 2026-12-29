@@ -16,6 +16,8 @@ pub struct Settings {
     pub block_trackers: bool,
     /// For how many days it is kept what agents did. 0 keeps nothing.
     pub history_days: u32,
+    /// Offer beta builds as updates too.
+    pub beta_builds: bool,
 }
 
 impl Default for Settings {
@@ -25,6 +27,7 @@ impl Default for Settings {
             private_hosts: Vec::new(),
             block_trackers: true,
             history_days: EngineConfig::default().history_days,
+            beta_builds: false,
         }
     }
 }
@@ -83,6 +86,15 @@ impl Settings {
         Ok(())
     }
 
+    /// Whether the engine would be the same with `other`.
+    pub fn same_engine(&self, other: &Self) -> bool {
+        let other = Self {
+            beta_builds: self.beta_builds,
+            ..other.clone()
+        };
+        *self == other
+    }
+
     pub fn engine(&self) -> EngineConfig {
         EngineConfig {
             executable: self
@@ -110,7 +122,16 @@ mod tests {
             block_trackers: false,
             chrome: Some("".into()),
             history_days: 7,
+            beta_builds: true,
         };
+        assert!(s.same_engine(&Settings {
+            beta_builds: false,
+            ..s.clone()
+        }));
+        assert!(!s.same_engine(&Settings {
+            history_days: 8,
+            ..s.clone()
+        }));
         let s = s.checked().unwrap();
         assert_eq!(s.private_hosts, ["dev.local"]);
         assert_eq!(s.chrome, None);

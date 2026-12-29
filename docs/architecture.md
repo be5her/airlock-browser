@@ -185,8 +185,11 @@ Each account has a mode:
 | `every-change` | also every changing request to the account's sites while the agent acts and for a minute after; pages save things by themselves all the time, so later ones only when sensitive | |
 | `read-only` | | every changing request, whoever starts it, except ones known to only look something up |
 
-Sessions without an account ask only about payments and uploads, because there is nothing
-of the user's to damage.
+Sessions without an account ask only about uploads, and about payments on a page with card
+fields or a payment provider's frame, because there is little of the user's to damage.
+Everything else goes straight through there, also deleting, sending and a "Place order"
+button without card fields. The agent is told so, and to ask the user itself before
+anything hard to undo.
 
 Files are copied before the user is asked, so what was approved is what is uploaded, and
 the same file with other contents is a new question. Airlock's own data cannot be

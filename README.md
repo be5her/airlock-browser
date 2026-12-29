@@ -37,7 +37,8 @@ cargo run --release --example bench -p airlock-core
 is about to do something sensitive: pay, delete, send, change security settings, grant
 access, sign out, or upload a file. It shows what the agent wants to do and where, and
 waits for *Allow once*, *Allow all of this kind here* (this session, this site) or
-*Don't allow*.
+*Don't allow*. In a session without an account it asks only about uploads, and about
+payments on a page with card fields.
 
 *History* shows step by step what agents did, what they were shown, what you were asked
 and what you answered.

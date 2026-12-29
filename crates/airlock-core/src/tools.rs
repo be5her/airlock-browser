@@ -25,8 +25,13 @@ To work in one of the user's accounts, pick it from list_accounts and pass it to
 You never need a password: if an account turns out to be signed out, use the sign_in action, which \
 enters the login the user stored without showing it to you. If there is none, use ask_user. \
 To only read in an account, for example in several places at once, open it with read_only.
-Steps that pay, delete, send, grant access and the like wait for the user's approval in the Airlock \
-app. If the user declines, stop and ask; if they have not answered yet, repeat exactly the same step. \
+Some steps wait for the user's approval in the Airlock app. In an account: uploads, and what Airlock \
+recognizes as paying, deleting, sending, changing security settings, granting access or signing out. \
+Without an account: only uploads, and payments on a page with card fields. Everything else goes \
+straight through there, also deleting, sending and placing an order. So a step that went through was \
+not necessarily approved: before anything hard to undo that the user did not ask for, ask them yourself.
+If the user declines, stop and ask. If they have not answered yet, do what the error's hint says: \
+repeat exactly the same step if nothing was done, but only wait if the step was already done. \
 When only the user can continue (a captcha, a code from their phone, a password), use the ask_user \
 action: they take over the live page and give it back.
 When a page loads its data as JSON, observe with mode=network is more reliable than reading the page.

@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::blocklist;
+use crate::timing::timed;
 
 #[derive(Debug, Clone, Default)]
 pub struct EgressPolicy {
@@ -217,6 +218,7 @@ impl Shared {
                 SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
             ]
         } else {
+            let _t = timed("egress.dns");
             timeout(
                 CONNECT_TIMEOUT,
                 tokio::net::lookup_host((host.as_str(), port)),
@@ -238,6 +240,7 @@ impl Shared {
             self.deny(&host, Denial::PrivateNetwork);
             return Err(Refusal::Denied);
         }
+        let _t = timed("egress.dial");
         dial(&usable).await.ok_or(Refusal::Unreachable)
     }
 

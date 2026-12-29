@@ -95,5 +95,27 @@ airlock history clear
 It is encrypted, kept for 30 days unless you change that in the settings, and shows if
 somebody changed it. It is a record to look at: nothing in it is done again.
 
+## Measuring speed
+
+`workflow` browses like an agent, some 60 single steps through the tools over an
+encyclopedia, a repository, a shop, a blog and documentation, and checks what each step
+brings back.
+
+```sh
+cargo run --release --example workflow -p airlock-core -- local --steps   # made-up sites, fixed delays
+cargo run --release --example workflow -p airlock-core -- live --steps    # public sites; run it rarely
+```
+
+`--steps` shows where the time of each step went: `net` is the time in which a request of
+the step was open, `settle.*` what Airlock was waiting for. To compare two versions, keep a
+copy of `target/release/examples/workflow` of each. This runs them by turns, five times
+each, and also reports lines that only one of them read:
+
+```sh
+workflow compare local 5 old.exe new.exe
+```
+
+Compare only numbers from one such call: other programs and the network change them.
+
 See [docs/architecture.md](docs/architecture.md) for how it works and what it does
 and does not defend against.

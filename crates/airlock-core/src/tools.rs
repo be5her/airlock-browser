@@ -14,6 +14,7 @@ use crate::engine::{Engine, OpenOptions};
 use crate::error::{Code, Error, Result};
 use crate::session::Session;
 use crate::snapshot::clip;
+use crate::timing::timed;
 
 pub const INSTRUCTIONS: &str = "\
 Airlock is a browser built for agents. Open a session, then alternate act and observe.
@@ -136,6 +137,7 @@ fn args<T: DeserializeOwned>(v: Value) -> Result<T> {
 /// may be in it, wherever a page put it.
 /// It also goes into the history.
 async fn scrubbed(s: &Session, r: Result<ToolOutput>) -> ToolOutput {
+    let _t = timed("redact+history");
     s.refresh_secrets().await;
     let mut out = r.unwrap_or_else(|e| ToolOutput::error(&e));
     for part in &mut out.content {

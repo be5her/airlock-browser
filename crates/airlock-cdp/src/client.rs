@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -241,6 +241,7 @@ impl Cdp {
             rx,
             timeout,
             sleep: None,
+            sent: Instant::now(),
         }
     }
 
@@ -297,6 +298,7 @@ pub struct Call {
     rx: oneshot::Receiver<Result<Value, CdpError>>,
     timeout: Duration,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    sent: Instant,
 }
 
 impl Future for Call {
@@ -304,6 +306,8 @@ impl Future for Call {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Poll::Ready(r) = Pin::new(&mut self.rx).poll(cx) {
+            let us = self.sent.elapsed().as_micros() as u64;
+            tracing::trace!(target: "airlock::timing", what = "cdp", id = self.method, us);
             return Poll::Ready(r.unwrap_or(Err(CdpError::Closed)));
         }
         let timeout = self.timeout;

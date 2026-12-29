@@ -26,6 +26,7 @@ use crate::history::{Event, Log};
 use crate::network::{MAX_BODY, NetLog, PendingRequest, RequestKey, shape};
 use crate::redact;
 use crate::snapshot::{FrameSnap, PageView, clip};
+use crate::timing::{self, Reasons, Why, timed};
 
 const INJECT: &str = include_str!("inject.js");
 const WATCH: &str = include_str!("watch.js");
@@ -1327,6 +1328,7 @@ impl Session {
                     let req = &p["request"];
                     let (method, url) = (str_of(req, "method"), str_of(req, "url"));
                     tab.watch.started(key.clone(), !tab.dom_ready, method, url);
+                    timing::request(&key.1, true, url);
                     tab.posts += u32::from(kind == "Document" || method != "GET");
                     if kind == "Document" && p["frameId"] == tab.main_frame.as_str() {
                         tab.posted = method == "POST";
@@ -1362,6 +1364,7 @@ impl Session {
             "Network.loadingFinished" => {
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
                 tab.watch.ended(&key);
+                timing::request(&key.1, false, "");
                 if let Some(req) = st.net.finished(&key) {
                     let size = p["encodedDataLength"].as_f64().unwrap_or(0.0) as u64;
                     if size > MAX_BODY {
@@ -1375,6 +1378,7 @@ impl Session {
             "Network.loadingFailed" => {
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
                 tab.watch.ended(&key);
+                timing::request(&key.1, false, "");
                 st.net.forget(&key);
             }
             _ => {}
@@ -1923,6 +1927,7 @@ impl Session {
     /// anything is searched or cut to size: an agent that chooses the search or the
     /// cut could otherwise piece one together.
     pub(crate) async fn read_page(&self, tab: u32) -> Result<PageView> {
+        let _t = timed("snapshot");
         let mut v = self.read_frames(tab).await?;
         if self.account.get().is_some() {
             self.refresh_secrets().await;
@@ -2005,17 +2010,21 @@ impl Session {
         const DOM_QUIET_MS: f64 = 60.0;
         let start = Instant::now();
         let mut dom_since: Option<Instant> = None;
+        let mut reasons = Reasons::new();
         // Give handlers a moment to start a request or a navigation.
         tokio::time::sleep(Duration::from_millis(10)).await;
         self.input_done(tab, frame).await;
         let mut confirmed = false;
+        let mut why = Why::Quiet;
         loop {
+            reasons.spent(why);
+            why = Why::Quiet;
             if start.elapsed() > cap {
                 return Settled { timed_out: true };
             }
             enum S {
                 Gone,
-                Busy,
+                Busy(Why),
                 Quiet(String),
             }
             let s = {
@@ -2032,15 +2041,16 @@ impl Session {
                             Duration::from_secs(15)
                         };
                         let going = |t: Instant| t.elapsed() < Duration::from_secs(1);
-                        if !t.ready
-                            || !t.dom_ready
-                            || t.going.is_some_and(going)
-                            || t.watch.busy(patience)
-                            || t.watch
-                                .last_end
-                                .is_some_and(|(at, _)| at.elapsed() < NET_QUIET)
+                        if !t.ready || !t.dom_ready || t.going.is_some_and(going) {
+                            S::Busy(Why::Loading)
+                        } else if t.watch.busy(patience) {
+                            S::Busy(Why::Requests)
+                        } else if t
+                            .watch
+                            .last_end
+                            .is_some_and(|(at, _)| at.elapsed() < NET_QUIET)
                         {
-                            S::Busy
+                            S::Busy(Why::Follow)
                         } else {
                             S::Quiet(match frame {
                                 Some(f) if t.frames.contains_key(f) => f.to_string(),
@@ -2052,7 +2062,8 @@ impl Session {
             };
             match s {
                 S::Gone => return Settled { timed_out: false },
-                S::Busy => {
+                S::Busy(w) => {
+                    why = w;
                     dom_since = None;
                     confirmed = false;
                 }

@@ -18,6 +18,7 @@ use crate::network::select;
 use crate::redact;
 use crate::session::{DialogAnswer, FrameRef, Session};
 use crate::snapshot::{DEFAULT_MAX_CHARS, clip};
+use crate::timing::timed;
 
 const ACTION_CAP: Duration = Duration::from_secs(5);
 const NAV_CAP: Duration = Duration::from_secs(20);
@@ -697,6 +698,7 @@ impl Session {
         {
             let _ = writeln!(body, "about the failed step: {d}");
         }
+        let _t = timed("diff");
         let diff = (!moved)
             .then(|| seen.get(&tab).and_then(|old| view.diff_from(old, max)))
             .flatten();
@@ -1148,6 +1150,7 @@ impl Session {
         }
         self.expect_navigation(tab)?;
         self.state.lock().blocked_host = None;
+        let answered = timed("navigate");
         let r = self
             .cdp
             .call(
@@ -1156,6 +1159,7 @@ impl Session {
                 json!({ "url": url.as_str(), "transitionType": "typed" }),
             )
             .await;
+        drop(answered);
         if r.is_err() || r.as_ref().is_ok_and(|r| r["loaderId"].is_null()) {
             // Failed, or moved within the same document: nothing will load.
             self.navigation_over(tab);
@@ -1237,6 +1241,7 @@ impl Session {
     /// Scrolls the element into view and returns a point on it that is not
     /// covered by anything else, in main viewport coordinates, and the element's facts.
     async fn locate(&self, tab: u32, s: &Step, r: &FrameRef) -> Result<(f64, f64, Value)> {
+        let _t = timed("locate");
         let main = self.with_tab(tab, |t| t.main_frame.clone())?;
         if r.frame != main {
             self.reveal_frame(tab, &r.frame).await?;
@@ -1290,6 +1295,7 @@ impl Session {
 
     /// Sends input events and waits until the page has handled them.
     async fn input(&self, tab: u32, sid: &str, method: &str, events: Vec<Value>) -> Result<()> {
+        let _t = timed("input");
         // The user may have taken over in the middle of a step. What is pressed is let go.
         let lets_go = |e: &Value| matches!(e["type"].as_str(), Some("mouseReleased" | "keyUp"));
         if !events.iter().all(lets_go) {

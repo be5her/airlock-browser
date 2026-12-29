@@ -24,6 +24,7 @@ mod secrets;
 mod session;
 mod sign_in;
 mod snapshot;
+mod timing;
 mod tools;
 mod totp;
 

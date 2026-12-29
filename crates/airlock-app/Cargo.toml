@@ -13,7 +13,8 @@ default = ["tauri/custom-protocol"]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
-tauri-build = "2"
+# Written the way the Tauri command line rewrites it.
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
 airlock-core.workspace = true

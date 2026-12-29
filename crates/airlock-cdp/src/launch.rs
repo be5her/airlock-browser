@@ -293,8 +293,8 @@ fn process_exists(pid: u32) -> bool {
 #[cfg(unix)]
 fn process_exists(pid: u32) -> bool {
     // SAFETY: signal 0 only checks for existence.
-    unsafe { libc::kill(pid as i32, 0) == 0 }
-    || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    let found = unsafe { libc::kill(pid as i32, 0) } == 0;
+    found || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 pub fn launch(

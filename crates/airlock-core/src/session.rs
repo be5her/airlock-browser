@@ -385,9 +385,13 @@ impl Watch {
     /// must not hold the page hostage, and Chrome never reports the end of a response
     /// whose body the page ignores.
     fn busy(&mut self, patience: Duration) -> bool {
-        self.open.retain(|_, p| {
-            p.since.elapsed() < patience
-                && p.fed.is_none_or(|t| t.elapsed() < Duration::from_secs(1))
+        self.open.retain(|k, p| {
+            let wait = p.since.elapsed() < patience
+                && p.fed.is_none_or(|t| t.elapsed() < Duration::from_secs(1));
+            if !wait {
+                timing::gave_up(&k.1);
+            }
+            wait
         });
         !self.open.is_empty()
     }
@@ -1465,7 +1469,10 @@ impl Session {
                     let program = kind == "Script" || url.ends_with(".wasm");
                     tab.watch
                         .started(key.clone(), loading, program, method, url);
-                    timing::request(&key.1, true, url);
+                    let waited = tab.watch.open.contains_key(&key);
+                    let main = kind == "Document" && p["frameId"] == tab.main_frame.as_str();
+                    let kind = if main { "main" } else { kind };
+                    timing::sent(tab_id, &key.1, kind, waited, req);
                     tab.posts += u32::from(kind == "Document" || method != "GET");
                     if kind == "Document" && p["frameId"] == tab.main_frame.as_str() {
                         tab.posted = method == "POST";
@@ -1496,6 +1503,7 @@ impl Session {
                 if p["type"] != "Document" || p["frameId"] == tab.main_frame.as_str() {
                     tab.watch.fed(&key);
                 }
+                timing::answered(&key.1, r);
                 st.net.responded(&key, status, str_of(r, "mimeType"));
             }
             "Network.dataReceived" => {
@@ -1505,7 +1513,7 @@ impl Session {
             "Network.loadingFinished" => {
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
                 tab.watch.ended(&key);
-                timing::request(&key.1, false, "");
+                timing::over(&key.1);
                 if let Some(req) = st.net.finished(&key) {
                     let size = p["encodedDataLength"].as_f64().unwrap_or(0.0) as u64;
                     if size > MAX_BODY {
@@ -1519,7 +1527,7 @@ impl Session {
             "Network.loadingFailed" => {
                 let key = (sid.clone(), str_of(p, "requestId").to_string());
                 tab.watch.ended(&key);
-                timing::request(&key.1, false, "");
+                timing::over(&key.1);
                 st.net.forget(&key);
             }
             _ => {}
@@ -2071,6 +2079,7 @@ impl Session {
     /// cut could otherwise piece one together.
     pub(crate) async fn read_page(&self, tab: u32) -> Result<PageView> {
         let _t = timed("snapshot");
+        timing::on_tab(tab);
         let mut v = self.read_frames(tab).await?;
         if self.account.get().is_some() {
             self.refresh_secrets().await;
@@ -2081,6 +2090,22 @@ impl Session {
             clean(&mut v.url);
         }
         Ok(v)
+    }
+
+    /// Reads the page again and again to learn when its text changes. For measuring only.
+    pub(crate) async fn probe(&self) {
+        if !timing::probing() {
+            return std::future::pending().await;
+        }
+        loop {
+            let start = Instant::now();
+            if let Ok(tab) = self.active_tab()
+                && let Ok(v) = self.read_frames(tab).await
+            {
+                timing::text(tab, &v.lines, start.elapsed());
+            }
+            tokio::time::sleep(start.elapsed().max(Duration::from_millis(25))).await;
+        }
     }
 
     async fn read_frames(&self, tab: u32) -> Result<PageView> {

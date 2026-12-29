@@ -7,7 +7,9 @@
 //! workflow compare local 5 old.exe new.exe     (alternates between the two)
 //!
 //! `local` runs against a server in this process with fixed delays, `live` against public
-//! sites: run that rarely. With `--steps`, shows where the time of each step went.
+//! sites: run that rarely. With `--steps`, shows where the time of each step went. With
+//! `--probe`, reads the page all the time to tell which requests changed its text, marked
+//! with a star; that makes the run itself slower.
 
 mod site;
 mod steps;
@@ -117,7 +119,7 @@ impl Agent {
 }
 
 /// Runs the workflow once.
-async fn run(which: &str, show: bool) -> Value {
+async fn run(which: &str, show: bool, only: &[usize]) -> Value {
     let (steps, port) = match which {
         "local" => (steps::LOCAL, site::serve().await),
         _ => (steps::LIVE, 0),
@@ -143,9 +145,12 @@ async fn run(which: &str, show: bool) -> Value {
     };
     let mut rows = Vec::new();
     for (i, step) in steps.iter().enumerate() {
+        if !only.is_empty() && !only.contains(&i) {
+            continue;
+        }
         let start = Instant::now();
         let (took, text, wrong) = a.run(step).await;
-        let (parts, slow) = trace::since(start);
+        let (parts, requests) = trace::since(start);
         let ms = took.as_secs_f64() * 1e3;
         if let Some(w) = &wrong {
             eprintln!("{i:>3} {}: {w}", step.name());
@@ -158,13 +163,23 @@ async fn run(which: &str, show: bool) -> Value {
                 print!(" {k} {:.0}", get(k));
             }
             println!();
-            for (t, u) in slow.iter().take(4).filter(|s| s.0 > 150.0) {
-                println!("{:>14} {t:>5.0} ms {}", "", clip(u, 120));
+            let took = |r: &Value| r["to"].as_f64().unwrap() - r["from"].as_f64().unwrap();
+            let mut slow: Vec<_> = requests.iter().filter(|r| r["waited"] == true).collect();
+            slow.sort_by(|a, b| took(b).total_cmp(&took(a)));
+            for r in slow.into_iter().take(4).filter(|r| took(r) > 150.0) {
+                let changed = if r["changed"] == true { "*" } else { " " };
+                let (kind, url) = (r["kind"].as_str().unwrap(), r["url"].as_str().unwrap());
+                println!(
+                    "{:>14} {:>5.0} ms{changed}{kind} {}",
+                    "",
+                    took(r),
+                    clip(url, 110)
+                );
             }
         }
         rows.push(json!({
             "name": step.name(), "kind": step.kind(), "ms": ms, "wrong": wrong,
-            "parts": parts, "text": text,
+            "parts": parts, "requests": requests, "text": text,
         }));
     }
     engine.shutdown().await;
@@ -350,16 +365,27 @@ fn main() -> ExitCode {
     }
     if !matches!(arg(0), "local" | "live") {
         eprintln!(
-            "workflow local|live [--steps] [--json FILE], or: workflow compare local|live RUNS EXE EXE…"
+            "workflow local|live [--steps] [--probe] [--only 0,1,2] [--json FILE], or: workflow compare local|live RUNS EXE EXE…"
         );
         return ExitCode::FAILURE;
     }
-    trace::install();
+    trace::install(args.iter().any(|a| a == "--probe"));
     let show = args.iter().any(|a| a == "--steps");
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let result = rt.block_on(run(arg(0), show));
+    let only = args.iter().position(|a| a == "--only");
+    let only: Vec<usize> = only.map_or(vec![], |i| {
+        let all = arg(i + 1).split(',').map(|n| n.parse().expect("a step"));
+        all.collect()
+    });
+    let result = rt.block_on(run(arg(0), show, &only));
     if let Some(i) = args.iter().position(|a| a == "--json") {
         std::fs::write(arg(i + 1), result.to_string()).unwrap();
+    }
+    let sum = |k: &str| -> f64 { rows(&result).filter_map(|r| r["parts"][k].as_f64()).sum() };
+    if sum(trace::SPLIT[4]) > 0.0 {
+        for k in trace::SPLIT.iter().chain(&["text complete"]) {
+            println!("{k:<32} {:>7.0} ms", sum(k));
+        }
     }
     println!(
         "{} steps, {:.0} ms, {} failures",

@@ -1,61 +1,65 @@
 //! Collects the engine's timing events and splits the time of a step into them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use serde_json::{Value, json};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 
-#[derive(Default, Clone)]
-struct Ev {
-    what: String,
-    us: u64,
-    id: String,
-    open: bool,
-    url: String,
-}
+#[derive(Default)]
+struct Ev(HashMap<&'static str, Value>);
 
 impl Visit for Ev {
     fn record_u64(&mut self, f: &Field, v: u64) {
-        if f.name() == "us" {
-            self.us = v;
-        }
+        self.0.insert(f.name(), v.into());
     }
-    fn record_bool(&mut self, _: &Field, v: bool) {
-        self.open = v;
+    fn record_bool(&mut self, f: &Field, v: bool) {
+        self.0.insert(f.name(), v.into());
     }
     fn record_str(&mut self, f: &Field, v: &str) {
-        match f.name() {
-            "what" => self.what = v.into(),
-            "id" => self.id = v.into(),
-            _ => self.url = v.into(),
-        }
+        self.0.insert(f.name(), v.into());
     }
     fn record_debug(&mut self, f: &Field, v: &dyn std::fmt::Debug) {
         self.record_str(f, &format!("{v:?}"));
     }
 }
 
+impl Ev {
+    fn str(&self, k: &str) -> &str {
+        self.0.get(k).and_then(Value::as_str).unwrap_or_default()
+    }
+    fn num(&self, k: &str) -> u64 {
+        self.0.get(k).and_then(Value::as_u64).unwrap_or_default()
+    }
+}
+
 static EVENTS: Mutex<Vec<(Instant, Ev)>> = Mutex::new(Vec::new());
+static PROBE: AtomicBool = AtomicBool::new(false);
 
 struct Collect;
 
 impl<S: tracing::Subscriber> Layer<S> for Collect {
     fn on_event(&self, e: &tracing::Event<'_>, _: Context<'_, S>) {
-        if e.metadata().target() == "airlock::timing" {
-            let mut ev = Ev::default();
-            e.record(&mut ev);
-            EVENTS.lock().unwrap().push((Instant::now(), ev));
-        }
+        let mut ev = Ev::default();
+        e.record(&mut ev);
+        EVENTS.lock().unwrap().push((Instant::now(), ev));
     }
     fn enabled(&self, m: &tracing::Metadata<'_>, _: Context<'_, S>) -> bool {
-        m.target() == "airlock::timing"
+        match m.target() {
+            "airlock::timing" => true,
+            "airlock::probe" => PROBE.load(Ordering::Relaxed),
+            _ => false,
+        }
     }
 }
 
-pub fn install() {
+/// With `probe`, the page is read all the time, which makes everything a bit slower.
+pub fn install(probe: bool) {
+    PROBE.store(probe, Ordering::Relaxed);
     tracing_subscriber::registry().with(Collect).init();
 }
 
@@ -73,43 +77,158 @@ pub const PARTS: &[&str] = &[
     "redact+history",
 ];
 
-/// Milliseconds by name. `network` is the time in which at least one request that the
-/// step had started was open. Also returns the slowest requests.
-pub fn since(start: Instant) -> (BTreeMap<String, f64>, Vec<(f64, String)>) {
+/// What a probed step waited for. Every moment counts once, for the first that applies.
+pub const SPLIT: &[&str] = &[
+    "document: first byte",
+    "document: body",
+    "requests that changed the text",
+    "requests that changed nothing",
+    "no request",
+];
+
+/// A request of the tab that the step was about, in ms since the step began.
+struct Request {
+    id: String,
+    from: f64,
+    answered: Option<f64>,
+    to: f64,
+    main: bool,
+    waited: bool,
+    changed: bool,
+    about: Value,
+}
+
+/// How long after a request the page may take to show what came.
+const LATER: f64 = 150.0;
+
+/// Milliseconds by name, and the requests of the tab that the step was about.
+/// `network` is the time in which at least one was open that the step waited for.
+pub fn since(start: Instant) -> (BTreeMap<String, f64>, Vec<Value>) {
     let events = std::mem::take(&mut *EVENTS.lock().unwrap());
-    let end = Instant::now();
+    let ms = |at: Instant| at.saturating_duration_since(start).as_secs_f64() * 1e3;
+    let end = ms(Instant::now());
     let mut out = BTreeMap::new();
-    let mut open: BTreeMap<String, (Instant, String)> = BTreeMap::new();
-    let mut spans = Vec::new();
-    for (at, e) in events.into_iter().filter(|(at, _)| *at >= start) {
-        match e.what.as_str() {
-            "request" if e.open => {
-                // A redirect goes on under the same id.
-                open.entry(e.id).or_insert((at, e.url));
+    let events: Vec<_> = events.into_iter().filter(|(at, _)| *at >= start).collect();
+    // The one it reported on.
+    let tab = events.iter().rev().find(|(_, e)| e.str("what") == "tab");
+    let tab = tab.map_or(0, |(_, e)| e.num("tab"));
+    let mut open: BTreeMap<String, Request> = BTreeMap::new();
+    let mut all = Vec::new();
+    // When the text became something else: somewhere between the two.
+    let (mut texts, mut last): (Vec<(f64, f64)>, _) = (Vec::new(), None);
+    for (at, e) in events {
+        let (at, id) = (ms(at), e.str("id"));
+        match e.str("what") {
+            // A redirect goes on under the same id.
+            "sent" if e.num("tab") == tab && !open.contains_key(id) => {
+                let r = Request {
+                    id: id.to_string(),
+                    from: at,
+                    answered: None,
+                    to: end,
+                    main: e.str("kind") == "main",
+                    waited: e.0.get("waited") == Some(&Value::Bool(true)),
+                    changed: false,
+                    about: json!({ "kind": e.str("kind"), "method": e.str("method"),
+                        "url": e.str("url"), "priority": e.str("priority") }),
+                };
+                open.insert(id.to_string(), r);
             }
-            "request" => {
-                if let Some((from, url)) = open.remove(&e.id) {
-                    spans.push((from, at, url));
+            "answered" => {
+                if let Some(r) = open.get_mut(id) {
+                    r.answered = Some(at);
+                    for k in ["connect", "tls", "server"] {
+                        r.about[k] = e.num(k).into();
+                    }
                 }
             }
+            "over" => {
+                if let Some(mut r) = open.remove(id) {
+                    r.to = at;
+                    all.push(r);
+                }
+            }
+            "text" if e.num("tab") == tab => {
+                let text = e.num("text");
+                if let Some((before, seen)) = last
+                    && before != text
+                {
+                    texts.push((seen, at));
+                }
+                last = Some((text, at));
+            }
+            "gave up" => {
+                let done = all.iter_mut().find(|r: &&mut Request| r.id == id);
+                if let Some(r) = open.get_mut(id).or(done) {
+                    r.about["gave up"] = at.into();
+                }
+            }
+            "sent" | "tab" | "text" => {}
             what => {
-                *out.entry(what.to_string()).or_insert(0.0) += e.us as f64 / 1e3;
+                *out.entry(what.to_string()).or_insert(0.0) += e.num("us") as f64 / 1e3;
                 *out.entry(format!("{what} count")).or_insert(0.0) += 1.0;
             }
         }
     }
-    spans.extend(open.into_values().map(|(from, url)| (from, end, url)));
-    spans.sort_by_key(|s| s.0);
-    let (mut busy, mut until) = (0.0, start);
-    let mut slow: Vec<_> = Vec::new();
-    for (from, to, url) in spans {
-        slow.push(((to - from).as_secs_f64() * 1e3, url));
-        if to > until {
-            busy += (to - from.max(until)).as_secs_f64() * 1e3;
-            until = to;
-        }
+    all.extend(open.into_values());
+    all.sort_by(|a, b| a.from.total_cmp(&b.from));
+    // Of several that could have changed it, each counts as if it did.
+    for r in &mut all {
+        r.changed = texts.iter().any(|(a, b)| *b > r.to && *a < r.to + LATER);
     }
-    out.insert("network".into(), busy);
-    slow.sort_by(|a, b| b.0.total_cmp(&a.0));
-    (out, slow)
+    if PROBE.load(Ordering::Relaxed) {
+        split(&all, end, &mut out);
+        out.insert("text complete".into(), texts.last().map_or(0.0, |t| t.1));
+    }
+    let waited = all.iter().filter(|r| r.waited).map(|r| (r.from, r.to));
+    out.insert("network".into(), covered(waited.collect()));
+    let show = |r: Request| {
+        let mut v = r.about;
+        v["from"] = r.from.into();
+        v["answered"] = r.answered.into();
+        v["to"] = r.to.into();
+        v["waited"] = r.waited.into();
+        v["changed"] = r.changed.into();
+        v
+    };
+    (out, all.into_iter().map(show).collect())
+}
+
+fn split(all: &[Request], end: f64, out: &mut BTreeMap<String, f64>) {
+    let mut taken: Vec<(f64, f64)> = Vec::new();
+    let mut before = 0.0;
+    let mut add = |name: &str, more: Vec<(f64, f64)>| {
+        taken.extend(more);
+        let now = covered(taken.clone());
+        out.insert(name.into(), now - before);
+        before = now;
+    };
+    let main = || all.iter().filter(|r| r.main);
+    let waited = |changed: bool| {
+        let of = all.iter().filter(move |r| r.waited && !r.main);
+        of.filter(move |r| r.changed == changed)
+            .map(|r| (r.from, r.to))
+            .collect()
+    };
+    add(
+        SPLIT[0],
+        main()
+            .map(|r| (r.from, r.answered.unwrap_or(r.to)))
+            .collect(),
+    );
+    add(SPLIT[1], main().map(|r| (r.from, r.to)).collect());
+    add(SPLIT[2], waited(true));
+    add(SPLIT[3], waited(false));
+    add(SPLIT[4], vec![(0.0, end)]);
+}
+
+/// How much time these cover together.
+fn covered(mut spans: Vec<(f64, f64)>) -> f64 {
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut sum, mut until) = (0.0, 0.0f64);
+    for (from, to) in spans {
+        sum += (to - from.max(until)).max(0.0);
+        until = until.max(to);
+    }
+    sum
 }

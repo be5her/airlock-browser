@@ -272,7 +272,10 @@ impl Session {
             if step.download {
                 self.allow_downloads(true).await;
             }
-            let result = self.consented_step(step, quick).await;
+            let result = tokio::select! {
+                r = self.consented_step(step, quick) => r,
+                () = self.probe() => unreachable!("goes on for ever"),
+            };
             if step.download {
                 self.finish_downloads().await;
             }

@@ -1,7 +1,10 @@
 //! Where the time of a step goes, for `examples/workflow.rs`. Without a subscriber that
 //! asks for this target the events cost next to nothing.
 
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
+
+use serde_json::Value;
 
 pub(crate) const TARGET: &str = "airlock::timing";
 
@@ -23,9 +26,50 @@ pub(crate) fn took(what: &'static str, time: Duration) {
     tracing::trace!(target: TARGET, what, us);
 }
 
-/// A request that a page needs was sent, or is over.
-pub(crate) fn request(id: &str, open: bool, url: &str) {
-    tracing::trace!(target: TARGET, what = "request", id, open, url);
+/// A request of a tab was sent. `waited` says whether the step waits for it.
+pub(crate) fn sent(tab: u32, id: &str, kind: &str, waited: bool, r: &Value) {
+    let (method, url) = (r["method"].as_str(), r["url"].as_str());
+    let priority = r["initialPriority"].as_str();
+    tracing::trace!(target: TARGET, what = "sent", tab, id, kind, waited, method, url, priority);
+}
+
+/// The answer to a request began.
+pub(crate) fn answered(id: &str, r: &Value) {
+    let t = &r["timing"];
+    let ms = |from: &str, to: &str| match (t[from].as_f64(), t[to].as_f64()) {
+        (Some(a), Some(b)) if a >= 0.0 => (b - a) as u64,
+        _ => 0,
+    };
+    let (connect, tls) = (ms("connectStart", "connectEnd"), ms("sslStart", "sslEnd"));
+    let server = ms("sendEnd", "receiveHeadersEnd");
+    tracing::trace!(target: TARGET, what = "answered", id, connect, tls, server);
+}
+
+/// The step does not wait for this request any longer.
+pub(crate) fn gave_up(id: &str) {
+    tracing::trace!(target: TARGET, what = "gave up", id);
+}
+
+pub(crate) fn over(id: &str) {
+    tracing::trace!(target: TARGET, what = "over", id);
+}
+
+/// The step looks at this tab.
+pub(crate) fn on_tab(tab: u32) {
+    tracing::trace!(target: TARGET, what = "tab", tab);
+}
+
+/// Whether to read the page all the time, to learn when its text changes.
+pub(crate) fn probing() -> bool {
+    tracing::enabled!(target: "airlock::probe", tracing::Level::TRACE)
+}
+
+/// What the page said when it was last read, as a number, and how long reading took.
+pub(crate) fn text(tab: u32, lines: &[String], time: Duration) {
+    let mut h = std::hash::DefaultHasher::new();
+    lines.hash(&mut h);
+    let (text, us) = (h.finish(), time.as_micros() as u64);
+    tracing::trace!(target: TARGET, what = "text", tab, text, us);
 }
 
 /// Splits a wait into the reasons for it.

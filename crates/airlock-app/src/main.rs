@@ -92,7 +92,17 @@ fn window(
     setup(b).build()
 }
 
+/// Shows the main window, soon. Not at once: callers may be inside a message from another
+/// program or from a page, where making a window hangs the app on Windows.
 fn show_main(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || open_main(&handle));
+    });
+}
+
+fn open_main(app: &AppHandle) {
     let w = match app.get_webview_window(MAIN) {
         Some(w) => w,
         None => {
@@ -226,8 +236,7 @@ async fn ask(app: AppHandle) {
             told = tip;
         }
         if state.approvals.take_locked_out() {
-            let handle = app.clone();
-            let _ = app.run_on_main_thread(move || show_main(&handle));
+            show_main(&app);
         }
         let _ = app.emit("changed", ());
         // Many changes at once are one for the windows.

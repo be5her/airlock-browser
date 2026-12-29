@@ -5,6 +5,7 @@
   "scripts": {
     "check": "tsc --noEmit",
     "test": "vitest run",
+    "mock": "vite --open /mock/",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {

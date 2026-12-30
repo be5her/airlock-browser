@@ -60,6 +60,19 @@ impl User {
         p
     }
 
+    /// Answers the question about something, whatever else is asked.
+    async fn answer(&self, what: &str, answer: Answer) {
+        for _ in 0..500 {
+            let all = self.approvals.pending();
+            if let Some(p) = all.iter().find(|p| p.question.page.label.contains(what)) {
+                assert!(self.approvals.answer(p.id, answer));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what} was not asked");
+    }
+
     async fn click(&self, a: &mut Agent, what: &str, answer: Answer) -> Pending {
         let steps = click(a, what).await;
         self.during(a, steps, answer).await
@@ -130,7 +143,24 @@ async fn mail() -> Site {
             function send() { fetch('/api/items/9/delete', { method: 'POST' }).then(() => o.textContent = 'gone'); }
             </script><button onclick="window.open('/window')">Window</button>"#,
         ),
-        "/window" => html(r#"<button onclick="opener.send()">Delete</button>"#),
+        "/window" => html(
+            r#"<p id=o>-</p><button onclick="opener.send()">Delete</button>
+            <button onclick="o.textContent = opener.confirm('Really delete this?') ? 'yes' : 'no'">Ask there</button>"#,
+        ),
+        // Windows, questions and a worker of a tab beside another one.
+        "/beside" => html(&format!(
+            r#"<p id=o>-</p><script>
+            const w = new SharedWorker('/shared.js');
+            const ask = () => o.textContent = confirm('Really delete {0}?') ? 'yes' : 'no';
+            </script><button onclick="ask()">Ask</button><button onclick="window.open('/window')">Window</button>
+            <button onclick="w.port.postMessage('{0}')">Shared</button>
+            <button onclick="setTimeout(() => window.open('http://' + location.host.replace('app', 'other') + '/away'), 1200)">Away</button>"#,
+            r.path.split('?').nth(1).unwrap_or("all")
+        )),
+        "/shared.js" => typed(
+            "text/javascript",
+            "onconnect = c => c.ports[0].onmessage = e => fetch('/api/items/' + e.data + '/delete', { method: 'POST' })",
+        ),
         // Deletes something as soon as another page has.
         "/later" => html(
             r#"<p id=o>waiting</p><script>
@@ -1306,6 +1336,19 @@ fn the_user_is_taken_to_the_tab_they_are_asked_about() {
             a.last
         );
         assert!(a.page().await.contains("Page /a"), "{}", a.last);
+        // A call that named no tab may have asked for just that, also if it could not wait and
+        // others have been at work since.
+        let ask = json!([{ "action": "ask_user", "text": "Show me the page" }]);
+        a.try_act(ask).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        a.act_in("t2", json!([{ "action": "press", "key": "x" }]))
+            .await;
+        session.take_control().unwrap();
+        let look = UserInput::SwitchTab { tab: 3 };
+        session.user_input(look).await.unwrap();
+        session.give_back();
+        a.act(json!([{ "action": "press", "key": "x" }])).await;
+        assert!(a.page().await.contains("Page /c"), "{}", a.last);
         u.end(a).await;
     });
 }
@@ -1318,7 +1361,8 @@ fn a_call_goes_on_in_its_own_tab_after_the_user() {
             html(&format!(
                 "<h1>Page {}</h1><p id=k>keys 0</p><script>let n = 0;
                 addEventListener('keydown', () => k.textContent = 'keys ' + ++n)</script>
-                <button onclick=\"setTimeout(() => window.open('/popup'), 800)\">Soon</button>",
+                <button onclick=\"setTimeout(() => window.open('/popup'), 800)\">Soon</button>
+                <button onclick=\"setTimeout(() => window.open('/popup'), 2200)\">Later</button>",
                 r.path
             ))
         })
@@ -1407,6 +1451,25 @@ fn a_call_goes_on_in_its_own_tab_after_the_user() {
             "{}",
             a.last
         );
+        // The same if they only look at the page that opens it.
+        let steps = json!([{ "action": "click", "name": "Later" }, { "action": "wait", "ms": 3200 }, { "action": "press", "key": "x" }]);
+        for named in [true, false] {
+            let user = async {
+                tokio::time::sleep(Duration::from_millis(1300)).await;
+                session.take_control().unwrap();
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                session.give_back();
+            };
+            match named {
+                true => tokio::join!(a.act_in("t2", steps.clone()), user).0,
+                false => tokio::join!(a.act(steps.clone()), user).0,
+            };
+            assert!(
+                a.last.contains("Page /popup") && a.last.contains("keys 1"),
+                "{}",
+                a.last
+            );
+        }
         u.end(a).await;
     });
 }
@@ -1475,6 +1538,13 @@ fn a_change_in_another_tab_is_a_question_of_its_own() {
         let start = std::time::Instant::now();
         a.act_in("t1", key).await;
         assert!(start.elapsed() < Duration::from_secs(3), "{}", a.last);
+        // Nor does its own question.
+        let click = json!([{ "action": "click", "name": "Mine" }]);
+        tokio::join!(
+            a.act_in("t1", click),
+            u.answer("/api/mine", Answer::AllowOnce)
+        );
+        s.has("/api/mine", 2).await;
         u.end(a).await;
     });
 }
@@ -1520,6 +1590,100 @@ fn an_answer_is_for_the_tab_of_the_step() {
         assert!(asked.contains("/api/items/8/delete"), "{asked}");
         assert_eq!(s.hits("/api/items/7/delete").len(), 1);
         assert_eq!(s.hits("/api/items/8/delete").len(), 0);
+        u.end(a).await;
+    });
+}
+
+/// Opens `/beside` in two tabs of an account.
+async fn two_beside(name: &str, s: &Site, ms: u64) -> (User, Agent) {
+    let mut open = account(name, s, Guard::Sensitive).await;
+    open["url"] = s.url("app", "/beside?1").into();
+    let u = User::with_patience(ms);
+    let mut a = Agent::open_in(u.tools.clone(), open).await;
+    let url = s.url("app", "/beside?2");
+    let go = json!([{ "action": "navigate", "url": url, "new_tab": true }]);
+    a.act_in("t1", go).await;
+    (u, a)
+}
+
+#[test]
+fn a_dialog_that_waits_leaves_other_tabs_alone() {
+    run(async {
+        let s = mail().await;
+        let (u, mut a) = two_beside("dialogs", &s, 1500).await;
+        let click = |name: &str| json!([{ "action": "click", "name": name, "dialog": "accept" }]);
+        a.act_in("t2", click("Window")).await;
+        a.try_act_in("t2", click("Ask")).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        // One in another tab is asked about as well.
+        tokio::join!(
+            a.act_in("t1", click("Ask")),
+            u.answer("delete 1", Answer::AllowOnce)
+        );
+        assert!(a.last.contains("yes"), "{}", a.last);
+        // When the tab is closed, its window does not wait for the answer any more.
+        let key = json!([{ "action": "press", "key": "x" }]);
+        a.try_act_in("t3", key.clone()).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        a.act_in("t1", json!([{ "action": "close_tab", "tab": "t2" }]))
+            .await;
+        a.act_in("t3", key).await;
+        u.end(a).await;
+    });
+}
+
+#[test]
+fn what_a_window_did_is_told_in_the_tab_that_opened_it() {
+    run(async {
+        let s = mail().await;
+        let (u, mut a) = two_beside("away", &s, 1500).await;
+        let away = json!([{ "action": "click", "name": "Away" }]);
+        a.act_in("t2", away).await;
+        assert!(!a.last.contains("blocked"), "{}", a.last);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let t = a.observe(json!({ "tab": "t1" })).await;
+        assert!(!t.contains("blocked") && !t.contains("/away"), "{t}");
+        let t = a.observe(json!({ "tab": "t2" })).await;
+        assert!(t.contains("blocked") && t.contains("/away"), "{t}");
+        u.end(a).await;
+    });
+}
+
+#[test]
+fn a_shared_worker_works_for_the_tab_that_uses_it() {
+    run(async {
+        let s = mail().await;
+        let (u, mut a) = two_beside("shared", &s, 1500).await;
+        let click = json!([{ "action": "click", "name": "Shared" }]);
+        // The first tab has started it.
+        a.try_act_in("t2", click.clone()).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        let key = json!([{ "action": "press", "key": "x" }]);
+        a.act_in("t1", key).await;
+        a.act_in("t1", json!([{ "action": "close_tab" }])).await;
+        u.answer("/items/2/", Answer::Deny).await;
+        // It goes on without that one.
+        a.try_act_in("t2", click).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        u.answer("/items/2/", Answer::AllowOnce).await;
+        s.has("/api/items/2/delete", 1).await;
+        u.end(a).await;
+    });
+}
+
+#[test]
+fn a_window_can_ask_in_the_page_that_opened_it() {
+    run(async {
+        let s = mail().await;
+        let (u, mut a) = two_beside("opener", &s, 5000).await;
+        a.act_in("t2", json!([{ "action": "click", "name": "Window" }]))
+            .await;
+        let ask = json!([{ "action": "click", "name": "Ask there", "dialog": "accept" }]);
+        tokio::join!(
+            a.act_in("t3", ask),
+            u.answer("delete this", Answer::AllowOnce)
+        );
+        assert!(a.last.contains("yes"), "{}", a.last);
         u.end(a).await;
     });
 }

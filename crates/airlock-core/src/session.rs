@@ -55,8 +55,6 @@ pub struct Session {
     pub(crate) op: tokio::sync::Mutex<HashMap<u32, PageView>>,
     /// Told when the browser reported something about a tab.
     changed: Notify,
-    /// Whoever holds it asks about an ordinary change; the others wait for the answer.
-    changes: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct State {
@@ -86,6 +84,8 @@ pub(crate) struct State {
     /// Shared workers belong to no tab. This is the one whose page started them, for
     /// waiting only.
     shared: HashMap<Arc<str>, u32>,
+    /// All workers that belong to no tab.
+    workers: HashSet<Arc<str>>,
     pub notices: VecDeque<Notice>,
     /// JSON bodies being fetched; readers wait for them briefly.
     pub bodies_pending: u32,
@@ -94,7 +94,8 @@ pub(crate) struct State {
     pub net: NetLog,
     /// How to answer the next confirm/prompt dialog.
     pub dialog: DialogAnswer,
-    downloads: HashMap<String, String>,
+    /// Name of each, and the tab it was started in.
+    downloads: HashMap<String, (String, u32)>,
     /// Pages whose every request is answered with an empty document.
     blank: HashSet<Arc<str>>,
     /// Host outside the account's sites that a page last tried to open.
@@ -146,7 +147,12 @@ impl State {
     /// where they have ended up, since that may be what it asked for.
     pub fn resume(&mut self) {
         let left = self.control.left.take();
+        let asked = self.control.asked.take();
         if !self.calling {
+            // The same if it could not wait for them any longer.
+            if asked.is_some() && self.control.asked_home {
+                self.home = None;
+            }
             return;
         }
         self.turn_to_named();
@@ -176,6 +182,32 @@ impl State {
     /// Whether what a tab does can be the doing of the running call. Of 0 it is not known.
     pub fn its(&self, tab: u32) -> bool {
         tab == 0 || self.related(tab, self.at) || self.related(tab, self.in_use())
+    }
+
+    /// The tab that a page, frame or worker works for. 0 if it is not known.
+    ///
+    /// Several tabs can use one shared worker, and nothing tells for which it does something. So
+    /// it is taken to work for the running call if that is in a tab of the same site.
+    fn source(&self, sid: &str) -> u32 {
+        if let Some(t) = self.sids.get(sid) {
+            return *t;
+        }
+        match self.shared.get(sid) {
+            Some(t) if *t != self.at && self.same_site(*t, self.at) => self.at,
+            Some(t) => *t,
+            None => 0,
+        }
+    }
+
+    /// Whether two tabs show the same site, more or less: only those can share a worker.
+    fn same_site(&self, a: u32, b: u32) -> bool {
+        let site = |t| self.tabs.get(&t).and_then(|t| site(&t.url));
+        site(a).is_some_and(|s| site(b) == Some(s))
+    }
+
+    /// Whether a dialog that belongs to the running call waits for the user.
+    pub fn dialog_waits(&self) -> bool {
+        self.consent.asking.iter().any(|t| self.its(*t))
     }
 
     /// What waits for the user in the tabs of the running call, if anything: the last of it.
@@ -231,8 +263,11 @@ pub(crate) struct Consent {
     denied: HashSet<[u8; 32]>,
     /// Tab in which the stored login is being entered right now.
     pub signing_in: Option<u32>,
-    /// Tab with a dialog that is open for as long as the user is being asked.
-    pub asking: Option<u32>,
+    /// Tabs with a dialog that is open for as long as the user is being asked.
+    pub asking: Vec<u32>,
+    /// Ordinary changes are asked about one after the other, but only those of one tab, or
+    /// those that the steps of a call in it have led to.
+    turns: HashMap<u32, Arc<tokio::sync::Mutex<()>>>,
     /// Why a dialog was turned down.
     pub refused: Option<Error>,
     /// The user did not agree to an ordinary change in this step.
@@ -620,25 +655,31 @@ impl State {
                 self.shared.insert(sid.clone(), tab);
             }
         }
-        let Some(tab) = self.shared.get(sid).and_then(|t| self.tabs.get_mut(t)) else {
-            return;
-        };
-        match method {
-            "Network.requestWillBeSent" => {
+        if method == "Network.requestWillBeSent" {
+            let source = self.source(sid);
+            if let Some(tab) = self.tabs.get_mut(&source) {
                 let (kind, req) = (str_of(p, "type"), &p["request"]);
                 let (method, url) = (str_of(req, "method"), str_of(req, "url"));
                 tab.watch.started(key, false, kind == "Other", method, url);
             }
-            "Network.responseReceived" => {
-                tab.watch.answered(&key);
-                tab.watch.fed(&key);
+            return;
+        }
+        let starter = self.shared.get(sid).copied();
+        if method == "Network.responseReceived"
+            && let Some(tab) = starter.and_then(|t| self.tabs.get_mut(&t))
+        {
+            tab.watch.answered(&key);
+        }
+        // Whichever tab it was for.
+        for tab in self.tabs.values_mut() {
+            match method {
+                "Network.responseReceived" | "Network.dataReceived" => tab.watch.fed(&key),
+                "Network.loadingFinished" | "Network.loadingFailed" => tab.watch.ended(&key),
+                _ => {}
             }
-            "Network.dataReceived" => tab.watch.fed(&key),
-            "Network.loadingFinished" | "Network.loadingFailed" => {
-                tab.watch.ended(&key);
-                timing::over(&key.1);
-            }
-            _ => {}
+        }
+        if matches!(method, "Network.loadingFinished" | "Network.loadingFailed") {
+            timing::over(&key.1);
         }
     }
 }
@@ -681,6 +722,7 @@ impl Session {
                 calling: false,
                 sids: HashMap::new(),
                 shared: HashMap::new(),
+                workers: HashSet::new(),
                 notices: VecDeque::new(),
                 bodies_pending: 0,
                 download_quota: 0,
@@ -697,7 +739,6 @@ impl Session {
             }),
             op: tokio::sync::Mutex::new(HashMap::new()),
             changed: Notify::new(),
-            changes: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -712,8 +753,8 @@ impl Session {
         let (mut told, mut left) = (Vec::new(), VecDeque::new());
         for mut n in std::mem::take(&mut st.notices) {
             let there = st.tabs.get(&n.tab);
-            let near = there.is_none() || st.related(n.tab, tab) || named == Some(n.tab);
-            if near || named.is_none() && there.is_some_and(|t| !t.by_name) {
+            let near = n.tab == 0 || st.related(n.tab, tab) || named == Some(n.tab);
+            if near || named.is_none() && there.is_none_or(|t| !t.by_name) {
                 if !near {
                     n.text = format!("in t{}: {}", n.tab, n.text);
                 }
@@ -804,8 +845,11 @@ impl Session {
                     "use switch_tab to see it, or name it with tab"
                 } else if (st.acting || lost) && own || lost && st.named.is_none() {
                     st.active = id;
+                    if st.control.user && st.acting {
+                        st.control.left = Some(id);
+                    }
                     match st.named {
-                        Some(_) if !st.control.user => {
+                        Some(_) if st.acting || !st.control.user => {
                             "this call goes on in it; after that, name it with tab"
                         }
                         Some(_) => "the user looks at it",
@@ -883,6 +927,7 @@ impl Session {
 
     /// Service and shared workers belong to the session but to no tab.
     pub(crate) fn attach_worker(self: &Arc<Self>, sid: Arc<str>) {
+        self.state.lock().workers.insert(sid.clone());
         self.setup_target(sid, false);
     }
 
@@ -1210,11 +1255,7 @@ impl Session {
         };
         let id = p["requestId"].clone();
         let key = (sid.clone(), str_of(p, "networkId").to_string());
-        // The page that has started a shared worker.
-        let from = match tab {
-            0 => st.shared.get(sid).copied().unwrap_or_default(),
-            t => t,
-        };
+        let from = st.source(sid);
         let Some(kind) = kind else {
             if own && agents {
                 push_notice(
@@ -1238,7 +1279,7 @@ impl Session {
         // somebody else may be at work, have to ask for themselves.
         let its = st.its(from);
         let acting = st.acting && its;
-        let covered = st.consent.covers(kind, tab, acting);
+        let covered = st.consent.covers(kind, from, acting);
         if covered || self.approvals.stands(&self.id, kind, &host) {
             drop(st);
             self.log(Event::Passed {
@@ -1269,6 +1310,11 @@ impl Session {
         }
         st.consent.held.push((from, what.clone()));
         let serial = st.consent.serial;
+        let turn = match its {
+            true => st.in_use(),
+            false => from,
+        };
+        let turn = st.consent.turns.entry(turn).or_default().clone();
         drop(st);
         let fields = body.map(|b| body_fields(b, |t| self.scrub_all(t)));
         let fields = fields.unwrap_or_default();
@@ -1278,7 +1324,10 @@ impl Session {
         tokio::spawn(async move {
             // Ordinary changes come in bunches, and one answer is enough for a bunch.
             let _turn = match kind {
-                Kind::Change => Some(this.changes.lock().await),
+                Kind::Change => tokio::select! {
+                    t = turn.lock() => Some(t),
+                    () = this.gone(&sid) => return this.answered(from, &(from, what), None),
+                },
                 _ => None,
             };
             let settled = {
@@ -1304,13 +1353,16 @@ impl Session {
             // The request itself waits, so there is no hurry.
             let got = match settled {
                 Some(o) => o,
-                None => this.ask(q, asks, None, None).await,
+                None => tokio::select! {
+                    got = this.ask(q, asks, None, None) => got,
+                    () = this.gone(&sid) => return this.answered(from, &(from, what), None),
+                },
             };
             {
                 let mut st = this.state.lock();
                 if kind == Kind::Change && its && st.consent.serial == serial {
                     match got {
-                        Outcome::Allowed => st.consent.give(kind, tab),
+                        Outcome::Allowed => st.consent.give(kind, from),
                         _ => st.consent.declined = true,
                     }
                 }
@@ -1323,7 +1375,7 @@ impl Session {
                 }
             }
             // First, so that nobody finds the page idle in between.
-            this.answered(tab, &(from, what), Some(key));
+            this.answered(from, &(from, what), Some(key));
             if got == Outcome::Allowed {
                 this.cdp.send(
                     Some(&sid),
@@ -1335,6 +1387,21 @@ impl Session {
             }
         });
         true
+    }
+
+    /// Returns once a page, frame or worker is gone, and with it whatever it was waiting for.
+    async fn gone(&self, sid: &str) {
+        loop {
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            {
+                let st = self.state.lock();
+                if !st.sids.contains_key(sid) && !st.workers.contains(sid) {
+                    return;
+                }
+            }
+            changed.await;
+        }
     }
 
     /// One thing less that waits for the user. What it stopped starts only now, be it a
@@ -1369,7 +1436,7 @@ impl Session {
     ) {
         let held = (tab, format!("dialog {message}"));
         st.consent.held.push(held.clone());
-        st.consent.asking = Some(tab);
+        st.consent.asking.push(tab);
         let page = st.tabs.get(&tab).map(|t| t.url.clone()).unwrap_or_default();
         let (this, sid) = (self.clone(), sid.clone());
         tokio::spawn(async move {
@@ -1382,14 +1449,20 @@ impl Session {
                 },
                 ..this.question(&page)
             };
-            let got = this.ask(q, held.1.clone(), None, None).await;
+            let got = tokio::select! {
+                got = this.ask(q, held.1.clone(), None, None) => got,
+                () = this.gone(&sid) => {
+                    this.state.lock().consent.asking.retain(|t| *t != tab);
+                    return this.answered(tab, &held, None);
+                }
+            };
             let mut reply = json!({ "accept": got == Outcome::Allowed });
             if let Some(t) = text {
                 reply["promptText"] = t.into();
             }
             {
                 let mut st = this.state.lock();
-                st.consent.asking = None;
+                st.consent.asking.retain(|t| *t != tab);
                 match refusal(got, kind) {
                     // A call in another tab has not waited for it.
                     Some(e) if !st.its(tab) => {
@@ -1466,18 +1539,42 @@ impl Session {
     fn forget_target(&self, sid: &str) {
         let mut st = self.state.lock();
         st.blank.remove(sid);
-        if let Some(tab) = st.shared.remove(sid)
-            && let Some(t) = st.tabs.get_mut(&tab)
-        {
-            t.watch.open.retain(|(s, _), _| &**s != sid);
+        st.workers.remove(sid);
+        if st.shared.remove(sid).is_some() {
+            for t in st.tabs.values_mut() {
+                t.watch.open.retain(|(s, _), _| &**s != sid);
+            }
         }
         let Some(tab) = st.sids.remove(sid) else {
             return;
         };
         let is_page = st.tabs.get(&tab).is_some_and(|t| &*t.sid == sid);
         if is_page {
-            st.tabs.remove(&tab);
+            // A shared worker goes on for the other tabs that use it.
+            let mut others = st.tabs.keys().copied();
+            let next = others.find(|t| *t != tab && st.same_site(*t, tab));
+            st.shared.retain(|_, t| {
+                if *t == tab {
+                    *t = next.unwrap_or(0);
+                }
+                *t != 0
+            });
+            let gone = st.tabs.remove(&tab);
             st.sids.retain(|_, t| *t != tab);
+            // Nobody answers for it any more.
+            st.consent.held.retain(|(t, _)| *t != tab);
+            st.consent.asking.retain(|t| *t != tab);
+            st.consent.turns.remove(&tab);
+            // What happened in it is told to whoever works in the one that opened it.
+            let opener = gone.and_then(|t| t.opener);
+            if let Some(o) = opener.filter(|o| st.tabs.contains_key(o)) {
+                for n in st.notices.iter_mut().filter(|n| n.tab == tab) {
+                    n.tab = o;
+                }
+                for (_, t) in st.downloads.values_mut().filter(|(_, t)| *t == tab) {
+                    *t = o;
+                }
+            }
             prune_docs(&mut st);
             if st.active == tab {
                 st.active = match st.named {
@@ -1654,10 +1751,11 @@ impl Session {
             }
             "Page.javascriptDialogOpening" if !self.interactive => {
                 let kind = str_of(p, "type").to_string();
+                let own = st.its(tab_id);
                 let answer = match kind.as_str() {
                     "alert" | "beforeunload" => DialogAnswer::Accept(None),
                     // The step's answer is for what the step brought up.
-                    _ if tab_id == st.at || tab_id == st.active => std::mem::take(&mut st.dialog),
+                    _ if own => std::mem::take(&mut st.dialog),
                     _ => DialogAnswer::Dismiss,
                 };
                 let sensitive = (self.guard().is_some() && kind != "alert")
@@ -1670,7 +1768,7 @@ impl Session {
                         if self.guard() == Some(airlock_vault::Guard::ReadOnly) {
                             st.consent.refused = Some(read_only(k));
                             DialogAnswer::Dismiss
-                        } else if st.consent.asking.is_none() {
+                        } else if !st.consent.asking.contains(&tab_id) {
                             return self.ask_about_dialog(st, sid, tab_id, k, message, text);
                         } else {
                             DialogAnswer::Dismiss
@@ -1686,7 +1784,6 @@ impl Session {
                     "{kind} dialog {}",
                     if accept { "accepted" } else { "dismissed" }
                 );
-                let own = tab_id == st.at || tab_id == st.active;
                 if !accept && own && st.consent.refused.is_none() {
                     msg.push_str(" (repeat the step with dialog=\"accept\" to accept it)");
                 }
@@ -1887,7 +1984,7 @@ impl Session {
         }
         st.download_quota -= 1;
         push_notice(&mut st, tab, "download started".into(), said);
-        st.downloads.insert(guid.to_string(), name);
+        st.downloads.insert(guid.to_string(), (name, tab));
     }
 
     pub(crate) fn downloading(&self) -> bool {
@@ -1898,12 +1995,12 @@ impl Session {
     pub(crate) fn download_progress(&self, guid: &str, state: &str, received: u64) -> bool {
         let mut st = self.state.lock();
         if state == "inProgress" {
-            let ours = st.downloads.contains_key(guid);
-            if ours && received > MAX_DOWNLOAD_BYTES {
+            let ours = st.downloads.get(guid).map(|(_, tab)| *tab);
+            if let Some(tab) = ours.filter(|_| received > MAX_DOWNLOAD_BYTES) {
                 st.downloads.remove(guid);
                 push_notice(
                     &mut st,
-                    0,
+                    tab,
                     "a download was cancelled: too large".into(),
                     None,
                 );
@@ -1913,13 +2010,13 @@ impl Session {
                     json!({ "guid": guid, "browserContextId": self.context_id }),
                 );
             }
-            return ours;
+            return ours.is_some();
         }
-        let Some(name) = st.downloads.remove(guid) else {
+        let Some((name, tab)) = st.downloads.remove(guid) else {
             return false;
         };
         if state != "completed" {
-            push_notice(&mut st, 0, "the download failed".into(), None);
+            push_notice(&mut st, tab, "the download failed".into(), None);
             return true;
         }
         let to = unique_path(&self.downloads, &name);
@@ -1927,7 +2024,7 @@ impl Session {
             Ok(()) => format!("download finished: {}", to.display()),
             Err(e) => format!("download finished but could not be saved: {e}"),
         };
-        push_notice(&mut st, 0, msg, None);
+        push_notice(&mut st, tab, msg, None);
         true
     }
 
@@ -2190,7 +2287,11 @@ impl Session {
     /// Returns once a dialog of the page waits for the user. Until it is answered the
     /// page does nothing at all.
     pub(crate) async fn dialog_asks(&self, tab: u32) {
-        while self.state.lock().consent.asking != Some(tab) {
+        let asks = || {
+            let st = self.state.lock();
+            st.consent.asking.iter().any(|t| st.related(*t, tab))
+        };
+        while !asks() {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
@@ -2734,13 +2835,16 @@ impl Session {
 
     /// Closes a crashed or stuck tab and returns a new one in its place.
     pub(crate) async fn replace_tab(&self, tab: u32) -> Result<u32> {
-        let target = self.with_tab(tab, |t| t.target_id.clone())?;
+        let (target, by_name) = self.with_tab(tab, |t| (t.target_id.clone(), t.by_name))?;
         self.state.lock().active = 0;
         self.close_target(tab, &target).await?;
         let new = self.new_tab().await?;
         let st = &mut *self.state.lock();
         for t in [&mut st.named, &mut st.home] {
             *t = t.map(|t| if t == tab { new } else { t });
+        }
+        if let Some(t) = st.tabs.get_mut(&new) {
+            t.by_name = by_name;
         }
         Ok(new)
     }
@@ -2844,6 +2948,14 @@ fn body_fields(body: &str, hide: impl Fn(String) -> String) -> Vec<(String, Stri
             .collect();
     }
     vec![("body".into(), clip(body, 1000))]
+}
+
+/// The last two parts of the host of an address.
+fn site(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let mut parts: Vec<_> = url.host_str()?.rsplit('.').take(2).collect();
+    parts.reverse();
+    Some(parts.join("."))
 }
 
 pub(crate) fn push_notice(st: &mut State, tab: u32, text: String, page: Option<Said>) {

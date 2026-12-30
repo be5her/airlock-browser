@@ -105,6 +105,17 @@ impl Site {
             .cloned()
             .collect()
     }
+
+    /// Waits until a path was asked for this many times.
+    pub async fn has(&self, path: &str, times: usize) {
+        for _ in 0..100 {
+            if self.hits(path).len() >= times {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(self.hits(path).len(), times, "{path}");
+    }
 }
 
 pub async fn site(handler: impl Fn(&Request) -> Response + Send + Sync + 'static) -> Site {

@@ -359,7 +359,7 @@ impl Session {
             }
             let asking = {
                 let st = self.state.lock();
-                st.consent.asking.is_some_and(|t| st.its(t))
+                st.dialog_waits()
             };
             if asking {
                 let answered = self.answers_in().await;
@@ -484,7 +484,7 @@ impl Session {
                 let Some(what) = st.held() else {
                     return Ok(());
                 };
-                let dialog = st.consent.asking.is_some_and(|t| st.its(t));
+                let dialog = st.dialog_waits();
                 (dialog, st.consent.patience(), what.to_string())
             };
             if left.is_zero() {
@@ -798,6 +798,7 @@ impl Session {
             let mut st = self.state.lock();
             st.acting = false;
             st.control.asked = Some(tab);
+            st.control.asked_home = st.named.is_none();
             // Others can ask the same in their tabs. The active one can have become another
             // until the step is repeated.
             match st.named {
@@ -1003,6 +1004,10 @@ impl Session {
             .net
             .get(id)
             .ok_or_else(|| Error::bad(format!("no captured response with id {id}")))?;
+        if let Some(t) = tab.filter(|t| *t != e.tab) {
+            let told = format!("response {id} is from tab t{}, not t{t}", e.tab);
+            return Err(Error::new(Code::WrongTab, told).hint("leave out tab, or name that one"));
+        }
         let body = e
             .body
             .clone()
@@ -1336,25 +1341,24 @@ impl Session {
                 };
                 let (tab, key) = {
                     let st = self.state.lock();
+                    let tab = st.in_use();
                     let key = match st.named {
-                        Some(_) => format!("open in t{}: {url}", st.active),
+                        Some(_) => format!("open in t{tab}: {url}"),
                         None => format!("open {url}"),
                     };
-                    (st.active, key)
+                    (tab, key)
                 };
                 self.consent(tab, kind, q, key, None).await?;
                 self.agents_turn()?;
             }
         }
         self.set_visual(s.visual);
-        let tab = match self.active_tab() {
+        let tab = self.state.lock().in_use();
+        let tab = match self.usable_tab(tab) {
             Ok(_) if s.new_tab => self.new_tab().await?,
             Ok(t) if self.with_tab(t, |t| t.hung)? => self.replace_tab(t).await?,
             Ok(t) => t,
-            Err(e) if e.code == Code::PageCrashed => {
-                let dead = self.state.lock().active;
-                self.replace_tab(dead).await?
-            }
+            Err(e) if e.code == Code::PageCrashed => self.replace_tab(tab).await?,
             Err(e) if e.code == Code::TabNotFound => self.new_tab().await?,
             Err(e) => return Err(e),
         };

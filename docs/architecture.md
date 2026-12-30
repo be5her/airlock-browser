@@ -26,12 +26,18 @@ in another tab does meanwhile, such as opening a window or a dialog, is not take
 the doing of the step, and is told to whoever works in that tab. A ref of another tab is
 refused with the name of the tab it is from.
 
-An approval is for the tab the step is in as well, together with the page that opened it and
-the windows it has opened, since those work with one another. A call does not wait for what
-the user is asked about other tabs. The user sees the tab that was worked in last, or the one
-in which they were asked to do something. When they give the page back, a running call goes
-on in its own tab, whichever they have looked at. Only a call that has asked them for
-something and names no tab goes on where they are, as that may be what it asked for.
+An approval is for the tab the step is in as well, together with the page that opened it
+and the windows it has opened, since those work with one another. A call does not wait
+for what the user is asked about other tabs, and neither does another question. When a
+tab is closed, nothing waits for the answers it needed, and what happened in it is told
+in the one that opened it. Tabs of a site can use one shared worker, and nothing tells
+for which of them it does something: it is taken to work for the running call if that is
+in such a tab, and otherwise for the one that started it. A service worker belongs to no
+tab, so every call waits for it, and what was allowed for a step covers it too. The user
+sees the tab that was worked in last, or the one in which they were asked to do
+something. When they give the page back, a running call goes on in its own tab, whichever
+they have looked at. Only a call that has asked them for something and names no tab goes
+on where they are, as that may be what it asked for.
 
 ## Reading a page
 

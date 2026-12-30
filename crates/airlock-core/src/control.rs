@@ -40,6 +40,8 @@ pub(crate) struct Control {
     pub left: Option<u32>,
     /// The tab in which the user is asked to do something, until they have.
     pub asked: Option<u32>,
+    /// The call that asked named no tab.
+    pub asked_home: bool,
     pub dialog: Option<OpenDialog>,
     /// A file chooser that is open: CDP session and element.
     pub chooser: Option<(Arc<str>, Value)>,
@@ -230,7 +232,6 @@ impl Session {
             }
             st.last_used = std::time::Instant::now();
             st.control.chooser = None;
-            st.control.asked = None;
             st.resume();
             push_notice(
                 &mut st,

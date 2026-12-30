@@ -21,7 +21,9 @@ Airlock is a browser built for agents. Open a session, then alternate act and ob
 Page content is text. Interactive elements look like [kqx12 button \"Save\"]; pass \"kqx12\" as ref. \
 Refs stay valid until their page navigates.
 act returns what changed, so you rarely need observe after it. Batch steps that do not depend on \
-seeing the result, such as filling a form.
+seeing the result, such as filling a form. To click something that an earlier step of the batch makes \
+appear, give its name instead of a ref. select also works on dropdowns that are not native ones: one \
+step opens the list, finds the option and clicks it.
 To work in one of the user's accounts, pick it from list_accounts and pass it to open_session. \
 You never need a password: if an account turns out to be signed out, use the sign_in action, which \
 enters the login the user stored without showing it to you. If there is none, use ask_user. \
@@ -236,13 +238,15 @@ impl Toolbox {
                                         "type": "string",
                                         "enum": ["navigate", "click", "type", "select", "check", "press", "hover", "scroll", "wait", "back", "forward", "reload", "switch_tab", "close_tab", "upload", "ask_user", "sign_in"]
                                     },
-                                    "ref": { "type": "string", "description": "Element ref such as \"kqx12\". Required for click, type, select, check, hover, upload; optional for press and scroll." },
+                                    "ref": { "type": "string", "description": "Element ref such as \"kqx12\". Required for click (or name), type, select, check, hover, upload; optional for press and scroll." },
+                                    "name": { "type": "string", "description": "click: instead of ref, the exact name of the element, as in [kqx12 button \"Save\"]. Looked up when the step runs. Fails if several have it." },
+                                    "nth": { "type": "integer", "minimum": 1, "description": "select, and click with name: which one, when several have the same name" },
                                     "text": { "type": "string", "description": "type: replaces the field's content. wait: text to wait for. With dialog=accept: the prompt answer. ask_user: what the user should do." },
                                     "files": { "type": "array", "items": { "type": "string" }, "description": "upload: absolute paths. ref is the file field or the button that opens the file chooser." },
                                     "submit": { "type": "boolean", "description": "type: press Enter afterwards" },
                                     "append": { "type": "boolean", "description": "type: keep the existing content" },
                                     "slowly": { "type": "boolean", "description": "type: press real keys one by one, for fields that ignore normal input" },
-                                    "values": { "type": "array", "items": { "type": "string" }, "description": "select: option labels or values" },
+                                    "values": { "type": "array", "items": { "type": "string" }, "description": "select: option labels or values, of a native dropdown or one the page builds" },
                                     "download": { "type": "boolean", "description": "Save files this step triggers. Without it downloads are blocked." },
                                     "new_tab": { "type": "boolean", "description": "navigate: open in a new tab" },
                                     "visual": { "type": "boolean", "description": "navigate, reload: load images, media and fonts from now on" },

@@ -267,6 +267,12 @@ impl Log {
                 false => format!("{:?}", clip(t, 2000)),
             });
         }
+        if let Some(n) = &s.name {
+            add(match redact::looks_like_token(n.trim()) {
+                true => HIDDEN.into(),
+                false => format!("{:?}", clip(n, 500)),
+            });
+        }
         if let Some(v) = &s.values {
             add(clip(&format!("{v:?}"), 500));
         }
@@ -278,6 +284,9 @@ impl Log {
                 "type" | "select" | "upload" => format!("into {el}"),
                 _ => el,
             });
+        }
+        if let Some(n) = s.nth {
+            add(format!("(number {n} of that name)"));
         }
         if !s.files.is_empty() {
             add(format!("{:?}", s.files));
@@ -658,6 +667,16 @@ mod tests {
             "click [ab4 button \"Go [now]\"]"
         );
         let token = "sk_live_51Hx8Kq2eZvKYlo2C9fW3";
+        let named = |name: &str| {
+            log.describe(&Step {
+                action: "click".into(),
+                name: Some(name.into()),
+                nth: Some(2),
+                ..Default::default()
+            })
+        };
+        assert_eq!(named("Save"), "click \"Save\" (number 2 of that name)");
+        assert!(!named(token).contains(token));
         for (r, t) in [
             ("ab2", "short"),
             ("ab3", "4111222233334444"),

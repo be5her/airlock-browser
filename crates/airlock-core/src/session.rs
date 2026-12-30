@@ -1569,6 +1569,7 @@ impl Session {
                             url: str_of(&p["request"], "url").to_string(),
                             status: 0,
                             json: false,
+                            since: Instant::now(),
                         },
                     );
                 }
@@ -2192,6 +2193,38 @@ impl Session {
     }
 
     async fn read_frames(&self, tab: u32) -> Result<PageView> {
+        let snap = |v: Value| {
+            serde_json::from_value::<FrameSnap>(v)
+                .map_err(|e| Error::new(Code::Internal, format!("snapshot: {e}")))
+        };
+        let mut all = self.in_shown_frames(tab, "snap()").await?.into_iter();
+        let main = snap(all.next().unwrap_or_default())?;
+        let mut view = PageView {
+            url: main.url,
+            title: main.title,
+            focused: main.focused,
+            scroll: main.scroll,
+            lines: main.lines,
+            truncated: main.truncated,
+        };
+        for k in all.filter_map(|v| snap(v).ok()) {
+            if k.lines.is_empty() {
+                continue;
+            }
+            view.lines
+                .push(format!("--- iframe {:?} {}", k.title, redact::url(&k.url)));
+            view.lines.extend(k.lines);
+            view.truncated |= k.truncated;
+            if k.focused.is_some() {
+                view.focused = k.focused;
+            }
+        }
+        Ok(view)
+    }
+
+    /// Asks the page and every frame of it that people see, in the order they are read.
+    /// The first answer is that of the page.
+    pub(crate) async fn in_shown_frames(&self, tab: u32, call: &str) -> Result<Vec<Value>> {
         let (main, children) = self.with_tab(tab, |t| {
             let main = t.main_frame.clone();
             let mut kids: Vec<_> = t
@@ -2205,11 +2238,6 @@ impl Session {
             (main, kids)
         })?;
 
-        let snap = |frame: String| async move {
-            let v = self.page_call(tab, &frame, "snap()").await?;
-            serde_json::from_value::<FrameSnap>(v)
-                .map_err(|e| Error::new(Code::Internal, format!("snapshot: {e}")))
-        };
         // Hidden and pixel-sized frames are trackers or bait, not content.
         const VISIBLE: &str = "function () { const r = this.getBoundingClientRect(); \
             return r.width >= 20 && r.height >= 20 && __airlock.seen(this); }";
@@ -2218,39 +2246,22 @@ impl Session {
             if !matches!(seen, Ok(Some((_, Value::Bool(true))))) {
                 return (id, parent, None);
             }
-            let s = tokio::time::timeout(Duration::from_secs(3), snap(id.clone())).await;
-            (id, parent, s.ok().and_then(Result::ok))
+            let ask = self.page_call(tab, &id, call);
+            let v = tokio::time::timeout(Duration::from_secs(3), ask).await;
+            (id, parent, v.ok().and_then(Result::ok))
         }));
-        let main_id = main.clone();
-        let (main, kids) = tokio::join!(snap(main), kids);
-        let main = main?;
-        let mut view = PageView {
-            url: main.url,
-            title: main.title,
-            focused: main.focused,
-            scroll: main.scroll,
-            lines: main.lines,
-            truncated: main.truncated,
-        };
+        let (first, kids) = tokio::join!(self.page_call(tab, &main, call), kids);
+        let mut out = vec![first?];
         // A frame inside a hidden frame is hidden too. Parents sort before children.
-        let mut shown = HashSet::from([main_id]);
+        let mut shown = HashSet::from([main]);
         for (id, parent, k) in kids {
             let Some(k) = k.filter(|_| shown.contains(&parent)) else {
                 continue;
             };
             shown.insert(id);
-            if k.lines.is_empty() {
-                continue;
-            }
-            view.lines
-                .push(format!("--- iframe {:?} {}", k.title, redact::url(&k.url)));
-            view.lines.extend(k.lines);
-            view.truncated |= k.truncated;
-            if k.focused.is_some() {
-                view.focused = k.focused;
-            }
+            out.push(k);
         }
-        Ok(view)
+        Ok(out)
     }
 
     /// Waits until the page has reacted: navigation finished, requests answered, nothing

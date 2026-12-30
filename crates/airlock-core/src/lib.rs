@@ -7,6 +7,7 @@ mod account;
 mod action;
 pub mod approvals;
 mod blocklist;
+mod choose;
 mod config;
 mod control;
 mod egress;

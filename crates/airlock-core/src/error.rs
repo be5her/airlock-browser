@@ -20,6 +20,10 @@ pub enum Code {
     NotASelect,
     NotCheckable,
     OptionNotFound,
+    /// Nothing has the name that a step gave.
+    ElementNotFound,
+    /// More than one thing has it.
+    Ambiguous,
     InvalidValue,
     NavigationFailed,
     OriginBlocked,
@@ -60,6 +64,9 @@ impl Code {
             "NOT_A_SELECT" => Code::NotASelect,
             "NOT_CHECKABLE" => Code::NotCheckable,
             "OPTION_NOT_FOUND" => Code::OptionNotFound,
+            "OPTION_DISABLED" => Code::ElementDisabled,
+            "ELEMENT_NOT_FOUND" => Code::ElementNotFound,
+            "AMBIGUOUS" => Code::Ambiguous,
             "INVALID_VALUE" => Code::InvalidValue,
             _ => Code::Internal,
         }

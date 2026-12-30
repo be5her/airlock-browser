@@ -361,9 +361,17 @@ impl Session {
                 let st = self.state.lock();
                 st.consent.asking.is_some_and(|t| st.its(t))
             };
-            if asking && let Err(e) = self.answers_in().await {
-                error = Some(e);
-                break;
+            if asking {
+                let answered = self.answers_in().await;
+                // The user can have taken over meanwhile.
+                let free = || match step.action.as_str() {
+                    "ask_user" => Ok(()),
+                    _ => self.agents_turn(),
+                };
+                if let Err(e) = answered.and_then(|()| free()) {
+                    error = Some(e);
+                    break;
+                }
             }
             if !turned {
                 turned = self.state.lock().turn_to_named();
@@ -1253,7 +1261,7 @@ impl Session {
         if settled.timed_out && navigating {
             self.wait_for_page(tab).await;
         }
-        let active = self.state.lock().active;
+        let active = self.state.lock().in_use();
         if active != tab && active != 0 {
             self.wait_for_page(active).await;
         }
@@ -1335,6 +1343,7 @@ impl Session {
                     (st.active, key)
                 };
                 self.consent(tab, kind, q, key, None).await?;
+                self.agents_turn()?;
             }
         }
         self.set_visual(s.visual);

@@ -142,14 +142,15 @@ impl State {
     }
 
     /// The user gave the page back. A running call goes on where it was, whichever tab they have
-    /// looked at meanwhile.
+    /// looked at meanwhile. Only if it has asked them to do something and named no tab, it goes on
+    /// where they have ended up, since that may be what it asked for.
     pub fn resume(&mut self) {
         let left = self.control.left.take();
         if !self.calling {
             return;
         }
         self.turn_to_named();
-        if self.named.is_some()
+        if (self.named.is_some() || self.acting)
             && let Some(t) = left.filter(|t| self.tabs.contains_key(t))
         {
             self.active = t;
@@ -794,7 +795,14 @@ impl Session {
                 let own = opener.is_none_or(|o| o == st.active || o == st.at);
                 // Without a tab any will do, but not for a call that has named one.
                 let lost = st.active == 0;
-                let what = if (st.acting || lost) && own || lost && st.named.is_none() {
+                // The user may be looking at another tab. They are left there.
+                let apart = st.control.user && st.in_use() != st.active;
+                let what = if apart && st.acting && opener == Some(st.in_use()) {
+                    st.control.left = Some(id);
+                    "this call goes on in it"
+                } else if apart && opener.is_some_and(|o| o != st.active) {
+                    "use switch_tab to see it, or name it with tab"
+                } else if (st.acting || lost) && own || lost && st.named.is_none() {
                     st.active = id;
                     match st.named {
                         Some(_) if !st.control.user => {

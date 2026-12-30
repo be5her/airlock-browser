@@ -1317,7 +1317,8 @@ fn a_call_goes_on_in_its_own_tab_after_the_user() {
         let s = site(|r| {
             html(&format!(
                 "<h1>Page {}</h1><p id=k>keys 0</p><script>let n = 0;
-                addEventListener('keydown', () => k.textContent = 'keys ' + ++n)</script>",
+                addEventListener('keydown', () => k.textContent = 'keys ' + ++n)</script>
+                <button onclick=\"setTimeout(() => window.open('/popup'), 800)\">Soon</button>",
                 r.path
             ))
         })
@@ -1364,13 +1365,20 @@ fn a_call_goes_on_in_its_own_tab_after_the_user() {
         let ask = json!([{ "action": "ask_user", "text": "Look again" }]);
         a.try_act_in("t3", ask).await;
         assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
-        tokio::join!(a.act(steps), visit(None));
+        tokio::join!(a.act(steps.clone()), visit(None));
         assert!(
             a.last.contains("t1* ") && a.last.contains("keys 1"),
             "{}",
             a.last
         );
-        for (tab, keys) in [("t1", "keys 1"), ("t2", "keys 2"), ("t3", "keys 0")] {
+        // Nor when they were looking at another.
+        tokio::join!(a.act(steps), visit(Some(3)));
+        assert!(
+            a.last.contains("Page /a") && a.last.contains("keys 2"),
+            "{}",
+            a.last
+        );
+        for (tab, keys) in [("t1", "keys 2"), ("t2", "keys 2"), ("t3", "keys 0")] {
             let t = a.observe(json!({ "tab": tab })).await;
             assert!(t.contains(keys), "{tab}: {t}");
         }
@@ -1382,6 +1390,23 @@ fn a_call_goes_on_in_its_own_tab_after_the_user() {
             assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
         }
         assert_eq!(u.approvals.pending().len(), before + 2);
+        // A window that a call opens while the user looks elsewhere leaves them there.
+        let steps = json!([{ "action": "click", "name": "Soon" }, { "action": "wait", "ms": 1800 }, { "action": "press", "key": "x" }]);
+        tokio::join!(a.act_in("t2", steps), async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            session.take_control().unwrap();
+            let look = UserInput::SwitchTab { tab: 1 };
+            session.user_input(look).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            let shown = session.info().tabs.into_iter().find(|t| t.active);
+            assert_eq!(shown.unwrap().id, 1);
+            session.give_back();
+        });
+        assert!(
+            a.last.contains("Page /popup") && a.last.contains("keys 1"),
+            "{}",
+            a.last
+        );
         u.end(a).await;
     });
 }

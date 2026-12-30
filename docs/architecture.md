@@ -24,8 +24,10 @@ tab stays the same for calls that name none. A popup belongs to the call whose s
 opened it, and that call ends rather than going on in a tab it did not name. What a page
 in another tab does meanwhile, such as opening a window or a dialog, is not taken for
 the doing of the step. A ref of another tab is refused with the name of the tab it is
-from. The user sees the tab that was worked in last, or the one in which they were asked
-to do something.
+from. An
+approval is for the tab the step is in as well. The user sees the tab that was worked in
+last, or the one in which they were asked to do something. When they give the page back, a
+running call goes on in its own tab, whichever they have looked at.
 
 ## Reading a page
 

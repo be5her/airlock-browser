@@ -290,6 +290,7 @@ impl Session {
                 return Err(no_tab(&st, t));
             }
             st.named = named;
+            st.calling = true;
             turned = st.turn_to_named();
             let now = std::time::Instant::now();
             st.last_used = now;
@@ -447,7 +448,8 @@ impl Session {
         };
         if stopped {
             self.answers_in().await?;
-            if let Ok(tab) = self.active_tab() {
+            let tab = self.state.lock().in_use();
+            if let Ok(tab) = self.usable_tab(tab) {
                 self.after_action(tab, None).await;
             }
         }
@@ -804,7 +806,8 @@ impl Session {
         error: Option<&Error>,
     ) -> Result<String> {
         let max = max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(200, 200_000);
-        if self.state.lock().active == 0 {
+        let tab = self.state.lock().in_use();
+        if tab == 0 {
             let mut out = String::new();
             for n in self.take_notices() {
                 let _ = writeln!(out, "notice: {}", n.text);
@@ -814,7 +817,7 @@ impl Session {
             }
             return Ok(out + &self.tab_line());
         }
-        let tab = self.active_tab()?;
+        let tab = self.usable_tab(tab)?;
         let view = self.read_page(tab).await?;
         let (navs, status) = self.with_tab(tab, |t| (t.navigations, t.status))?;
         let moved = tab != before.0 || before.1.as_ref().is_none_or(|(n, _)| *n != navs);

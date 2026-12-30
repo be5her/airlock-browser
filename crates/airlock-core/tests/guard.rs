@@ -87,7 +87,7 @@ async fn mail() -> Site {
             const say = t => o.textContent = t;
             const post = (u, b) => fetch(u, { method: 'POST', body: b }).then(r => say('done ' + r.status), () => say('refused'));
             </script>
-            <table><tr><td>Invoice 7<td><button onclick="post('/api/items/7/delete')">Delete</button></table>
+            <table><tr><td>Invoice 7<td><button onclick="post('/api/items/7/delete'); new BroadcastChannel('deleted').postMessage(1)">Delete</button></table>
             <button onclick="post('/api/checkout', JSON.stringify({ total: 40, card_token: 'abc' }))">Continue</button>
             <button onclick="post('/api/rename', 'name=x')">Rename</button>
             <button onclick="post('/graphql', JSON.stringify({ query: 'query Items { items { id } }' }))">Load</button>
@@ -112,6 +112,12 @@ async fn mail() -> Site {
         ),
         "/code" => html(
             r#"<label>Password <input id=p type=password></label><button onclick="o.textContent = 'length ' + p.value.length">Check</button><p id=o></p>"#,
+        ),
+        // Deletes something as soon as another page has.
+        "/later" => html(
+            r#"<p id=o>waiting</p><script>
+            new BroadcastChannel('deleted').onmessage = () => fetch('/api/items/8/delete', { method: 'POST' }).then(r => o.textContent = 'done ' + r.status, () => o.textContent = 'refused');
+            </script>"#,
         ),
         "/robots.txt" => typed("text/plain", ""),
         p => html(&format!("page {p}")),
@@ -1278,6 +1284,102 @@ fn the_user_is_taken_to_the_tab_they_are_asked_about() {
             a.last
         );
         assert!(a.page().await.contains("Page /a"), "{}", a.last);
+        u.end(a).await;
+    });
+}
+
+/// The user takes over while a call is running, looks at another tab and gives the page back.
+#[test]
+fn a_call_goes_on_in_its_own_tab_after_the_user() {
+    run(async {
+        let s = site(|r| {
+            html(&format!(
+                "<h1>Page {}</h1><p id=k>keys 0</p><script>let n = 0;
+                addEventListener('keydown', () => k.textContent = 'keys ' + ++n)</script>",
+                r.path
+            ))
+        })
+        .await;
+        let u = User::with_patience(700);
+        let mut a = Agent::open_in(u.tools.clone(), json!({ "url": s.url("app", "/a") })).await;
+        let session = u.tools.engine().session(&a.session).await.unwrap();
+        for p in ["/b", "/c"] {
+            let go = json!([{ "action": "navigate", "url": s.url("app", p), "new_tab": true }]);
+            a.act_in("t1", go).await;
+        }
+        let steps = json!([{ "action": "wait", "ms": 1200 }, { "action": "press", "key": "x" }]);
+        let visit = |to: Option<u32>| {
+            let session = session.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                session.take_control().unwrap();
+                if let Some(tab) = to {
+                    let look = UserInput::SwitchTab { tab };
+                    session.user_input(look).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                session.give_back();
+            }
+        };
+        tokio::join!(a.act_in("t2", steps.clone()), visit(Some(1)));
+        assert!(
+            a.last.contains("Page /b") && a.last.contains("keys 1"),
+            "{}",
+            a.last
+        );
+
+        // Taking over shows them the tab in which something else was asked.
+        let ask = json!([{ "action": "ask_user", "text": "Look" }]);
+        a.try_act_in("t3", ask).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        tokio::join!(a.act_in("t2", steps.clone()), visit(None));
+        assert!(
+            a.last.contains("this is t2") && a.last.contains("keys 2"),
+            "{}",
+            a.last
+        );
+        // Also a call that names no tab does not go on there.
+        let ask = json!([{ "action": "ask_user", "text": "Look again" }]);
+        a.try_act_in("t3", ask).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        tokio::join!(a.act(steps), visit(None));
+        assert!(
+            a.last.contains("t1* ") && a.last.contains("keys 1"),
+            "{}",
+            a.last
+        );
+        for (tab, keys) in [("t1", "keys 1"), ("t2", "keys 2"), ("t3", "keys 0")] {
+            let t = a.observe(json!({ "tab": tab })).await;
+            assert!(t.contains(keys), "{tab}: {t}");
+        }
+        u.end(a).await;
+    });
+}
+
+/// One agent's step is allowed. What the page of another agent sends meanwhile is not.
+#[test]
+fn an_answer_is_for_the_tab_of_the_step() {
+    run(async {
+        let s = mail().await;
+        let open = account("tabs", &s, Guard::Sensitive).await;
+        let u = User::new();
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        let other =
+            json!([{ "action": "navigate", "url": s.url("app", "/later"), "new_tab": true }]);
+        let steps = click(&mut a, "\"Delete\"").await;
+        a.act_in("t1", other).await;
+        // It sends its request when the first page has sent the one that was allowed.
+        let (_, asked) = tokio::join!(a.try_act_in("t1", steps), async {
+            let p = u.asked().await;
+            assert!(u.approvals.answer(p.id, Answer::AllowOnce));
+            let p = u.asked().await;
+            let label = p.question.page.label.clone();
+            assert!(u.approvals.answer(p.id, Answer::Deny));
+            label
+        });
+        assert!(asked.contains("/api/items/8/delete"), "{asked}");
+        assert_eq!(s.hits("/api/items/7/delete").len(), 1);
+        assert_eq!(s.hits("/api/items/8/delete").len(), 0);
         u.end(a).await;
     });
 }

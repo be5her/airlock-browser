@@ -79,6 +79,8 @@ pub(crate) struct State {
     tags: Tags,
     /// A step is running, so what happens now is probably its doing.
     pub acting: bool,
+    /// An `act` is running, also while it waits for the user.
+    pub calling: bool,
     /// CDP session to tab, for pages and the frames and workers beneath them.
     sids: HashMap<Arc<str>, u32>,
     /// Shared workers belong to no tab. This is the one whose page started them, for
@@ -139,8 +141,33 @@ impl State {
         true
     }
 
+    /// The user gave the page back. A running call goes on where it was, whichever tab they have
+    /// looked at meanwhile.
+    pub fn resume(&mut self) {
+        let left = self.control.left.take();
+        if !self.calling {
+            return;
+        }
+        self.turn_to_named();
+        if self.named.is_some()
+            && let Some(t) = left.filter(|t| self.tabs.contains_key(t))
+        {
+            self.active = t;
+        }
+    }
+
+    /// The tab that the running call is about, also while the user looks at another.
+    pub fn in_use(&self) -> u32 {
+        match self.control.left.or(self.named) {
+            Some(t) if self.control.user => t,
+            _ => self.active,
+        }
+    }
+
     /// The call is over. What it had in use stays in view until the next one.
     pub fn leave_named(&mut self) {
+        self.calling = false;
+        self.control.left = None;
         self.named = None;
         if self.active == 0 {
             self.active = self.home();
@@ -619,6 +646,7 @@ impl Session {
                 docs: HashMap::new(),
                 tags: Tags::new(),
                 acting: false,
+                calling: false,
                 sids: HashMap::new(),
                 shared: HashMap::new(),
                 notices: VecDeque::new(),
@@ -1129,7 +1157,14 @@ impl Session {
             self.fail_request(sid, &id);
             return true;
         };
-        let acting = st.acting;
+        // What the user allowed is for the page the step is in. Those of other tabs, where
+        // somebody else may be at work, have to ask for themselves.
+        let from = match tab {
+            0 => st.shared.get(sid).copied().unwrap_or_default(),
+            t => t,
+        };
+        let its = from == 0 || from == st.at || from == st.in_use();
+        let acting = st.acting && its;
         let covered = st.consent.covers(kind, tab, acting);
         if covered || self.approvals.stands(&self.id, kind, &host) {
             drop(st);
@@ -1176,7 +1211,7 @@ impl Session {
             let settled = {
                 let st = this.state.lock();
                 let same = st.consent.serial == serial;
-                (kind == Kind::Change && same)
+                (kind == Kind::Change && same && its)
                     .then(|| match st.consent.granted(kind) {
                         true => Some(Outcome::Allowed),
                         false => st.consent.declined.then_some(Outcome::Denied),

@@ -36,6 +36,8 @@ pub(crate) struct OpenDialog {
 pub(crate) struct Control {
     /// The user is steering. Agents have to wait.
     pub user: bool,
+    /// The tab a running call had in use when the user took over. It goes on there.
+    pub left: Option<u32>,
     /// The tab in which the user is asked to do something, until they have.
     pub asked: Option<u32>,
     pub dialog: Option<OpenDialog>,
@@ -187,6 +189,7 @@ impl Session {
         let (already, visual) = {
             let mut st = self.state.lock();
             if !st.control.user {
+                st.control.left = st.calling.then_some(st.active);
                 st.show_asked();
             }
             let already = std::mem::replace(&mut st.control.user, true);
@@ -228,6 +231,7 @@ impl Session {
             st.last_used = std::time::Instant::now();
             st.control.chooser = None;
             st.control.asked = None;
+            st.resume();
             push_notice(
                 &mut st,
                 "the user was in control of this page and has given it back".into(),

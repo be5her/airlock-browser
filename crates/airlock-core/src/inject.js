@@ -1328,6 +1328,13 @@
   const SLOW = 500;
   // How long an answer about the databases takes at most when nothing is before it.
   const QUICK = 8;
+  // A step that took this long was real work. What it asked for may take as long again, and nothing
+  // tells of it: a database that is only being made can answer at once that there is none.
+  const WORK = 50;
+  // How much longer it may go on for slow ones. That is no page that never rests, but one whose
+  // data is being written. If no answer comes at all, the next ones are not waited for like that.
+  const WRITING = 2000;
+  let silent = false;
   const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
   // The next frame, however long it takes. When it came, says when it was asked for: whatever the
   // page had waiting by then has run. Where one does not come, the next ones are not waited for
@@ -1350,6 +1357,7 @@
       return true;
     };
     let lost = 0;
+    let writing = 0;
     const within = async (ms, wait) => {
       const from = performance.now();
       const r = await wait;
@@ -1365,8 +1373,8 @@
       const took = performance.now() - from;
       recent.push(took);
       recent.shift();
-      if (changed()) return;
-      still += Math.min(STEP, took);
+      if (!changed()) still += Math.min(STEP, took);
+      if (took > Math.max(WORK, 3 * usual)) still = -Math.min(SLOW / 2, 2 * took);
     };
     // Whoever keeps the databases answers in turn. While one is being made, the answer has to wait,
     // and still does not tell of it. So there is none only after two quick answers in a row. Where
@@ -1375,8 +1383,11 @@
     const ask = async () => {
       const had = stores;
       const from = performance.now();
-      await Promise.race([findStores(), pause(limit)]);
+      const none = pause(limit).then(() => 'none');
+      const answer = await Promise.race([findStores(), none]);
       const took = performance.now() - from;
+      if (took > QUICK && !silent) writing = Math.min(WRITING, writing + took);
+      silent = answer === 'none';
       if (stores && !had) still = 0;
       if (stores && took > QUICK) still = Math.min(still, STILL - Math.min(SLOW / 2, 2 * took));
       if (took > (stores ? QUICK : FRAME) || stores && !had) steps = 0;
@@ -1399,7 +1410,7 @@
     for (;;) {
       changed();
       if (!toRun() && (drawn >= lastMutation || undrawn) && still >= STILL && steps >= MORE && await quiet()) return true;
-      if (performance.now() - start - lost > limit) return false;
+      if (performance.now() - start - lost - writing > limit) return false;
       // What a frame has changed may go on with the next one.
       if (!toRun() && drawn < lastMutation && !undrawn) drawn = await within(FRAME, nextFrame());
       else await watch();

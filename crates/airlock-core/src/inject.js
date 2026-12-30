@@ -83,7 +83,7 @@
     return globalThis.__airlock;
   };
   // Not between the two halves of one character.
-  const between = (s, i) => ((s.charCodeAt(i) & 0xfc00) === 0xdc00 ? i - 1 : i);
+  const between = (s, i) => (i > 0 && (s.charCodeAt(i) & 0xfc00) === 0xdc00 ? i - 1 : i);
   const following = (s, at) => (spare && at < s.length ? `\ufdd0${s.slice(at, between(s, at + spare + 1))}\ufdd1` : '');
   const clip = (s, n) => {
     if (s.length <= n) return s;
@@ -109,14 +109,18 @@
   const labelText = (el, without) => {
     let out = '';
     let full = false;
+    const enough = most + spare + 1;
+    let check = enough;
     const visit = (n) => {
       if (full) return;
       // Never within a word, which could be half a secret. Secrets of several words need all of
       // `spare` behind the place where the label is cut, not counting what `clean` takes out.
-      if (out.length > most + spare + 1 && /\s/.test(out.at(-1))) {
+      if (out.length > check && /\s/.test(out.at(-1))) {
         out = bare(out);
-        full = out.length > most + spare + 1;
+        full = out.length > enough;
         if (full) return;
+        // Not again for each of many empty elements.
+        check = Math.max(enough, out.length + enough / 4);
       }
       if (n.nodeType === 3) { out += n.data; return; }
       if (n.nodeType !== 1 || SKIP.has(n.tagName) || without && n.matches(without)) return;
@@ -216,7 +220,9 @@
       const path = (u.origin === location.origin ? '' : u.host) + u.pathname.replace(/[[\]\s]/g, encodeURIComponent);
       const rest = u.search + u.hash;
       if (path.length + (rest ? 1 : 0) > 90) return clip(path + rest, 90);
-      const p = path + (u.search ? following(rest, 0) + '?\u2026' : '');
+      // A secret can reach from the query into the hash, and the end of one is not recognized.
+      if (u.search && spare) return `${path}${following(rest, 0)}?\u2026`;
+      const p = path + (u.search ? '?\u2026' : '');
       // What is left out here is cut off like anything else: secrets can have such characters.
       const end = u.hash.search(/[=&?[\]\s]/);
       const room = Math.max(1, Math.min(24, 90 - path.length - (u.search ? 2 : 0)));

@@ -1258,7 +1258,7 @@ fn no_text_is_cut_through_a_secret() {
 #[test]
 fn nothing_beside_a_cut_shows_a_part_of_a_secret() {
     use airlock_core::vault::Login;
-    const PASSWORD: &str = "correct horse=battery?staple&co";
+    const PASSWORD: &str = "correct horse=battery?staple#count";
     run(async {
         let places = [
             // Not shown, but right behind what is.
@@ -1274,7 +1274,7 @@ fn nothing_beside_a_cut_shows_a_part_of_a_secret() {
                 "label",
                 format!(
                     "<label>{}<b>correct</b>{}<input></label>",
-                    " ".repeat(435),
+                    " ".repeat(438),
                     &PASSWORD[7..]
                 ),
             ),
@@ -1289,6 +1289,20 @@ fn nothing_beside_a_cut_shows_a_part_of_a_secret() {
                     const add = (t) => p.append(document.createTextNode(t));
                     for (let i = 0; i < 59900; i++) add('');
                     for (let i = 0; i < 9; i++) for (const c of '{PASSWORD}, ') add(c);
+                    </script>"
+                ),
+            ),
+            // The same with little text in the line, which begins with half a character.
+            (
+                "lines",
+                format!(
+                    "<p id=p>Before it </p><script>
+                    const add = (t) => p.append(document.createTextNode(t));
+                    for (let i = 0; i < 59900; i++) add('');
+                    for (let i = 0; i < 9; i++) {{
+                        p.append(document.createElement('br'));
+                        for (const c of ['\\udc00', ...'{PASSWORD}']) add(c);
+                    }}
                     </script>"
                 ),
             ),
@@ -1319,12 +1333,13 @@ fn nothing_beside_a_cut_shows_a_part_of_a_secret() {
                 "label" => "(hidden)",
                 "hash" => "#k/(hidden)",
                 "query" => "/k/(hidden)?…",
+                "lines" => "Before it",
                 _ => "Before it (hidden), (hidden)",
             };
             if !t.contains(there) {
                 found.push(format!("{place}: no {there}"));
             }
-            for part in ["corre", "horse", "batte", "stapl"] {
+            for part in ["corre", "horse", "batte", "stapl", "count"] {
                 if t.contains(part) {
                     found.push(format!("{place}: shows {part}"));
                 }
@@ -1336,6 +1351,25 @@ fn nothing_beside_a_cut_shows_a_part_of_a_secret() {
                 }
             }
             a.close().await;
+        }
+
+        // An agent that has typed it sees it, but it is not kept.
+        let open = json!({ "account": "beside", "url": s.url("app", "/behind") });
+        let mut a = Agent::open_with(open).await;
+        a.page().await;
+        let field = a.find("\"Field\"");
+        let step = json!([{ "action": "type", "ref": field, "text": PASSWORD }]);
+        if !a.act(step).await.contains(PASSWORD) {
+            found.push("typed: hidden from the agent".into());
+        }
+        let id = a.session.clone();
+        a.close().await;
+        let past = engine.history().await.unwrap().sessions;
+        let past = past.iter().find(|p| p.about.session == id).unwrap();
+        let entries = engine.past_session(&past.name).await.unwrap().entries;
+        let kept: Vec<_> = entries.into_iter().map(|e| e.unwrap()).collect();
+        if serde_json::to_string(&kept).unwrap().contains("corr") {
+            found.push("typed: kept".into());
         }
         assert!(found.is_empty(), "{}", found.join("\n"));
     });

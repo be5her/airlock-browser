@@ -168,7 +168,11 @@ impl Cdp {
                         buf.pop();
                     }
                     let Some(shared) = weak.upgrade() else { break };
-                    let msg: Incoming = match serde_json::from_slice(&buf) {
+                    let mut msg = serde_json::from_slice::<Incoming>(&buf);
+                    if msg.is_err() && mend_text(&mut buf) {
+                        msg = serde_json::from_slice(&buf);
+                    }
+                    let msg = match msg {
                         Ok(m) => m,
                         Err(e) => {
                             tracing::warn!("undecodable CDP message: {e}");
@@ -337,5 +341,56 @@ impl Drop for Call {
     fn drop(&mut self) {
         // A dropped call must not leak its slot if the reply never comes.
         self.shared.pending.lock().remove(&self.id);
+    }
+}
+
+/// Texts of pages can have half of a character in them, such as an emoji that was cut in two.
+/// JSON cannot, so its place is taken by the sign for an unknown one. Returns whether there was
+/// any.
+fn mend_text(json: &mut [u8]) -> bool {
+    let unit = |json: &[u8], at: usize| {
+        let hex = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let mut found = false;
+    let mut i = 0;
+    while i < json.len() {
+        if json[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        match unit(json, i) {
+            Some(0xd800..=0xdbff) if matches!(unit(json, i + 6), Some(0xdc00..=0xdfff)) => i += 12,
+            Some(0xd800..=0xdfff) => {
+                json[i + 2..i + 6].copy_from_slice(b"fffd");
+                found = true;
+                i += 6;
+            }
+            Some(_) => i += 6,
+            None => i += 2,
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_a_character_does_not_lose_a_message() {
+        for (json, want) in [
+            (r#""a\ud83d\ude00b""#, "a\u{1f600}b"),
+            (r#""a\ud83db""#, "a\u{fffd}b"),
+            (r#""\ude00\ud83d""#, "\u{fffd}\u{fffd}"),
+            (r#""\ud83d\ud83d\uDE00""#, "\u{fffd}\u{1f600}"),
+            (r#""\\ud83d \n\u00e9""#, "\\ud83d \n\u{e9}"),
+            (r#""\ud83d""#, "\u{fffd}"),
+        ] {
+            let mut json = json.as_bytes().to_vec();
+            let broken = serde_json::from_slice::<String>(&json).is_err();
+            assert_eq!(mend_text(&mut json), broken, "{want}");
+            assert_eq!(serde_json::from_slice::<String>(&json).unwrap(), want);
+        }
     }
 }

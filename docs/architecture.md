@@ -61,7 +61,7 @@ clicks that. Each of these clicks is judged by itself: what the user allows for 
 opening the list or the first of several values, does not cover the next. Names have to
 match as a whole, apart from case. If several things have the name, nothing is chosen: the
 answer lists them, and `nth` says which one is meant. So a list is read to its end, also
-one that loads or draws its options only when scrolled, for up to ten seconds; if that is
+one that loads or draws its options only when scrolled, for up to 20 seconds; if that is
 not enough, the agent is told so. Its end is believed only when no request is open and
 nothing has come for 300 ms after a move, which is why a list that was read whole is
 remembered for as long as the document lives. A list counts as that of a control when the

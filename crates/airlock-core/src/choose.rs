@@ -17,8 +17,9 @@ use crate::timing::timed;
 
 /// How long something may take to appear after the page has settled.
 const LATE: Duration = Duration::from_secs(2);
-/// How long a list is looked through that shows or loads only a part at a time.
-const LOOK: Duration = Duration::from_secs(10);
+/// How long a list is looked through that shows or loads only a part at a time. A slow computer
+/// takes about 15 s for 300 options of which it draws eight.
+const LOOK: Duration = Duration::from_secs(20);
 /// How long a disabled option at the end of a list may be a sign that more is coming.
 const TAIL: Duration = Duration::from_millis(600);
 /// How long after a move a page may wait before it asks for more.

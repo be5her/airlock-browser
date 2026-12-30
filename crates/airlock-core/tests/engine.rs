@@ -938,8 +938,8 @@ async fn shared() -> (Site, Agent, Agent) {
             r#"<h1>Page {p}</h1><p id=k>keys 0</p><p id=c>-</p><input aria-label=Field>
             <button onclick="c.textContent = 'clicked'">Go</button>
             <button onclick="window.open('/popup')">Open</button>
-            <button onclick="setTimeout(() => window.open('/late'), 1500)">Later</button>
-            <button onclick="setTimeout(() => c.textContent = 'said ' + confirm('Sure?'), 1500)">Ask</button>
+            <button onclick="setTimeout(() => window.open('/late'), 4000)">Later</button>
+            <button onclick="setTimeout(() => c.textContent = 'said ' + confirm('Sure?'), 4000)">Ask</button>
             <script>let n = 0; onkeydown = () => k.textContent = 'keys ' + ++n; fetch('/data')</script>"#
         )),
     })
@@ -1042,7 +1042,7 @@ fn a_call_that_names_a_tab_never_goes_on_in_another() {
             json!([{ "action": "click", "name": "Ask" }, { "action": "click", "name": "Later" }]);
         b.act_in("t2", ask).await;
         let wait = json!([
-            { "action": "wait", "ms": 2500, "dialog": "accept" },
+            { "action": "wait", "ms": 5500, "dialog": "accept" },
             { "action": "press", "key": "x" }
         ]);
         let t = a.act(wait).await;

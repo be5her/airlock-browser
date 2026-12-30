@@ -51,7 +51,9 @@ function Home() {
   const locked = o?.locked ?? false;
   useEffect(() => {
     // What was looked for tells something as well.
-    if (locked) setHistory({ filters: ALL_SESSIONS, open: null });
+    if (!locked) return;
+    setHistory({ filters: ALL_SESSIONS, open: null });
+    setAccounts({ filters: ALL_ACCOUNTS, open: null });
   }, [locked]);
   if (!o)
     return down ? (
@@ -66,8 +68,8 @@ function Home() {
   const go: Go = {
     to: setPage,
     session: (session) => setPage({ session }),
-    past: (p, entry = 0) => {
-      setHistory({ ...history, open: { p, entry } });
+    past: (p, entry) => {
+      setHistory({ ...history, open: { p, entry: entry ?? null } });
       setPage("history");
     },
     history: (filters) => {

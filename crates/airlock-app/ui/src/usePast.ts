@@ -38,6 +38,11 @@ export function usePast(o: Overview | null): Past {
       // More has happened in these since.
       for (const name of unfinished.current) asked.current.delete(name);
       unfinished.current.clear();
+      // What was deleted is not to be known any longer.
+      const there = new Set(h.sessions.map((s) => s.name));
+      queue.current = queue.current.filter((n) => there.has(n));
+      setDigests((old) => new Map([...old].filter(([n]) => there.has(n))));
+      setUnread((old) => new Set([...old].filter((n) => there.has(n))));
       setHistory(h);
       setError(null);
     } catch (e) {
@@ -59,15 +64,20 @@ export function usePast(o: Overview | null): Past {
         // One that cannot be read must not hide the others.
         for (const n of names) await api.digests([n]).then((d) => got.push(...d), () => bad.push(n));
       }
+      // One without an answer was deleted meanwhile, unless it is still listed.
+      const missing = names.filter((n) => !bad.includes(n) && !got.some((d) => d.name === n));
+      const listed = missing.length ? await api.history().catch(() => null) : null;
       if (mine !== turn.current) continue;
-      // Those that are gone meanwhile will not come any more either.
-      bad.push(...names.filter((n) => !bad.includes(n) && !got.some((d) => d.name === n)));
+      if (listed) {
+        bad.push(...missing.filter((n) => listed.sessions.some((s) => s.name === n)));
+        void reload();
+      } else bad.push(...missing);
       for (const d of got) if (d.health.state === "open") unfinished.current.add(d.name);
       setDigests((old) => new Map([...old, ...got.map((d) => [d.name, d] as const)]));
       if (bad.length) setUnread((old) => new Set([...old, ...bad]));
     }
     reading.current = false;
-  }, []);
+  }, [reload]);
 
   const want = useCallback(
     (names: string[]) => {

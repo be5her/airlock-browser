@@ -346,7 +346,8 @@ function Replay({ p, entry, query, digest, back, go }: {
 
 export interface HistoryView {
   filters: HistoryFilters;
-  open: { p: PastSession; entry: number } | null;
+  /** With the entry, if it is a place that was found. */
+  open: { p: PastSession; entry: number | null } | null;
 }
 
 const WHATS: [Exclude<What, "">, string][] = [
@@ -374,7 +375,11 @@ function useSearch(names: string[], query: string) {
   done.current = state;
   const list = names.join();
   useEffect(() => {
-    if (!query) return;
+    if (!query) {
+      // Open sessions go on, so the same words can be in more of them the next time.
+      set((old) => (old.found.size ? { query: "", found: new Map(), error: null } : old));
+      return;
+    }
     let on = true;
     const run = async () => {
       const found = new Map(done.current.query === query ? done.current.found : []);
@@ -462,10 +467,11 @@ function Trust({ past, show }: { past: Past; show: () => void }) {
   const n = (state: Health["state"]) => all.filter((p) => health(p) === state).length;
   const [altered, cut] = [n("altered"), n("cut-short")];
   const left = all.filter((p) => !past.digests.has(p.name) && !past.unread.has(p.name)).length;
-  if (altered + past.unread.size > 0)
+  const bad = altered + all.filter((p) => past.unread.has(p.name)).length;
+  if (bad > 0)
     return (
       <p className="error" role="alert">
-        {count(altered + past.unread.size, "record was", "records were")} changed or damaged after {altered + past.unread.size === 1 ? "it was" : "they were"} written.{" "}
+        {count(bad, "record was", "records were")} changed or damaged after {bad === 1 ? "it was" : "they were"} written.{" "}
         {altered > 0 && <button className="link" onClick={show}>Show what is affected</button>}
       </p>
     );
@@ -535,8 +541,9 @@ function List({ o, past, view, setView, last, result }: Props & {
   const words = searchWords(query);
   const filtered = query !== "" || f.account || f.site || f.when || f.what;
   const accounts = [...new Set([...o.accounts.map((a) => a.alias), ...all.flatMap((p) => p.account ?? [])])].sort((a, b) => a.localeCompare(b));
-  const sites = useMemo(() => allSites(digests.values()), [digests]);
-  const kinds = new Set([...digests.values()].flatMap((d) => d.kinds));
+  const known = useMemo(() => all.flatMap((p) => digests.get(p.name) ?? []), [all, digests]);
+  const sites = useMemo(() => allSites(known), [known]);
+  const kinds = new Set(known.flatMap((d) => d.kinds));
   const byDate = /^\d/.test(f.when);
 
   const check = async () => {
@@ -631,7 +638,7 @@ function List({ o, past, view, setView, last, result }: Props & {
                   unread={unread.has(p.name)}
                   hit={search.found.get(p.name)}
                   words={words}
-                  open={(entry) => setView({ ...view, open: { p, entry: entry ?? 0 } })}
+                  open={(entry) => setView({ ...view, open: { p, entry: entry ?? null } })}
                 />
               ))}
             </ul>
@@ -673,8 +680,8 @@ function Pages(p: Props) {
     <Replay
       key={session.name}
       p={now}
-      entry={entry}
-      query={entry > 0 ? view.filters.query : ""}
+      entry={entry ?? 0}
+      query={entry !== null ? view.filters.query : ""}
       digest={past.digests.get(session.name)}
       back={() => {
         last.current = session.name;

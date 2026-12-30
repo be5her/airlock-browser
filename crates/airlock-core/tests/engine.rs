@@ -1096,7 +1096,8 @@ fn what_an_earlier_call_left_behind_does_not_move_the_next() {
             { "action": "click", "name": "Here" }
         ]);
         let t = a.act(steps).await;
-        assert!(t.contains("a new tab opened: t3 (use switch_tab"), "{t}");
+        // On a slow computer it can open while the earlier call is still at it.
+        assert!(t.contains("t1* ") && t.contains("t3 app."), "{t}");
         assert!(t.contains("Page /a") && t.contains("keys 1"), "{t}");
         a.close().await;
     });

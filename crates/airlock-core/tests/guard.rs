@@ -108,7 +108,7 @@ async fn mail() -> Site {
             const show = async i => o.textContent = (await Promise.all([...i.files].map(async f => f.name + '=' + await f.text()))).join();
             </script><label>Plain <input type=file onchange="show(this)" multiple></label>
             <button onclick="const i = document.createElement('input'); i.type = 'file'; i.onchange = () => show(i); i.click()">Attach</button>
-            <button onclick="const i = document.createElement('input'); i.type = 'file'; i.onchange = () => show(i); setTimeout(() => i.click(), 1500)">Soon</button>
+            <button onclick="const i = document.createElement('input'); i.type = 'file'; i.onchange = () => show(i); setTimeout(() => i.click(), 2500)">Soon</button>
             <button>Nothing</button>"#,
         ),
         "/code" => html(

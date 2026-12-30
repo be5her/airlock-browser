@@ -342,7 +342,7 @@ impl Consent {
     fn covers(&mut self, kind: Kind, tab: u32, acting: bool) -> bool {
         let late = self
             .late
-            .is_some_and(|(k, t, at)| k == kind && t == tab && at.elapsed() < Self::LATE);
+            .is_some_and(|(k, t, at)| k == kind && t == tab && t != 0 && at.elapsed() < Self::LATE);
         if late {
             self.late = None;
         }

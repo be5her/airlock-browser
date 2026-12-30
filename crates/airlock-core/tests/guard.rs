@@ -1723,7 +1723,7 @@ fn a_window_can_ask_in_the_page_that_opened_it() {
 fn a_late_request_of_a_shared_worker_is_asked_about() {
     run(async {
         let s = mail().await;
-        let (u, mut a) = two_beside("late", &s, 6000).await;
+        let (u, mut a) = two_beside("later", &s, 6000).await;
         let later = json!([{ "action": "click", "name": "Shared at last" }]);
         a.act_in("t2", later).await;
         let ask = json!([{ "action": "click", "name": "Ask", "dialog": "accept" }]);

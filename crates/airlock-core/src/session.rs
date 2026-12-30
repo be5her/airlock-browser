@@ -245,9 +245,9 @@ struct Pending {
     since: Instant,
     depth: u8,
     program: bool,
-    /// The document of a frame in another process has arrived there. It is done when that
+    /// The document of this frame has arrived in another process. It is done when that
     /// is parsed.
-    landed: bool,
+    landed: Option<String>,
     /// It is the script of a worker, which has begun to read it.
     worker: bool,
     /// The user was asked about it, so it can belong to an earlier step than this one.
@@ -313,7 +313,7 @@ impl Watch {
             }
         }
         let within = |(k, p): (&RequestKey, &Pending)| {
-            ((p.landed || p.worker) && k.0 == key.0).then_some(p.depth)
+            ((p.landed.is_some() || p.worker) && k.0 == key.0).then_some(p.depth)
         };
         let frame = self.open.iter().find_map(within);
         let depth = match self.last_end {
@@ -329,7 +329,7 @@ impl Watch {
                 since,
                 depth,
                 program,
-                landed: false,
+                landed: None,
                 worker: false,
                 asked: false,
                 fed,
@@ -340,13 +340,13 @@ impl Watch {
 
     /// The document of a frame arrived in the process with session `sid`. The end of its
     /// request is not reported if that is not the one that asked for it.
-    fn landed(&mut self, sid: &Arc<str>, request: &str) {
+    fn landed(&mut self, sid: &Arc<str>, frame: &str, request: &str) {
         let key = self.open.keys().find(|k| k.1 == request && k.0 != *sid);
         if let Some(key) = key.cloned() {
             let p = self.open.remove(&key);
             let p = p.map(|p| Pending {
                 since: Instant::now(),
-                landed: true,
+                landed: Some(frame.to_string()),
                 fed: None,
                 ..p
             });
@@ -354,9 +354,13 @@ impl Watch {
         }
     }
 
-    /// The document of the frames of `sid` is parsed.
-    fn parsed(&mut self, sid: &Arc<str>) {
-        let landed = |(k, p): (&RequestKey, &Pending)| (p.landed && k.0 == *sid).then(|| k.clone());
+    /// The document of a frame of `sid` is parsed. Without a frame, it is the topmost one
+    /// there, and those inside it have been reported.
+    fn parsed(&mut self, sid: &Arc<str>, frame: Option<&str>) {
+        let landed = |(k, p): (&RequestKey, &Pending)| {
+            let it = p.landed.as_deref();
+            (it.is_some() && k.0 == *sid && (frame.is_none() || it == frame)).then(|| k.clone())
+        };
         let done: Vec<_> = self.open.iter().filter_map(landed).collect();
         done.iter().for_each(|k| self.ended(k));
     }
@@ -367,7 +371,7 @@ impl Watch {
             since: Instant::now(),
             depth: 0,
             program: false,
-            landed: false,
+            landed: None,
             worker: false,
             asked: true,
             fed: None,
@@ -384,7 +388,7 @@ impl Watch {
         let page = self
             .open
             .iter()
-            .find(|(k, p)| k.1 == key.1 && p.program && !p.landed);
+            .find(|(k, p)| k.1 == key.1 && p.program && p.landed.is_none());
         let page = page.map(|(k, _)| k.clone());
         if let Some(p) = page.and_then(|k| self.open.remove(&k)) {
             self.open.insert(key.clone(), Pending { worker: true, ..p });
@@ -1399,7 +1403,7 @@ impl Session {
                     tab.frames.clear();
                 }
                 if parent.is_some() || *sid != tab.sid {
-                    tab.watch.landed(sid, str_of(f, "loaderId"));
+                    tab.watch.landed(sid, &id, str_of(f, "loaderId"));
                 }
                 let order = tab.frames.len() as u32;
                 let entry = tab.frames.entry(id).or_insert(Frame {
@@ -1437,11 +1441,13 @@ impl Session {
             "Page.frameStoppedLoading" if p["frameId"] == tab.main_frame.as_str() => {
                 tab.dom_ready = true;
             }
+            // Of a frame that shares its process with the one around it, nothing else is told.
+            "Page.frameStoppedLoading" => tab.watch.parsed(sid, Some(str_of(p, "frameId"))),
             "Page.domContentEventFired" if *sid == tab.sid => {
                 tab.dom_ready = true;
                 tab.watch.since = Instant::now();
             }
-            "Page.domContentEventFired" => tab.watch.parsed(sid),
+            "Page.domContentEventFired" => tab.watch.parsed(sid, None),
             // By then the page's scripts have run.
             "Page.loadEventFired" if *sid == tab.sid => {
                 tab.loaded = true;
@@ -2322,19 +2328,21 @@ impl Session {
                 },
                 () = self.dialog_asks(tab) => continue,
             };
-            match first {
-                Ok(v) if v == true => {}
-                Ok(_) => return Settled { timed_out: false },
+            let rests = match first {
+                Ok(v) => v == true,
                 // The document went away.
                 Err(_) => {
                     let _ = tokio::time::timeout(TICK, changed).await;
                     continue;
                 }
-            }
+            };
             // Requests the page started before answering may still be queued on our side.
+            // One that never rests can have started some as well.
             self.cdp.caught_up().await;
             match self.at_work(tab, frame) {
-                Work::Quiet { before: now, .. } if now == before => {
+                Work::Quiet { before: now, .. }
+                    if now == before || !rests && now.navigations == before.navigations =>
+                {
                     return Settled { timed_out: false };
                 }
                 _ => continue,

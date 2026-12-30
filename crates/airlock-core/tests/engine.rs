@@ -325,6 +325,7 @@ fn a_page_is_read_as_people_see_it() {
             <p style="visibility:hidden">HID2<b style="visibility:visible">visible again</b></p>
             <p style="text-indent:-999px">HID3</p><p style="font-size:0">HID4</p>
             <p style="opacity:.01"><b>HID5</b></p><p style="transform:scale(0)">HID6</p>
+            <img style="transform:scale(0)" alt="HID6"><svg width=0 height=0><title>HID6</title></svg>
             <p class=x style="clip:rect(0,0,0,0);width:1px;height:1px">HID7</p>
             <p class=x style="left:-999px">HID8</p><span class=x style="left:-999px">HID9</span>
             <p style="width:1px;height:1px;overflow:hidden">HID10</p><p style="clip-path:inset(100%)">HID11</p>

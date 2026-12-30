@@ -67,6 +67,32 @@ const STORE: &str = "let db;
         };
         put();
     }";
+/// The database is not there before the click.
+const FIRST_STORE: &str = "const go = () => {
+        out.textContent = 'saving';
+        const open = indexedDB.open('later', 1);
+        open.onupgradeneeded = () => open.result.createObjectStore('notes');
+        open.onsuccess = () => {
+            const db = open.result;
+            let left = 5;
+            const put = () => {
+                const t = db.transaction('notes', 'readwrite');
+                t.objectStore('notes').put(left, 'left');
+                t.oncomplete = () => --left ? put() : say('saved');
+            };
+            put();
+        };
+    }";
+/// Something turns while a slow answer is awaited.
+const SPINNER: &str = "const go = () => {
+    out.textContent = 'loading';
+    const turns = setInterval(() => out.dataset.turn = Math.random(), 20);
+    later(25, async () => {
+        await (await fetch('/slow?' + Math.random())).text();
+        clearInterval(turns);
+        say('a slow answer');
+    });
+}";
 const DIGEST: &str = "const go = async () => {
     out.textContent = 'hashing';
     let d = new Uint8Array(1e6);
@@ -104,6 +130,9 @@ async fn late_pages() -> Site {
         )
         .delay(40),
         "/store" => page(STORE),
+        "/first-store" => page(FIRST_STORE),
+        "/spinner" => page(SPINNER),
+        "/slow" => typed("text/plain", "ok").delay(900),
         "/digest" => page(DIGEST),
         "/frames" => page(FRAMES),
         "/script" => page(SCRIPT),
@@ -132,6 +161,7 @@ fn requests_and_what_they_lead_to_are_waited_for() {
         tokio::join!(
             go(&s, "/fetches", "three answers"),
             go(&s, "/script", "a script"),
+            go(&s, "/spinner", "a slow answer"),
         );
     });
 }
@@ -144,6 +174,7 @@ fn work_outside_of_the_page_is_waited_for() {
             go(&s, "/worker", "a worker"),
             go(&s, "/computing", "a computing worker"),
             go(&s, "/store", "saved"),
+            go(&s, "/first-store", "saved"),
             go(&s, "/digest", "a digest"),
         );
     });

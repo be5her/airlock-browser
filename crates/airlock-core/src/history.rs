@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::account::blocking;
 use crate::action::{DialogChoice, ObserveMode, ObserveOptions, Step, tab_id};
@@ -31,6 +32,9 @@ use crate::tools::ToolOutput;
 const MAX_TEXT: usize = 20_000;
 /// What may wait for a slow disk, in bytes. Beyond that the record ends.
 const MAX_WAITING: usize = 64 << 20;
+/// What stays in memory of one text that the agent saw, and how many entries do.
+const MAX_BRIEF: usize = 300;
+const MAX_RECENT: usize = 20_000;
 /// Elements whose names are remembered. Their refs are never used twice.
 const MAX_ELEMENTS: usize = 50_000;
 
@@ -117,6 +121,27 @@ pub struct Entry {
     pub event: Event,
 }
 
+impl Entry {
+    /// Without pictures and long texts.
+    fn brief(&self) -> Self {
+        let event = match &self.event {
+            Event::Saw { text, failed, .. } => Event::Saw {
+                text: clip(text, MAX_BRIEF),
+                failed: *failed,
+                image: None,
+            },
+            e => {
+                let mut e = e.clone();
+                if let Event::Asked { picture, .. } = &mut e {
+                    *picture = None;
+                }
+                e
+            }
+        };
+        Self { at: self.at, event }
+    }
+}
+
 /// What a session was opened for.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -162,8 +187,9 @@ pub struct Record {
     pub health: Health,
 }
 
-/// The book of a running session.
+/// The book of a running session, and what is in it in short for whoever watches.
 pub(crate) struct Log {
+    recent: watch::Sender<Vec<Entry>>,
     tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     waiting: Arc<AtomicUsize>,
@@ -208,6 +234,17 @@ impl Log {
             tx: Mutex::new(Some(tx)),
             writer: Mutex::new(Some(writer)),
             waiting,
+            ..Self::fleeting()
+        }
+    }
+
+    /// One that is gone with its session.
+    pub fn fleeting() -> Self {
+        Self {
+            recent: watch::Sender::default(),
+            tx: Mutex::default(),
+            writer: Mutex::default(),
+            waiting: Arc::default(),
             elements: Mutex::default(),
         }
     }
@@ -216,8 +253,16 @@ impl Log {
         let at = SystemTime::now().duration_since(UNIX_EPOCH);
         let at = at.map_or(0, |d| d.as_millis() as u64);
         let mut slot = self.tx.lock();
+        let entry = Entry { at, event };
+        self.recent.send_if_modified(|all| {
+            let room = all.len() < MAX_RECENT;
+            if room {
+                all.push(entry.brief());
+            }
+            room
+        });
         if let Some(tx) = &*slot {
-            let mut raw = serde_json::to_vec(&Entry { at, event }).expect("serialisable");
+            let mut raw = serde_json::to_vec(&entry).expect("serialisable");
             let full = self.waiting.fetch_add(raw.len(), Ordering::Relaxed) > MAX_WAITING;
             if full {
                 raw.clear();
@@ -381,6 +426,21 @@ impl Session {
         match serde_json::from_value(v) {
             Ok(event) => log.add(event),
             Err(e) => tracing::error!("something is missing from the history: {e}"),
+        }
+    }
+
+    /// What has happened here so far, from one entry on, without pictures and long texts.
+    pub fn entries(&self, from: usize) -> Vec<Entry> {
+        let all = self.log.get().map(|l| l.recent.borrow());
+        all.and_then(|a| a.get(from..).map(<[_]>::to_vec))
+            .unwrap_or_default()
+    }
+
+    /// Changes whenever there are more of them.
+    pub fn entries_grow(&self) -> watch::Receiver<Vec<Entry>> {
+        match self.log.get() {
+            Some(l) => l.recent.subscribe(),
+            None => watch::channel(Vec::new()).1,
         }
     }
 
@@ -568,17 +628,24 @@ impl Engine {
     /// Starts the record of a session, unless there is to be none.
     pub(crate) async fn start_log(self: &Arc<Self>, s: &Session, about: About) {
         let cfg = self.config();
-        if cfg.history_days == 0 || cfg.interactive {
+        if cfg.interactive {
             return;
         }
-        let vault = match self.vault().await {
-            Ok(v) => v,
-            // Then there is no account in this session either.
-            Err(e) if e.code == Code::VaultLocked => return,
-            Err(e) => {
-                tracing::warn!("no history: {}", e.message);
-                return;
-            }
+        let vault = match cfg.history_days {
+            0 => None,
+            _ => match self.vault().await {
+                Ok(v) => Some(v),
+                // Then there is no account in this session either.
+                Err(e) if e.code == Code::VaultLocked => None,
+                Err(e) => {
+                    tracing::warn!("no history: {}", e.message);
+                    None
+                }
+            },
+        };
+        let Some(vault) = vault else {
+            let _ = s.log.set(Log::fleeting());
+            return;
         };
         let keep = {
             let day = Duration::from_secs(24 * 60 * 60);

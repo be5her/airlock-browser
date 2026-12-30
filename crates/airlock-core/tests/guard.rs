@@ -1891,7 +1891,14 @@ fn what_is_said_is_in_the_record_but_never_a_stored_password() {
             !read.contains("battery") && read.contains("please"),
             "{read}"
         );
+        let mut grow = session.entries_grow();
+        grow.mark_unchanged();
         session.agent_wrote("Done, with correct-horse-battery");
+        assert!(grow.has_changed().unwrap());
+        // Whoever watches sees the same at once.
+        let live = serde_json::to_string(&session.entries(0)).unwrap();
+        assert!(live.contains("said") && live.contains("please"), "{live}");
+        assert!(!live.contains("battery"), "{live}");
         a.close().await;
         let past = engine.history().await.unwrap().sessions;
         let past = past

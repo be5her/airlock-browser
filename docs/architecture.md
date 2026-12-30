@@ -81,10 +81,12 @@ small steps. One that ends late shows that the page or the computer was busy, or
 timers are slow, so it counts only in part and more steps have to follow: on a slow
 computer the wait gets longer by itself. A database that is only being made is not in
 the list of databases yet, but holds up the answer. So the page is not done before two
-quick answers in a row, and slow ones make the wait longer. That is a sign, not proof:
-on an overloaded computer a write that takes longer than the answers did can be missed.
+quick answers in a row, and slow ones make the wait longer. So does a step of more than
+50 ms, since what such work asked for may take as long again. Those are signs, not proof:
+on an overloaded computer a write that takes much longer than they did can be missed.
 A page that never comes to rest, such as one with a ticker, is returned after about a
-second. Frames of other sites are asked too, each in its own process. Workers count as
+second, and up to two later if the browser is so slow to answer about databases that it
+must be writing. Frames of other sites are asked too, each in its own process. Workers count as
 part of the page that started them, shared ones too: what they load is waited for, and
 so is what they compute, since a worker answers only when its thread is free. A click is
 checked at every frame level, so an overlay in a parent page cannot swallow or redirect

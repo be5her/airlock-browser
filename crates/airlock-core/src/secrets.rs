@@ -101,8 +101,9 @@ impl Secrets {
         });
         let shown: Vec<_> = shown.collect();
         spellings.extend(shown);
-        // Some are taken for more than a name, like `../home`.
-        spellings.retain(|s| percent_decode(s) == v);
+        // Some are taken for more than a name, like `../home`. A path has `/` for a `\`.
+        let slashes = |s: &str| s.replace('\\', "/");
+        spellings.retain(|s| slashes(&percent_decode(s)) == slashes(v));
         let others = [
             v,
             &encoded,
@@ -754,6 +755,8 @@ mod tests {
             ("it's <me>^", "/k?it%27s%20%3Cme%3E^"),
             ("it's <me>^", "/k#it's%20%3Cme%3E^"),
             ("[ab] cd", "/k/%5Bab%5D%20cd"),
+            ("it\\s me", "/k/it/s%20me"),
+            ("it\\s?a\\b", "/k/it/s?a\\b"),
         ] {
             let mut s = Secrets::default();
             s.hide(password);

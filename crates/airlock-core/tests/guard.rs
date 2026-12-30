@@ -155,7 +155,7 @@ async fn mail() -> Site {
             </script><button onclick="ask()">Ask</button><button onclick="window.open('/window')">Window</button>
             <button onclick="w.port.postMessage('{0}')">Shared</button>
             <button onclick="setTimeout(() => w.port.postMessage('{0}'), 2000)">Shared later</button>
-            <button onclick="fetch('/api/slow/delete', {{ method: 'POST' }})">Slow</button>
+            <button onclick="fetch('/api/slow/delete', {{ method: 'POST' }})">Delete slowly</button>
             <button onclick="o.textContent = confirm('Really delete it?') ? 'yes' : 'no'">It</button>
             <button onclick="setTimeout(() => window.open('http://' + location.host.replace('app', 'other') + '/away'), 1200)">Away</button>"#,
             r.path.split('?').nth(1).unwrap_or("all")
@@ -1619,6 +1619,12 @@ fn an_answer_is_for_the_tab_of_the_step() {
 async fn two_beside(name: &str, s: &Site, ms: u64) -> (User, Agent) {
     let mut open = account(name, s, Guard::Sensitive).await;
     open["url"] = s.url("app", "/beside?1").into();
+    if name == "shared" {
+        // Its first page leaves for another site.
+        let sites = ["app.localhost", "other.localhost"];
+        sign_in("shared-both", &s.url("app", "/login"), &sites).await;
+        open["account"] = "shared-both".into();
+    }
     let u = User::with_patience(ms);
     let mut a = Agent::open_in(u.tools.clone(), open).await;
     let url = s.url("app", "/beside?2");
@@ -1634,7 +1640,7 @@ fn a_dialog_that_waits_leaves_other_tabs_alone() {
         let (u, mut a) = two_beside("dialogs", &s, 1500).await;
         let click = |name: &str| json!([{ "action": "click", "name": name, "dialog": "accept" }]);
         a.act_in("t2", click("Window")).await;
-        a.try_act_in("t2", click("Ask")).await;
+        a.try_act_in("t2", click("It")).await;
         assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
         // One in another tab is asked about as well.
         tokio::join!(
@@ -1645,8 +1651,10 @@ fn a_dialog_that_waits_leaves_other_tabs_alone() {
         // Also with the same words, and each answer is for one of them.
         a.try_act_in("t1", click("It")).await;
         assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
-        assert_eq!(u.approvals.pending().len(), 2);
-        u.answer("delete it", Answer::Deny).await;
+        let asked = u.approvals.pending();
+        assert_eq!(asked.len(), 2);
+        let newest = asked.iter().map(|p| p.id).max().unwrap();
+        assert!(u.approvals.answer(newest, Answer::Deny));
         // When the tab is closed, its window does not wait for the answer any more.
         let key = json!([{ "action": "press", "key": "x" }]);
         a.try_act_in("t3", key.clone()).await;
@@ -1689,8 +1697,7 @@ fn a_shared_worker_works_for_the_tab_that_uses_it() {
         let key = json!([{ "action": "press", "key": "x" }]);
         a.act_in("t1", key).await;
         // It goes on without that one, which leaves for another page and is then closed.
-        let elsewhere = mail().await;
-        let leave = json!([{ "action": "navigate", "url": elsewhere.url("app", "/shop") }]);
+        let leave = json!([{ "action": "navigate", "url": s.url("other", "/shop") }]);
         for gone in [leave, json!([{ "action": "close_tab" }])] {
             u.answer("/items/2/", Answer::Deny).await;
             a.act_in("t1", gone).await;
@@ -1732,10 +1739,10 @@ fn an_answer_is_not_for_workers_of_other_origins() {
         a.act_in("t2", go).await;
         let later = json!([{ "action": "click", "name": "Shared later" }]);
         a.act_in("t1", later).await;
-        let slow = json!([{ "action": "click", "name": "Slow" }]);
+        let slow = json!([{ "action": "click", "name": "Delete slowly" }]);
         tokio::join!(
             a.act_in("t2", slow),
-            u.answer("/api/slow/", Answer::AllowOnce)
+            u.answer("Delete slowly", Answer::AllowOnce)
         );
         u.answer("/items/1/", Answer::Deny).await;
         assert_eq!(elsewhere.hits("/api/slow/delete").len(), 1);

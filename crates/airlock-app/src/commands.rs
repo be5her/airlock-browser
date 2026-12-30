@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use airlock_core::approvals::{Answer, Pending, Picture};
 use airlock_core::history::{History, Record};
+use airlock_core::recall::{Digest, Found};
 use airlock_core::vault::journal::Health;
 use airlock_core::vault::{Account, Guard, Login, Vault, parse_site};
 use airlock_core::{
@@ -345,6 +346,54 @@ pub async fn past_picture(
 ) -> Answered<Option<String>> {
     let r = app.engine().past_session(&name).await.map_err(say)?;
     Ok(r.picture(entry))
+}
+
+/// What came of these sessions. The window asks for a few at a time, since all of their
+/// records have to be read.
+#[tauri::command]
+pub async fn history_digests(app: State<'_, App>, names: Vec<String>) -> Answered<Vec<Digest>> {
+    app.engine().digests(names).await.map_err(say)
+}
+
+/// Looks through everything in these sessions.
+#[tauri::command]
+pub async fn search_history(
+    app: State<'_, App>,
+    names: Vec<String>,
+    query: String,
+) -> Answered<Vec<Found>> {
+    let engine = app.engine();
+    engine.search_history(names, &query).await.map_err(say)
+}
+
+/// Writes one session as plain text to where the user says, and tells where that was.
+/// The window chooses neither the text nor the place.
+#[tauri::command]
+pub async fn export_session(
+    window: WebviewWindow,
+    app: State<'_, App>,
+    name: String,
+) -> Answered<Option<String>> {
+    let text = app.engine().export_session(&name).await.map_err(say)?;
+    let (tx, rx) = oneshot::channel();
+    let short: String = name.chars().take(8).collect();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Save an unencrypted copy")
+        .set_file_name(format!("airlock-session-{short}.txt"))
+        .add_filter("Text", &["txt"])
+        .save_file(move |file| drop(tx.send(file)));
+    let Some(path) = rx.await.ok().flatten().and_then(|f| f.into_path().ok()) else {
+        return Ok(None);
+    };
+    let to = path.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(to, text))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("The copy could not be saved: {e}"))?;
+    Ok(Some(path.display().to_string()))
 }
 
 #[tauri::command]

@@ -26,12 +26,33 @@ export type Event =
 /** Milliseconds since 1970, and what happened then. */
 export type Entry = { at: number } & Event;
 
+/**
+ * What a user should not miss, most serious first. These have a colour and a name in
+ * the list of moments.
+ */
+const MARKS = [
+  "damaged", "refused", "stopped", "sign-in-failed", "unanswered", "allowed", "helped", "took-over", "signed-in", "failed",
+] as const;
+export type Mark = (typeof MARKS)[number];
+
+export const MARK_NAMES: { [m in Mark]: string } = {
+  damaged: "Changed since it was written",
+  refused: "You refused",
+  stopped: "Airlock stopped something",
+  "sign-in-failed": "The login did not work",
+  unanswered: "You were asked, without an answer",
+  allowed: "You allowed it",
+  helped: "You helped",
+  "took-over": "You took over",
+  "signed-in": "Signed in with the stored login",
+  failed: "Did not work",
+};
+
 /** One thing the agent did, with all that came of it. */
 export interface Moment {
   at: number;
   title: string;
-  /** Something the user should not miss. */
-  mark: "asked" | "stopped" | "damaged" | null;
+  marks: Mark[];
   entries: (Entry | null)[];
   /** Number of its first entry in the record. */
   first: number;
@@ -39,12 +60,42 @@ export interface Moment {
 
 const STARTS = new Set<Event["type"]>(["act", "look", "took-over", "gave-back", "closed"]);
 
+/** Refs such as kqx12 in `[kqx12 button "Save"]` mean nothing to a person. */
+export const nameless = (step: string) => step.replace(/\[[a-z]{1,14}\d+ (.*)\]/s, "$1");
+
+const VERBS: [RegExp, string][] = [
+  [/^navigate /, "Go to "],
+  [/^ask user /, "Ask you: "],
+  [/^sign in$/, "Sign in with the stored login"],
+  [/^wait (?=\d)/, "Wait "],
+  [/^wait (?=")/, "Wait for "],
+  [/^(?=(click|type|select|check|press|hover|scroll|wait|back|forward|reload|switch tab|close tab|upload)\b)/, ""],
+];
+
+/** A step as a person would say it. */
+export function said(step: string): string {
+  const s = nameless(step);
+  const verb = VERBS.find(([r]) => r.test(s));
+  // Agents can send any word for a step, also one that sounds like Airlock.
+  if (!verb) return `Unknown step “${s}”`;
+  const t = s.replace(verb[0], verb[1]);
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+function looked(what: string): string {
+  const names = { page: "Read the page", changes: "Looked at what changed", network: "Read the data the page loaded", screenshot: "Took a picture of the page" };
+  const [, mode = "", rest = ""] = /^(\w+)(.*)$/s.exec(nameless(what)) ?? [];
+  return mode in names ? names[mode as keyof typeof names] + rest.replace(/^ find /, ", looking for ") : `Looked at ${what}`;
+}
+
 function title(e: Entry | null): string {
   switch (e?.type) {
-    case "act":
-      return e.steps.length > 1 ? `${e.steps[0]} and ${e.steps.length - 1} more` : (e.steps[0] ?? "Nothing");
+    case "act": {
+      const [first, ...more] = e.steps;
+      return first ? said(first) + (more.length ? ` and ${more.length} more` : "") : "Nothing";
+    }
     case "look":
-      return `look at ${e.what}`;
+      return looked(e.what);
     case "took-over":
       return "You took over";
     case "gave-back":
@@ -58,6 +109,37 @@ function title(e: Entry | null): string {
   }
 }
 
+function markOf(e: Entry | null): Mark | null {
+  switch (e?.type) {
+    case undefined:
+      return "damaged";
+    case "asked":
+      return "unanswered";
+    case "answered":
+      if (e.outcome === "allowed") return e.kind === "handoff" ? "helped" : "allowed";
+      return e.outcome === "denied" ? "refused" : "unanswered";
+    case "blocked":
+      return "stopped";
+    case "took-over":
+      return "took-over";
+    case "signed-in":
+      return e.error ? "sign-in-failed" : "signed-in";
+    case "saw":
+      return e.failed ? "failed" : null;
+    default:
+      return null;
+  }
+}
+
+function marksOf(entries: (Entry | null)[]): Mark[] {
+  const all = new Set(entries.map(markOf).filter((m) => m !== null));
+  // Asked first, answered later.
+  if (all.has("allowed") || all.has("refused") || all.has("helped")) all.delete("unanswered");
+  // Then it is no news that the step did not work.
+  if (all.has("refused") || all.has("stopped") || all.has("unanswered")) all.delete("failed");
+  return MARKS.filter((m) => all.has(m));
+}
+
 /** Puts the steps of the agent and their consequences together. */
 export function moments(entries: (Entry | null)[]): Moment[] {
   const all: Moment[] = [];
@@ -65,22 +147,67 @@ export function moments(entries: (Entry | null)[]): Moment[] {
   for (const [i, e] of entries.entries()) {
     at = e?.at ?? at;
     let m = all.at(-1);
-    if (!m || !e || STARTS.has(e.type) || m.mark === "damaged") {
-      m = { at, title: title(e), mark: null, entries: [], first: i };
+    if (!m || !e || STARTS.has(e.type) || m.entries.includes(null)) {
+      m = { at, title: title(e), marks: [], entries: [], first: i };
       all.push(m);
     }
     m.entries.push(e);
-    if (!e) m.mark = "damaged";
-    else if (e.type === "blocked" || (e.type === "answered" && e.outcome === "denied")) m.mark = "stopped";
-    else if (e.type === "asked") m.mark ??= "asked";
   }
+  for (const m of all) m.marks = marksOf(m.entries);
   return all;
 }
 
-/** Time since the start, such as 1:05. */
-export function clock(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const two = (n: number) => String(n).padStart(2, "0");
-  const [h, m] = [Math.floor(s / 3600), Math.floor(s / 60) % 60];
-  return h ? `${h}:${two(m)}:${two(s % 60)}` : `${m}:${two(s % 60)}`;
+/** Everything in an entry that can be looked for. */
+function texts(e: Entry | null): string[] {
+  switch (e?.type) {
+    case "act":
+      return e.steps;
+    case "look":
+      return [e.what];
+    case "saw":
+      return [e.text];
+    case "asked":
+      return [e.action, e.host, e.inside ?? "", e.message ?? "", e.page.label, e.page.context, ...e.page.fields.flat(), ...e.files];
+    case "passed":
+    case "blocked":
+      return [e.what, e.why];
+    case "signed-in":
+      return [e.error ?? ""];
+    case "closed":
+      return [e.why];
+    default:
+      return [];
+  }
 }
+
+export type Show = "" | "marked" | "questions" | "trouble";
+
+const SHOW: { [s in Show]: Mark[] | null } = {
+  "": null,
+  marked: [...MARKS],
+  questions: ["allowed", "refused", "unanswered", "helped"],
+  trouble: ["damaged", "refused", "stopped", "sign-in-failed", "failed"],
+};
+
+const says = (m: Moment) => [m.title, ...m.entries.flatMap(texts)].join("\n").toLowerCase();
+
+/** Those of `words` that a moment has in it. */
+export const wordsIn = (m: Moment, words: string[]) => words.filter((w) => says(m).includes(w));
+
+/** Numbers of the moments of one sort that have all `words` in them. */
+export function select(all: Moment[], show: Show, words: string[]): number[] {
+  const marks = SHOW[show];
+  const fits = (m: Moment) => {
+    if (marks && !m.marks.some((x) => marks.includes(x))) return false;
+    return !words.length || wordsIn(m, words).length === words.length;
+  };
+  return all.flatMap((m, i) => (fits(m) ? [i] : []));
+}
+
+/** The next number in `among` after `n`, or before it. */
+export function neighbour(among: number[], n: number, by: 1 | -1): number | undefined {
+  return by > 0 ? among.find((i) => i > n) : among.findLast((i) => i < n);
+}
+
+/** The moment an entry belongs to. */
+export const momentOf = (all: Moment[], entry: number) => Math.max(0, all.findLastIndex((m) => m.first <= entry));

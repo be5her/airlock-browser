@@ -10,7 +10,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use airlock_vault::journal::{Health, Journal, Trouble};
+use airlock_vault::journal::{Health, Journal, Reading, Trouble};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -470,6 +470,25 @@ impl Session {
     }
 }
 
+impl From<Reading> for Record {
+    fn from(r: Reading) -> Self {
+        let entries = r.records.iter().map(|r| {
+            let r = r.as_ref()?;
+            // Something a later version wrote is still something.
+            Some(serde_json::from_slice(r).unwrap_or_else(|_| Entry {
+                at: 0,
+                event: Event::Look {
+                    what: "(written by another version of Airlock)".into(),
+                },
+            }))
+        });
+        Self {
+            entries: entries.collect(),
+            health: r.health,
+        }
+    }
+}
+
 impl Record {
     /// Takes the pictures out, which are most of it. What is left of one is empty.
     pub fn without_pictures(mut self) -> Self {
@@ -526,7 +545,7 @@ impl Engine {
         let _ = s.log.set(Log::start(move || vault.journal(), &about, keep));
     }
 
-    async fn journal(self: &Arc<Self>) -> Result<Option<Arc<Journal>>> {
+    pub(crate) async fn journal(self: &Arc<Self>) -> Result<Option<Arc<Journal>>> {
         let dir = self.config().vault.dir.clone();
         if !blocking(move || Ok(airlock_vault::Vault::exists(&dir))).await? {
             return Ok(None);
@@ -563,21 +582,7 @@ impl Engine {
             Err(airlock_vault::Error::NotFound(_)) => Ok(None),
             r => r.map(Some),
         });
-        let r = r.await?.ok_or_else(missing)?;
-        let entries = r.records.iter().map(|r| {
-            let r = r.as_ref()?;
-            // Something a later version wrote is still something.
-            Some(serde_json::from_slice(r).unwrap_or_else(|_| Entry {
-                at: 0,
-                event: Event::Look {
-                    what: "(written by another version of Airlock)".into(),
-                },
-            }))
-        });
-        Ok(Record {
-            entries: entries.collect(),
-            health: r.health,
-        })
+        Ok(r.await?.ok_or_else(missing)?.into())
     }
 
     /// Checks all records. Returns those that are not as they were written.

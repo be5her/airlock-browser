@@ -70,18 +70,20 @@ been drawn since the last change, since what a frame changes may go on with the 
 one, and frames can be far apart. Those 100 ms are watched every time. A shortcut would
 save half of them, but whatever says sooner that a page has nothing to do, such as an
 idle callback, does not know of databases, workers and other work outside of the page's
-thread, and an answer that comes too early breaks a whole workflow. A wait that ends
-late shows that the page or the computer was busy until then, so the 100 ms begin anew.
-A database that is only being made is not in the list of databases yet, but holds up the
-answer. So the page is not done before two quick answers in a row, and slow ones make
-the wait longer. That is a sign, not proof: on an overloaded computer a write that takes
-longer than the answers did can be missed. A page that never comes to rest, such as one
-with a ticker, is returned after about a second. Frames of other sites are asked too,
-each in its own process. Workers count as part of the page that started them, shared
-ones too: what they load is waited for, and so is what they compute, since a worker
-answers only when its thread is free. A click is checked at every frame level, so an
-overlay in a parent page cannot swallow or redirect it. A page that stops answering is
-reported within seconds, and the next `navigate` replaces its tab.
+thread, and an answer that comes too early breaks a whole workflow. They are watched in
+small steps. One that ends late shows that the page or the computer was busy, or that
+timers are slow, so it counts only in part and more steps have to follow: on a slow
+computer the wait gets longer by itself. A database that is only being made is not in
+the list of databases yet, but holds up the answer. So the page is not done before two
+quick answers in a row, and slow ones make the wait longer. That is a sign, not proof:
+on an overloaded computer a write that takes longer than the answers did can be missed.
+A page that never comes to rest, such as one with a ticker, is returned after about a
+second. Frames of other sites are asked too, each in its own process. Workers count as
+part of the page that started them, shared ones too: what they load is waited for, and
+so is what they compute, since a worker answers only when its thread is free. A click is
+checked at every frame level, so an overlay in a parent page cannot swallow or redirect
+it. A page that stops answering is reported within seconds, and the next `navigate`
+replaces its tab.
 
 Nothing tells beforehand whether the answer to a request will change the text. So requests
 to other sites are waited for like the page's own, up to three seconds after the document

@@ -15,6 +15,10 @@ fn alone<F: Future<Output = ()> + Send + 'static>(f: F) {
     run(f);
 }
 
+/// What waits may take longer. The macOS computers of CI let a timer of 10 ms take 30 to 40, and
+/// pages are watched for longer where that is so.
+const TIMERS_TAKE: f64 = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
+
 /// Clicks "Go" on a page with this script, and checks what the answer has. Returns how many
 /// seconds the fastest step took: the computer may be busy, so one of them says nothing.
 async fn go(s: &Site, path: &str, want: &str) -> f64 {
@@ -335,7 +339,7 @@ fn frames_of_other_sites_are_there_without_a_long_wait() {
             let page = a.page().await;
             assert!(page.contains("words of the frame"), "{page}");
         }
-        assert!(fastest < 0.9, "took {fastest} s");
+        assert!(fastest < 0.9 * TIMERS_TAKE, "took {fastest} s");
         a.close().await;
     });
 }
@@ -428,7 +432,7 @@ fn a_still_page_answers_at_once() {
             took.push(start.elapsed().as_millis());
         }
         took.sort();
-        assert!(took[0] < 200, "{took:?}");
+        assert!((took[0] as f64) < 200.0 * TIMERS_TAKE, "{took:?}");
         a.close().await;
     });
 }

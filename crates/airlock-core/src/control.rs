@@ -234,6 +234,7 @@ impl Session {
             st.resume();
             push_notice(
                 &mut st,
+                0,
                 "the user was in control of this page and has given it back".into(),
                 None,
             );

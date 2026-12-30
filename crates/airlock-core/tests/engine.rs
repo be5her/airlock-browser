@@ -1046,12 +1046,15 @@ fn a_call_that_names_a_tab_never_goes_on_in_another() {
             { "action": "press", "key": "x" }
         ]);
         let t = a.act(wait).await;
-        assert!(
-            t.contains("keys 1") && t.contains("a new tab opened: t4"),
-            "{t}"
-        );
+        assert!(t.contains("keys 1"), "{t}");
+        // It is told to whoever works there, and only to them.
+        let told = |t: &str| t.contains("dialog") || t.contains("opened: t4");
+        assert!(!told(&t), "{t}");
         let t = b.observe(json!({ "tab": "t2" })).await;
         assert!(t.contains("said false"), "{t}");
+        assert!(t.contains("confirm dialog dismissed\n"), "{t}");
+        assert!(t.contains("a new tab opened: t4 (use switch_tab"), "{t}");
+        assert!(!told(&b.observe(json!({ "tab": "t2" })).await));
         let t = b.observe(json!({ "tab": "t4" })).await;
         assert!(t.contains("Page /late") && t.contains("keys 0"), "{t}");
 

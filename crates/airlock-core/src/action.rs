@@ -290,6 +290,9 @@ impl Session {
                 return Err(no_tab(&st, t));
             }
             st.named = named;
+            if let Some(t) = named.and_then(|t| st.tabs.get_mut(&t)) {
+                t.by_name = true;
+            }
             st.calling = true;
             turned = st.turn_to_named();
             let now = std::time::Instant::now();
@@ -354,9 +357,11 @@ impl Session {
                 error = Some(e);
                 break;
             }
-            if self.state.lock().consent.asking.is_some()
-                && let Err(e) = self.answers_in().await
-            {
+            let asking = {
+                let st = self.state.lock();
+                st.consent.asking.is_some_and(|t| st.its(t))
+            };
+            if asking && let Err(e) = self.answers_in().await {
                 error = Some(e);
                 break;
             }
@@ -446,8 +451,8 @@ impl Session {
         // What the user allows meanwhile starts only then, whether they still think now or
         // have just answered.
         let stopped = {
-            let c = &self.state.lock().consent;
-            c.held > 0 || c.answers != answers
+            let st = self.state.lock();
+            st.held().is_some() || st.consent.answers != answers
         };
         if stopped {
             self.answers_in().await?;
@@ -466,14 +471,14 @@ impl Session {
     /// call can.
     pub(crate) async fn answers_in(&self) -> Result<()> {
         loop {
-            let (held, dialog, left, what) = {
-                let c = &self.state.lock().consent;
-                let what = c.waiting.clone();
-                (c.held > 0, c.asking.is_some(), c.patience(), what)
+            let (dialog, left, what) = {
+                let st = self.state.lock();
+                let Some(what) = st.held() else {
+                    return Ok(());
+                };
+                let dialog = st.consent.asking.is_some_and(|t| st.its(t));
+                (dialog, st.consent.patience(), what.to_string())
             };
-            if !held {
-                return Ok(());
-            }
             if left.is_zero() {
                 return Err(if dialog {
                     crate::session::dialog_is_up()
@@ -815,10 +820,13 @@ impl Session {
         error: Option<&Error>,
     ) -> Result<String> {
         let max = max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(200, 200_000);
-        let tab = self.state.lock().in_use();
+        let (tab, named) = {
+            let st = self.state.lock();
+            (st.in_use(), st.named)
+        };
         if tab == 0 {
             let mut out = String::new();
-            for n in self.take_notices() {
+            for n in self.take_notices(tab, named) {
                 let _ = writeln!(out, "notice: {}", n.text);
             }
             if self.is_empty() {
@@ -839,7 +847,7 @@ impl Session {
             head.push('\n');
         }
         let mut body = String::new();
-        self.preamble(&view, &mut head, &mut body);
+        self.preamble(&view, (tab, named), &mut head, &mut body);
         if let Some(d) = error
             .and_then(|e| e.page_detail.as_deref())
             .filter(|d| !d.is_empty())
@@ -868,8 +876,14 @@ impl Session {
 
     /// Everything that precedes page content. What we know goes to `head`; what
     /// the page said goes to `body`.
-    fn preamble(&self, view: &crate::snapshot::PageView, head: &mut String, body: &mut String) {
-        for n in self.take_notices() {
+    fn preamble(
+        &self,
+        view: &crate::snapshot::PageView,
+        (tab, named): (u32, Option<u32>),
+        head: &mut String,
+        body: &mut String,
+    ) {
+        for n in self.take_notices(tab, named) {
             let _ = writeln!(head, "notice: {}", n.text);
             if let Some(p) = n.page {
                 let _ = writeln!(body, "{}", p.told(self));
@@ -896,6 +910,9 @@ impl Session {
         self.agents_turn()?;
         let home = self.state.lock().home();
         let tab = self.usable_tab(named.unwrap_or(home))?;
+        if named.is_some() {
+            self.with_tab(tab, |t| t.by_name = true)?;
+        }
         match o.mode {
             ObserveMode::Network => {
                 self.bodies_ready().await;
@@ -914,7 +931,7 @@ impl Session {
             ObserveMode::Page | ObserveMode::Diff => {
                 let view = self.read_page(tab).await?;
                 let (mut head, mut body) = (self.elsewhere(tab), String::new());
-                self.preamble(&view, &mut head, &mut body);
+                self.preamble(&view, (tab, named), &mut head, &mut body);
                 let diff = (o.mode == ObserveMode::Diff)
                     .then(|| seen.get(&tab).and_then(|old| view.diff_from(old, max)))
                     .flatten();
@@ -1309,9 +1326,15 @@ impl Session {
                     },
                     ..self.question(url.as_str())
                 };
-                let tab = self.state.lock().active;
-                self.consent(tab, kind, q, format!("open {url}"), None)
-                    .await?;
+                let (tab, key) = {
+                    let st = self.state.lock();
+                    let key = match st.named {
+                        Some(_) => format!("open in t{}: {url}", st.active),
+                        None => format!("open {url}"),
+                    };
+                    (st.active, key)
+                };
+                self.consent(tab, kind, q, key, None).await?;
             }
         }
         self.set_visual(s.visual);

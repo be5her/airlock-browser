@@ -819,6 +819,7 @@ fn route(b: &Arc<Browser>, ev: Event) {
                 s.download_started(
                     p["guid"].as_str().unwrap_or_default(),
                     p["suggestedFilename"].as_str().unwrap_or_default(),
+                    frame,
                 );
             }
         }

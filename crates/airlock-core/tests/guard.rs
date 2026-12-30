@@ -114,6 +114,23 @@ async fn mail() -> Site {
         "/code" => html(
             r#"<label>Password <input id=p type=password></label><button onclick="o.textContent = 'length ' + p.value.length">Check</button><p id=o></p>"#,
         ),
+        // Both change something at about the same time.
+        "/mine" => html(
+            r#"<p id=o>-</p><button onclick="new BroadcastChannel('go').postMessage(1); setTimeout(() => fetch('/api/mine', { method: 'POST' }), 150)">Mine</button>"#,
+        ),
+        "/theirs" => html(
+            r#"<p id=o>-</p><script>
+            const theirs = () => fetch('/api/theirs', { method: 'POST' });
+            new BroadcastChannel('go').onmessage = theirs;
+            </script><button onclick="theirs()">Theirs</button>"#,
+        ),
+        // What is done in the window is sent by the page that opened it.
+        "/opener" => html(
+            r#"<p id=o>-</p><script>
+            function send() { fetch('/api/items/9/delete', { method: 'POST' }).then(() => o.textContent = 'gone'); }
+            </script><button onclick="window.open('/window')">Window</button>"#,
+        ),
+        "/window" => html(r#"<button onclick="opener.send()">Delete</button>"#),
         // Deletes something as soon as another page has.
         "/later" => html(
             r#"<p id=o>waiting</p><script>
@@ -1397,6 +1414,64 @@ fn files_go_only_to_the_tab_they_are_for() {
         );
         let t = a.observe(json!({ "tab": "t2" })).await;
         assert!(!t.contains("one.txt"), "{t}");
+        u.end(a).await;
+    });
+}
+
+#[test]
+fn a_change_in_another_tab_is_a_question_of_its_own() {
+    run(async {
+        let s = mail().await;
+        let mut open = account("changes", &s, Guard::EveryChange).await;
+        open["url"] = s.url("app", "/mine").into();
+        let u = User::with_patience(3000);
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        let go = json!([{ "action": "navigate", "url": s.url("app", "/theirs"), "new_tab": true }]);
+        a.act_in("t1", go).await;
+        for (i, theirs) in [Answer::AllowOnce, Answer::Deny].into_iter().enumerate() {
+            let mine = match i {
+                0 => Answer::Deny,
+                _ => Answer::AllowOnce,
+            };
+            let click = json!([{ "action": "click", "name": "Mine" }]);
+            tokio::join!(a.try_act_in("t1", click), async {
+                for _ in 0..2 {
+                    let p = u.asked().await;
+                    let is_mine = p.question.page.label.contains("/api/mine");
+                    let answer = if is_mine { mine } else { theirs };
+                    assert!(u.approvals.answer(p.id, answer));
+                }
+            });
+            assert_eq!(s.hits("/api/mine").len(), i, "{}", a.last);
+            assert_eq!(s.hits("/api/theirs").len(), 1, "{}", a.last);
+            assert!(!a.last.contains("/api/theirs"), "{}", a.last);
+        }
+        // Nor does a call wait for what is asked about another tab.
+        let click = json!([{ "action": "click", "name": "Theirs" }]);
+        a.try_act_in("t2", click).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        let key = json!([{ "action": "press", "key": "x" }]);
+        let start = std::time::Instant::now();
+        a.act_in("t1", key).await;
+        assert!(start.elapsed() < Duration::from_secs(3), "{}", a.last);
+        u.end(a).await;
+    });
+}
+
+#[test]
+fn an_answer_covers_the_page_that_opened_the_window() {
+    run(async {
+        let s = mail().await;
+        let mut open = account("windows", &s, Guard::Sensitive).await;
+        open["url"] = s.url("app", "/opener").into();
+        let u = User::new();
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        let window = json!([{ "action": "click", "name": "Window" }]);
+        a.act(window).await;
+        // Asked once.
+        u.click(&mut a, "\"Delete\"", Answer::AllowOnce).await;
+        assert!(!a.last.contains("FAILED"), "{}", a.last);
+        assert_eq!(s.hits("/api/items/9/delete").len(), 1);
         u.end(a).await;
     });
 }

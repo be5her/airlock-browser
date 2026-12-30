@@ -129,8 +129,8 @@ impl Session {
     /// had given before it.
     async fn click_done(&self, tab: u32, frame: Option<&str>, answers: u64) -> Result<()> {
         let stopped = {
-            let c = &self.state.lock().consent;
-            c.held > 0 || c.answers != answers
+            let st = self.state.lock();
+            st.held().is_some() || st.consent.answers != answers
         };
         if stopped {
             self.answers_in().await.map_err(|e| match e.code {

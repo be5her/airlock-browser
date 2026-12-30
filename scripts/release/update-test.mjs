@@ -114,7 +114,7 @@ assert.ok((await call('tools/list')).result.tools.length > 0);
 // Asks the main window something over the DevTools protocol.
 async function devtools(method, params) {
   const targets = await (await fetch(`http://127.0.0.1:${DEBUG}/json`)).json();
-  const target = targets.find((t) => t.type === 'page' && !t.url.includes('approvals') && t.url.includes('tauri.localhost'));
+  const target = targets.find((t) => t.type === 'page' && !/approvals|notice/.test(t.url) && t.url.includes('tauri.localhost'));
   if (!target) throw new Error(`no main window among ${targets.map((t) => t.url).join(', ')}`);
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   try {
@@ -151,6 +151,16 @@ const click = (text) =>
   until(`a button ${text}`, 60, () =>
     page(`(() => { const b = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled); b?.click(); return !!b; })()`),
   );
+/** The page about updates, also from the welcome that a new user sees. */
+const openUpdates = () =>
+  until('the page about updates', 60, () =>
+    page(`(() => {
+      const find = (text) => [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === text);
+      const next = find("Updates") ?? find("Settings") ?? find("Look around first");
+      next?.click();
+      return next?.textContent.trim() === "Updates";
+    })()`),
+  );
 const shows = (text, seconds = 60) => until(`the text ${text}`, seconds, () => page(`document.body.innerText.includes(${JSON.stringify(text)})`));
 
 const app = join(folder, 'airlock-app.exe');
@@ -159,7 +169,7 @@ const app = join(folder, 'airlock-app.exe');
 await sleep(5000);
 spawn(app, [], { env, detached: true, stdio: 'ignore' }).unref();
 await sleep(3000);
-await click('Settings');
+await openUpdates();
 await shows(`Airlock ${OLD}`);
 await click('Check for updates');
 await shows(`Airlock ${NEW} is available`);
@@ -175,7 +185,7 @@ await picture('asked');
 await click('Restart now');
 
 await until('the new version', 120, () => installed() === NEW);
-await click('Settings');
+await openUpdates();
 await shows(`Airlock ${NEW}`);
 await picture('updated');
 console.log('update-test: updated, and the window is back');

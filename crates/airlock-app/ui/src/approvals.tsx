@@ -1,7 +1,9 @@
 import { StrictMode, useCallback, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, useEvent, useLive } from "./api";
-import { Question } from "./Question";
+import { TitleBar } from "./frame";
+import { Question, Waited } from "./Question";
+import { Btn } from "./ui";
 import "./styles.css";
 
 function Approvals() {
@@ -9,15 +11,35 @@ function Approvals() {
   // Counts how often the window came up. Each time the question starts over, so that
   // its buttons stay off for a moment.
   const [shown, setShown] = useState(1);
+  const [skipped, setSkipped] = useState(0);
   useEvent("hidden", useCallback(() => setShown((n) => -Math.abs(n)), []));
   useEvent("asked", useCallback(() => setShown((n) => Math.abs(n) + 1), []));
-  const q = pending?.[0];
-  if (!q || shown < 0) return <p className="empty">Nothing to answer.</p>;
+  const all = pending ?? [];
+  const at = Math.min(skipped, all.length - 1);
+  const q = all[at];
+  if (!q || shown < 0)
+    return (
+      <div className="app">
+        <TitleBar close="Close" />
+        <p className="empty">Nothing to answer.</p>
+      </div>
+    );
+  const open = () => void api.showSession(q.session);
   return (
-    <main className="approvals">
-      {pending.length > 1 && <p className="count">1 of {pending.length} questions</p>}
-      <Question key={`${q.id} ${shown}`} q={q} onOpen={() => void api.showSession(q.session)} />
-    </main>
+    <div className="app">
+      <TitleBar asks name="Airlock asks" close="Answer later, in the app">
+        <span className="sp" />
+        <span className="light">waiting <Waited q={q} /></span>
+        {all.length > 1 && (
+          <span className="row turn">
+            <Btn kind="sm qt" icon="back" label="Previous question" disabled={at === 0} onClick={() => setSkipped(at - 1)} />
+            <b>{at + 1} of {all.length}</b>
+            <Btn kind="sm qt" icon="fwd" label="Next question" disabled={at === all.length - 1} onClick={() => setSkipped(at + 1)} />
+          </span>
+        )}
+      </TitleBar>
+      <Question key={`${q.id} ${shown}`} q={q} form="window" open={open} />
+    </div>
   );
 }
 

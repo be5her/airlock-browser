@@ -126,6 +126,14 @@ fn window(
         // Nothing the windows show may end up on disk.
         .incognito(true)
         .on_navigation(|u| u.scheme() == "tauri" || u.host_str() == Some("tauri.localhost"));
+    // Airlock draws the title bar itself, because it also shows who has control. On macOS the
+    // buttons of the system stay, on top of it.
+    #[cfg(target_os = "macos")]
+    let b = b
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+    #[cfg(not(target_os = "macos"))]
+    let b = b.decorations(false);
     setup(b).build()
 }
 

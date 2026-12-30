@@ -7,6 +7,6 @@ export default defineConfig({
     // The content security policy allows no inline scripts or embedded files.
     assetsInlineLimit: 0,
     modulePreload: { polyfill: false },
-    rolldownOptions: { input: ["index.html", "approvals.html"] },
+    rolldownOptions: { input: ["index.html", "approvals.html", "notice.html"] },
   },
 });

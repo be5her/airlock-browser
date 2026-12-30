@@ -67,7 +67,14 @@ pub(crate) struct State {
     pub closed: bool,
     pub last_used: Instant,
     pub tabs: BTreeMap<u32, Tab>,
+    /// The tab in use: that of the running call, or what the user looks at.
     pub active: u32,
+    /// The tab that the running call named.
+    pub named: Option<u32>,
+    /// Where calls that name no tab go on, if one that did has left another in use.
+    home: Option<u32>,
+    /// The tab in which the current step began.
+    pub at: u32,
     next_tab: u32,
     /// Document tag (the letters of a ref) to frame id.
     docs: HashMap<Arc<str>, String>,
@@ -106,6 +113,50 @@ impl State {
     /// Whether the session or the person steering it needs to see pictures.
     fn shows_images(&self) -> bool {
         self.visual || self.control.user
+    }
+
+    /// The active tab as far as agents are concerned: where a call goes that names none.
+    pub fn home(&self) -> u32 {
+        let last = || self.tabs.keys().next_back().copied().unwrap_or(0);
+        match self.home {
+            Some(t) if self.tabs.contains_key(&t) => t,
+            Some(_) => last(),
+            None => self.active,
+        }
+    }
+
+    /// Turns to the tab that the running call is about, which leaves that of all others as it
+    /// is. The user's view is not touched while they are steering. Says whether it was done.
+    pub fn turn_to_named(&mut self) -> bool {
+        if self.control.user {
+            return false;
+        }
+        let home = self.home();
+        self.home = self.named.map(|_| home);
+        self.active = match self.named {
+            Some(t) if self.tabs.contains_key(&t) => t,
+            Some(_) => 0,
+            None => home,
+        };
+        true
+    }
+
+    /// The call is over. What it had in use stays in view until the next one.
+    pub fn leave_named(&mut self) {
+        self.named = None;
+        if self.active == 0 {
+            self.active = self.home();
+        }
+    }
+
+    /// Puts the tab in view that the user is asked to do something in.
+    pub fn show_asked(&mut self) {
+        if let Some(t) = self.control.asked.filter(|t| self.tabs.contains_key(t))
+            && t != self.active
+        {
+            self.home = Some(self.home());
+            self.active = t;
+        }
     }
 }
 
@@ -492,6 +543,16 @@ pub(crate) struct Settled {
     pub timed_out: bool,
 }
 
+/// That tab is not there, but others are.
+pub(crate) fn no_tab(st: &State, tab: u32) -> Error {
+    let all: Vec<_> = st.tabs.keys().map(|t| format!("t{t}")).collect();
+    let what = match tab {
+        0 => "the tab of this call is closed".into(),
+        _ => format!("no tab t{tab}"),
+    };
+    Error::new(Code::TabNotFound, what).hint(format!("open tabs: {}", all.join(", ")))
+}
+
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
@@ -566,6 +627,9 @@ impl Session {
                 last_used: Instant::now(),
                 tabs: BTreeMap::new(),
                 active: 0,
+                named: None,
+                home: None,
+                at: 0,
                 next_tab: 0,
                 docs: HashMap::new(),
                 tags: Tags::new(),
@@ -657,22 +721,22 @@ impl Session {
                         endless: HashSet::new(),
                     },
                 );
-                // A popup nobody asked for must not hijack what the agent is doing.
-                if st.acting || st.active == 0 {
+                // A popup nobody asked for must not hijack what the agent is doing, and neither
+                // must one of a tab that somebody else works in.
+                let opener = info["openerId"].as_str();
+                let opener = opener.and_then(|o| st.tabs.iter().find(|(_, t)| t.target_id == o));
+                let own = opener.is_none_or(|(o, _)| *o == st.active || *o == st.at);
+                let what = if st.acting && own || st.active == 0 {
                     st.active = id;
-                    if id > 1 {
-                        push_notice(
-                            &mut st,
-                            format!("a new tab opened: t{id} (now active)"),
-                            None,
-                        );
+                    match st.named {
+                        Some(_) => "this call goes on in it; after that, name it with tab",
+                        None => "now active",
                     }
                 } else {
-                    push_notice(
-                        &mut st,
-                        format!("a new tab opened: t{id} (use switch_tab to see it)"),
-                        None,
-                    );
+                    "use switch_tab to see it, or name it with tab"
+                };
+                if id > 1 {
+                    push_notice(&mut st, format!("a new tab opened: t{id} ({what})"), None);
                 }
                 false
             }
@@ -1316,19 +1380,24 @@ impl Session {
             st.sids.retain(|_, t| *t != tab);
             prune_docs(&mut st);
             if st.active == tab {
-                st.active = st.tabs.keys().next_back().copied().unwrap_or(0);
+                st.active = match st.named {
+                    // Never on to one that the call did not name.
+                    Some(t) if st.tabs.contains_key(&t) => t,
+                    Some(_) => 0,
+                    None if st.home.is_some() => st.home(),
+                    None => st.tabs.keys().next_back().copied().unwrap_or(0),
+                };
             }
             if !st.closed {
-                let active = st.active;
-                push_notice(
-                    &mut st,
-                    if active == 0 {
-                        format!("tab t{tab} closed; no tabs remain")
-                    } else {
-                        format!("tab t{tab} closed; active tab is now t{active}")
-                    },
-                    None,
-                );
+                let home = st.home();
+                let now = if st.tabs.is_empty() {
+                    "; no tabs remain".into()
+                } else if home == 0 {
+                    String::new()
+                } else {
+                    format!("; active tab is now t{home}")
+                };
+                push_notice(&mut st, format!("tab t{tab} closed{now}"), None);
             }
         } else if let Some(t) = st.tabs.get_mut(&tab) {
             t.watch.open.retain(|(s, _), _| &**s != sid);
@@ -1494,7 +1563,9 @@ impl Session {
                 let kind = str_of(p, "type").to_string();
                 let answer = match kind.as_str() {
                     "alert" | "beforeunload" => DialogAnswer::Accept(None),
-                    _ => std::mem::take(&mut st.dialog),
+                    // The step's answer is for what the step brought up.
+                    _ if tab_id == st.at || tab_id == st.active => std::mem::take(&mut st.dialog),
+                    _ => DialogAnswer::Dismiss,
                 };
                 let sensitive = (self.guard().is_some() && kind != "alert")
                     .then(|| guard::dialog(str_of(p, "message")))
@@ -1763,6 +1834,7 @@ impl Session {
         if st.tabs.len() < 2 {
             return String::new();
         }
+        let home = st.home();
         let tabs: Vec<_> = st
             .tabs
             .iter()
@@ -1771,7 +1843,7 @@ impl Session {
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_string))
                     .unwrap_or_else(|| "blank".into());
-                format!("t{id}{} {host}", if *id == st.active { "*" } else { "" })
+                format!("t{id}{} {host}", if *id == home { "*" } else { "" })
             })
             .collect();
         format!("tabs: {}\n", tabs.join(", "))
@@ -1795,6 +1867,12 @@ impl Session {
     }
 
     pub(crate) fn active_tab(&self) -> Result<u32> {
+        let active = self.state.lock().active;
+        self.usable_tab(active)
+    }
+
+    /// Fails unless there is a page in it to work with.
+    pub(crate) fn usable_tab(&self, id: u32) -> Result<u32> {
         let mut st = self.state.lock();
         st.last_used = Instant::now();
         if st.closed {
@@ -1804,8 +1882,8 @@ impl Session {
             return Err(Error::new(Code::BrowserGone, "the browser exited")
                 .hint("open a new session; the browser restarts automatically"));
         }
-        let id = st.active;
         match st.tabs.get(&id) {
+            None if !st.tabs.is_empty() => Err(no_tab(&st, id)),
             None => Err(Error::new(Code::TabNotFound, "the session has no open tab")
                 .hint("use the navigate action to open one")),
             Some(t) if t.crashed => Err(Error::new(Code::PageCrashed, "the page crashed")
@@ -2101,7 +2179,18 @@ impl Session {
                 .get(&tab)
                 .ok_or_else(|| Error::new(Code::TabNotFound, "tab is gone"))?;
             if !t.frames.contains_key(&frame) {
-                return Err(stale());
+                let has = |t: &Tab| {
+                    let f = t.frames.get(&frame).and_then(|f| f.doc.as_ref());
+                    f.is_some_and(|(tag, _)| **tag == *doc)
+                };
+                let Some((other, _)) = st.tabs.iter().find(|(_, t)| has(t)) else {
+                    return Err(stale());
+                };
+                return Err(Error::new(
+                    Code::WrongTab,
+                    format!("{r} is in tab t{other}, and this works in t{tab}"),
+                )
+                .hint(format!("give tab \"t{other}\" beside session")));
             }
             frame
         };
@@ -2563,7 +2652,12 @@ impl Session {
         let target = self.with_tab(tab, |t| t.target_id.clone())?;
         self.state.lock().active = 0;
         self.close_target(tab, &target).await?;
-        self.new_tab().await
+        let new = self.new_tab().await?;
+        let st = &mut *self.state.lock();
+        for t in [&mut st.named, &mut st.home] {
+            *t = t.map(|t| if t == tab { new } else { t });
+        }
+        Ok(new)
     }
 
     pub(crate) async fn close_target(&self, tab: u32, target: &str) -> Result<()> {

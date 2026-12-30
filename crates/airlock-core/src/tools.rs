@@ -24,6 +24,8 @@ act returns what changed, so you rarely need observe after it. Batch steps that 
 seeing the result, such as filling a form. To click something that an earlier step of the batch makes \
 appear, give its name instead of a ref. select also works on dropdowns that are not native ones: one \
 step opens the list, finds the option and clicks it.
+Steps go to the active tab of the session. When several agents share a session, each works in a tab \
+of its own and passes it as tab in every act and observe, or their steps can land in each other's page.
 To work in one of the user's accounts, pick it from list_accounts and pass it to open_session. \
 You never need a password: if an account turns out to be signed out, use the sign_in action, which \
 enters the login the user stored without showing it to you. If there is none, use ask_user. \
@@ -104,6 +106,7 @@ struct OpenArgs {
 #[serde(deny_unknown_fields)]
 struct ActArgs {
     session: String,
+    tab: Option<String>,
     steps: Vec<Step>,
     max_chars: Option<usize>,
 }
@@ -112,6 +115,7 @@ struct ActArgs {
 #[serde(deny_unknown_fields)]
 struct ObserveArgs {
     session: String,
+    tab: Option<String>,
     #[serde(default)]
     mode: crate::action::ObserveMode,
     find: Option<String>,
@@ -207,6 +211,7 @@ impl Toolbox {
                     "type": "object",
                     "properties": {
                         "session": { "type": "string" },
+                        "tab": { "type": "string", "description": "Look at this tab, e.g. t2, instead of the active one. In network mode, only what it fetched." },
                         "mode": { "type": "string", "enum": ["page", "diff", "network", "screenshot"] },
                         "find": { "type": "string", "description": "Only lines containing this text; separate alternatives with |. In network mode, filters by URL." },
                         "ref": { "type": "string", "description": "Show one element in full: whole text, link address, all options" },
@@ -227,6 +232,7 @@ impl Toolbox {
                     "type": "object",
                     "properties": {
                         "session": { "type": "string" },
+                        "tab": { "type": "string", "description": "Do all steps in this tab, e.g. t2, instead of the active one, which stays active for calls without tab. Name it always when several agents share the session." },
                         "steps": {
                             "type": "array",
                             "minItems": 1,
@@ -344,7 +350,7 @@ impl Toolbox {
             ..Default::default()
         }];
         s.heard_steps(&go);
-        s.log_steps(&go);
+        s.log_steps(None, &go);
         let opened = s.act(&go, None).await;
         let r = match opened {
             Ok(r) if r.error.is_none() => r,
@@ -365,6 +371,7 @@ impl Toolbox {
         let o: ObserveArgs = args(input)?;
         let s = self.session(&o.session).await?;
         let options = ObserveOptions {
+            tab: o.tab,
             mode: o.mode,
             find: o.find,
             target: o.target,
@@ -392,11 +399,14 @@ impl Toolbox {
         let a: ActArgs = args(input)?;
         let s = self.session(&a.session).await?;
         s.heard_steps(&a.steps);
-        s.log_steps(&a.steps);
-        let done = s.act(&a.steps, a.max_chars).await.map(|r| ToolOutput {
-            is_error: r.error.is_some(),
-            ..ToolOutput::text(r.text)
-        });
+        s.log_steps(a.tab.as_deref(), &a.steps);
+        let done = s
+            .act_in(a.tab.as_deref(), &a.steps, a.max_chars)
+            .await
+            .map(|r| ToolOutput {
+                is_error: r.error.is_some(),
+                ..ToolOutput::text(r.text)
+            });
         Ok(scrubbed(&s, done).await)
     }
 

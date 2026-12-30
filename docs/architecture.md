@@ -17,6 +17,16 @@ Each session is an in-memory browser context with its own cookie jar, storage an
 egress proxy. Nothing it stores is written to disk except downloads. A small pool of
 contexts is prepared ahead of time, so opening one is instant.
 
+**Several agents in one session.** A session does one call at a time, and its steps go
+to the active tab. Agents that share a session would type into each other's pages that
+way, so `act` and `observe` can name a `tab`. The call then works there, and the active
+tab stays the same for calls that name none. A popup belongs to the call whose step
+opened it, and that call ends rather than going on in a tab it did not name. What a page
+in another tab does meanwhile, such as opening a window or a dialog, is not taken for
+the doing of the step. A ref of another tab is refused with the name of the tab it is
+from. The user sees the tab that was worked in last, or the one in which they were asked
+to do something.
+
 ## Reading a page
 
 `inject.js` runs in an isolated world of every frame. It walks the DOM once and emits

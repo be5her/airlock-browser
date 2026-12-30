@@ -1229,3 +1229,55 @@ fn questions_and_records_are_not_cut_through_a_secret() {
         u.tools.engine().shutdown().await;
     });
 }
+
+/// The user is shown the tab that they are asked about, and agents find theirs again.
+#[test]
+fn the_user_is_taken_to_the_tab_they_are_asked_about() {
+    run(async {
+        let s = site(|r| html(&format!("<h1>Page {}</h1>", r.path))).await;
+        let u = User::with_patience(700);
+        let mut a = Agent::open_in(u.tools.clone(), json!({ "url": s.url("app", "/a") })).await;
+        let session = u.tools.engine().session(&a.session).await.unwrap();
+        for p in ["/b", "/c"] {
+            let go = json!([{ "action": "navigate", "url": s.url("app", p), "new_tab": true }]);
+            a.act_in("t1", go).await;
+        }
+        let shown = || {
+            session
+                .info()
+                .tabs
+                .into_iter()
+                .find(|t| t.active)
+                .unwrap()
+                .id
+        };
+        let ask = json!([{ "action": "ask_user", "text": "Look" }]);
+        a.try_act_in("t2", ask.clone()).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        // The others go on, and the user comes only now.
+        assert!(a.page().await.contains("Page /a"), "{}", a.last);
+        a.act(json!([{ "action": "press", "key": "x" }])).await;
+        assert_eq!(shown(), 1);
+        session.take_control().unwrap();
+        assert_eq!(shown(), 2);
+        // Asking again does not turn the page over while they are at it.
+        let look = UserInput::SwitchTab { tab: 3 };
+        session.user_input(look).await.unwrap();
+        a.try_act_in("t2", ask.clone()).await;
+        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        assert_eq!(shown(), 3);
+        tokio::join!(a.try_act_in("t2", ask), async {
+            let p = u.asked().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            session.give_back();
+            assert!(u.approvals.answer(p.id, Answer::AllowOnce));
+        });
+        assert!(
+            a.last.contains("ok") && a.last.contains("this is t2"),
+            "{}",
+            a.last
+        );
+        assert!(a.page().await.contains("Page /a"), "{}", a.last);
+        u.end(a).await;
+    });
+}

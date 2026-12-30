@@ -36,6 +36,8 @@ pub(crate) struct OpenDialog {
 pub(crate) struct Control {
     /// The user is steering. Agents have to wait.
     pub user: bool,
+    /// The tab in which the user is asked to do something, until they have.
+    pub asked: Option<u32>,
     pub dialog: Option<OpenDialog>,
     /// A file chooser that is open: CDP session and element.
     pub chooser: Option<(Arc<str>, Value)>,
@@ -184,6 +186,9 @@ impl Session {
         self.active_tab()?;
         let (already, visual) = {
             let mut st = self.state.lock();
+            if !st.control.user {
+                st.show_asked();
+            }
             let already = std::mem::replace(&mut st.control.user, true);
             (already, st.visual)
         };
@@ -222,6 +227,7 @@ impl Session {
             }
             st.last_used = std::time::Instant::now();
             st.control.chooser = None;
+            st.control.asked = None;
             push_notice(
                 &mut st,
                 "the user was in control of this page and has given it back".into(),

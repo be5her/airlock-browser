@@ -11,6 +11,8 @@ pub enum Code {
     SessionNotFound,
     SessionLimit,
     TabNotFound,
+    /// The element is in another tab than the one the call works in.
+    WrongTab,
     StaleRef,
     ElementDisabled,
     ElementNotVisible,

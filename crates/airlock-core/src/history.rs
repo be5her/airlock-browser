@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::account::blocking;
-use crate::action::{DialogChoice, ObserveMode, ObserveOptions, Step};
+use crate::action::{DialogChoice, ObserveMode, ObserveOptions, Step, tab_id};
 use crate::approvals::{Outcome, PageSays, Picture, Question};
 use crate::engine::Engine;
 use crate::error::{Code, Error, Result};
@@ -369,9 +369,12 @@ impl Session {
         }
     }
 
-    pub(crate) fn log_steps(&self, steps: &[Step]) {
+    pub(crate) fn log_steps(&self, tab: Option<&str>, steps: &[Step]) {
         if let Some(log) = self.log.get() {
-            let steps = steps.iter().map(|s| log.describe(s, |t| self.scrub_all(t)));
+            let place = in_tab(tab);
+            let steps = steps
+                .iter()
+                .map(|s| log.describe(s, |t| self.scrub_all(t)) + &place);
             let steps = steps.collect();
             self.log(Event::Act { steps });
         }
@@ -393,6 +396,7 @@ impl Session {
         if let Some(n) = o.id {
             what += &format!(" #{n}");
         }
+        what += &in_tab(o.tab.as_deref());
         for (k, v) in [("find", &o.find), ("path", &o.path)] {
             if let Some(v) = v {
                 what += &format!(" {k} {v:?}");
@@ -628,6 +632,12 @@ impl Engine {
             None => Ok(()),
         }
     }
+}
+
+/// Where it was done, if that was said.
+fn in_tab(tab: Option<&str>) -> String {
+    let id = tab.and_then(|t| tab_id(t).ok());
+    id.map_or(String::new(), |id| format!(" (in tab t{id})"))
 }
 
 #[cfg(test)]

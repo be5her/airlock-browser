@@ -18,7 +18,7 @@ use crate::keys::Chord;
 use crate::network::select;
 use crate::redact;
 use crate::secrets::each_text;
-use crate::session::{DialogAnswer, FrameRef, Session};
+use crate::session::{DialogAnswer, FrameRef, Session, no_tab};
 use crate::snapshot::{DEFAULT_MAX_CHARS, clip};
 use crate::timing::timed;
 
@@ -93,6 +93,8 @@ pub enum ObserveMode {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObserveOptions {
+    /// Instead of the active one, which stays the active one.
+    pub tab: Option<String>,
     #[serde(default)]
     pub mode: ObserveMode,
     pub find: Option<String>,
@@ -256,12 +258,39 @@ impl Session {
         steps: &[Step],
         max_chars: Option<usize>,
     ) -> Result<ActOutcome> {
+        self.act_in(None, steps, max_chars).await
+    }
+
+    /// The same in the tab that is named, whichever is the active one. That one stays it, so
+    /// several agents can work in a session without getting in each other's way.
+    pub async fn act_in(
+        self: &Arc<Self>,
+        tab: Option<&str>,
+        steps: &[Step],
+        max_chars: Option<usize>,
+    ) -> Result<ActOutcome> {
         if steps.is_empty() || steps.len() > MAX_STEPS {
             return Err(Error::bad(format!("give between 1 and {MAX_STEPS} steps")));
         }
+        for s in steps {
+            // Or it would happen in another tab than the one that was meant.
+            if s.tab.is_some() && !matches!(s.action.as_str(), "switch_tab" | "close_tab") {
+                return Err(
+                    Error::bad(format!("{} takes no tab; nothing was done", s.action))
+                        .hint("give tab beside session, for all steps of the call"),
+                );
+            }
+        }
+        let named = tab.map(tab_id).transpose()?;
         let mut seen = self.op.lock().await;
+        let mut turned;
         let before = {
             let mut st = self.state.lock();
+            if let Some(t) = named.filter(|t| !st.tabs.contains_key(t)) {
+                return Err(no_tab(&st, t));
+            }
+            st.named = named;
+            turned = st.turn_to_named();
             let now = std::time::Instant::now();
             st.last_used = now;
             st.consent.until = Some(now + self.patience);
@@ -281,6 +310,7 @@ impl Session {
                 st.dialog = DialogAnswer::Dismiss;
                 st.last_used = std::time::Instant::now();
                 st.acting = false;
+                st.leave_named();
                 if st.download_quota > 0 {
                     st.download_quota = 0;
                     drop(st);
@@ -329,6 +359,9 @@ impl Session {
             {
                 error = Some(e);
                 break;
+            }
+            if !turned {
+                turned = self.state.lock().turn_to_named();
             }
             let acts = !matches!(step.action.as_str(), "wait" | "scroll" | "ask_user");
             self.state.lock().consent.begin(acts);
@@ -743,10 +776,23 @@ impl Session {
             ..self.question(&self.with_tab(tab, |t| t.url.clone())?)
         };
         // What happens meanwhile is the user's doing.
-        self.state.lock().acting = false;
+        {
+            let mut st = self.state.lock();
+            st.acting = false;
+            st.control.asked = Some(tab);
+        }
         let done = self.consent(tab, Kind::Handoff, q, format!("handoff {text}"), None);
         let done = done.await;
-        self.state.lock().acting = true;
+        let mut st = self.state.lock();
+        st.acting = true;
+        // They can still come to it later.
+        if !matches!(&done, Err(e) if e.code == Code::AwaitingUser) {
+            st.control.asked = None;
+        }
+        // They may have looked at others meanwhile.
+        if st.turn_to_named() && st.named.is_some() && st.tabs.contains_key(&tab) {
+            st.active = tab;
+        }
         done
     }
 
@@ -763,13 +809,16 @@ impl Session {
             for n in self.take_notices() {
                 let _ = writeln!(out, "notice: {}", n.text);
             }
-            return Ok(out + "no tab is open; use navigate to open one\n");
+            if self.is_empty() {
+                return Ok(out + "no tab is open; use navigate to open one\n");
+            }
+            return Ok(out + &self.tab_line());
         }
         let tab = self.active_tab()?;
         let view = self.read_page(tab).await?;
         let (navs, status) = self.with_tab(tab, |t| (t.navigations, t.status))?;
         let moved = tab != before.0 || before.1.as_ref().is_none_or(|(n, _)| *n != navs);
-        let mut head = String::new();
+        let mut head = self.elsewhere(tab);
         if moved {
             let _ = write!(head, "now on t{tab}");
             if let Some(s) = status {
@@ -819,16 +868,27 @@ impl Session {
         let _ = writeln!(body, "title: {}", view.title);
     }
 
+    /// Says so if this is not about the active tab.
+    fn elsewhere(&self, tab: u32) -> String {
+        match self.state.lock().home() {
+            0 => String::new(),
+            home if home == tab => String::new(),
+            home => format!("this is t{tab}; the active tab is still t{home}\n"),
+        }
+    }
+
     pub async fn observe(self: &Arc<Self>, o: &ObserveOptions) -> Result<Observation> {
+        let named = o.tab.as_deref().map(tab_id).transpose()?;
         let max = o.max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(200, 200_000);
         let mut seen = self.op.lock().await;
         self.agents_turn()?;
-        let tab = self.active_tab()?;
+        let home = self.state.lock().home();
+        let tab = self.usable_tab(named.unwrap_or(home))?;
         match o.mode {
             ObserveMode::Network => {
                 self.bodies_ready().await;
                 self.refresh_secrets().await;
-                self.observe_network(o, max).map(Observation::Text)
+                self.observe_network(o, named, max).map(Observation::Text)
             }
             ObserveMode::Screenshot => Ok(Observation::Image {
                 data: self.capture(tab).await?,
@@ -841,7 +901,7 @@ impl Session {
             }
             ObserveMode::Page | ObserveMode::Diff => {
                 let view = self.read_page(tab).await?;
-                let (mut head, mut body) = (String::new(), String::new());
+                let (mut head, mut body) = (self.elsewhere(tab), String::new());
                 self.preamble(&view, &mut head, &mut body);
                 let diff = (o.mode == ObserveMode::Diff)
                     .then(|| seen.get(&tab).and_then(|old| view.diff_from(old, max)))
@@ -857,7 +917,7 @@ impl Session {
         }
     }
 
-    fn observe_network(&self, o: &ObserveOptions, max: usize) -> Result<String> {
+    fn observe_network(&self, o: &ObserveOptions, tab: Option<u32>, max: usize) -> Result<String> {
         let st = self.state.lock();
         let Some(id) = o.id else {
             let find = o.find.as_deref().unwrap_or_default().to_lowercase();
@@ -865,6 +925,7 @@ impl Session {
                 .net
                 .list()
                 .rev()
+                .filter(|e| tab.is_none_or(|t| t == e.tab))
                 .map(|e| (e, self.scrub(redact::whole_url(&e.url))))
                 .filter(|(_, url)| url.to_lowercase().contains(&find))
                 .map(|(e, url)| {
@@ -950,11 +1011,24 @@ impl Session {
                 "nth counts from 1, and goes with select, or click with name",
             ));
         }
+        {
+            let mut st = self.state.lock();
+            st.at = st.active;
+        }
         // Navigation is how one recovers from a crashed or missing tab.
         if s.action == "navigate" {
             return self.navigate(s).await;
         }
-        let tab = self.active_tab()?;
+        let mut tab = self.active_tab()?;
+        if s.action == "ask_user" {
+            let meant = {
+                let st = self.state.lock();
+                // The user may be steering already, and looking at another.
+                let own = st.named.unwrap_or_else(|| st.home());
+                if st.control.user { own } else { tab }
+            };
+            tab = self.usable_tab(meant)?;
+        }
         self.watch(tab, true);
         // The frame that was acted on is the one whose reaction matters.
         let mut acted: Option<String> = None;
@@ -1128,7 +1202,7 @@ impl Session {
                 let id = parse_tab(s)?;
                 let mut st = self.state.lock();
                 if !st.tabs.contains_key(&id) {
-                    return Err(Error::new(Code::TabNotFound, format!("no tab t{id}")));
+                    return Err(no_tab(&st, id));
                 }
                 st.active = id;
                 return Ok(());
@@ -1732,7 +1806,7 @@ impl Session {
             let _ = write!(s, " goal={:?}", clip(&st.goal, 80));
         }
         for (id, t) in &st.tabs {
-            let mark = if *id == st.active { "*" } else { "" };
+            let mark = if *id == st.home() { "*" } else { "" };
             let _ = write!(s, "\n  t{id}{mark} {}", self.url(&t.url, 200));
         }
         s
@@ -1740,10 +1814,14 @@ impl Session {
 }
 
 fn parse_tab(s: &Step) -> Result<u32> {
-    s.tab
-        .as_deref()
-        .and_then(|t| t.trim().trim_start_matches('t').parse().ok())
-        .ok_or_else(|| Error::bad(format!("{} needs tab, like \"t2\"", s.action)))
+    let needed = || Error::bad(format!("{} needs tab, like \"t2\"", s.action));
+    tab_id(s.tab.as_deref().ok_or_else(needed)?)
+}
+
+pub(crate) fn tab_id(t: &str) -> Result<u32> {
+    let id = t.trim().trim_start_matches('t').parse().ok();
+    id.filter(|id| *id > 0)
+        .ok_or_else(|| Error::bad("tab is not one like \"t2\""))
 }
 
 #[cfg(test)]

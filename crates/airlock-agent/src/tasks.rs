@@ -360,6 +360,19 @@ impl Tasks {
         })
     }
 
+    /// What the agent of a task has written to the user last.
+    pub fn last_report(&self, id: &str) -> Option<String> {
+        self.get(id)?.see(|i| {
+            i.talk.lines.iter().rev().find_map(|l| match l {
+                Line::Seen(e) => match &e.event {
+                    Event::Said { text } => Some(text.clone()),
+                    _ => None,
+                },
+                Line::Own(_) => None,
+            })
+        })
+    }
+
     /// All conversations there are, latest first.
     pub async fn heads(&self) -> Result<Vec<Head>, Problem> {
         let stored = self.vault(Vault::talks).await?;

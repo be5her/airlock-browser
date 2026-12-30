@@ -188,6 +188,12 @@ impl Approvals {
         self.changed.send_modify(|n| *n += 1);
     }
 
+    /// Changes with every question and answer. Unlike [`Self::listen`] it does not promise that
+    /// somebody is there to answer.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
     /// Open questions, oldest first.
     pub fn pending(&self) -> Vec<Pending> {
         let mut st = self.inner.lock();

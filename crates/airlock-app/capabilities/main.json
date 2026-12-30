@@ -44,6 +44,26 @@
     "allow-download-update",
     "allow-install-update",
     "allow-open-release",
-    "allow-set-beta-builds"
+    "allow-set-beta-builds",
+    "allow-tasks",
+    "allow-task-view",
+    "allow-past-tasks",
+    "allow-attach-files",
+    "allow-start-task",
+    "allow-tell-task",
+    "allow-pause-task",
+    "allow-go-on-task",
+    "allow-set-task-model",
+    "allow-end-task",
+    "allow-put-away",
+    "allow-remove-task",
+    "allow-providers",
+    "allow-test-provider",
+    "allow-save-provider",
+    "allow-remove-provider",
+    "allow-choose-models",
+    "allow-open-provider-page",
+    "allow-pause-session",
+    "allow-session-entries"
   ]
 }

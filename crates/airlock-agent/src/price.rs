@@ -103,6 +103,12 @@ pub fn known(id: &str) -> Option<&'static Known> {
     })
 }
 
+/// Dollars for a million tokens that a model reads and writes, if they are known.
+pub fn per_million(wire: Wire, url: &str, model: &str) -> Option<(f64, f64)> {
+    let k = known(model).filter(|_| home(wire) == Some(url))?;
+    Some((k.price[0], k.price[3]))
+}
+
 /// What an answer cost in dollars, if that is known.
 pub fn cost(wire: Wire, url: &str, model: &str, u: Usage) -> Option<f64> {
     // Others may sell the same model for something else.
@@ -139,5 +145,10 @@ mod tests {
         assert_eq!(at(home, "claude-sonnet-5-9"), None);
         assert_eq!(at("https://ai.example", "claude-sonnet-5-6"), None);
         assert_eq!(at(home, "claude-haiku-5-5"), Some(0.75));
+        let list = |url| per_million(Wire::Anthropic, url, "claude-sonnet-5-6");
+        assert_eq!(
+            (list(home), list("https://ai.example")),
+            (Some((2.0, 10.0)), None)
+        );
     }
 }

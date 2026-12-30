@@ -4,18 +4,23 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod commands;
+mod notice;
 mod settings;
+mod tasks;
+mod tray;
 mod updates;
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use airlock_agent::Tasks;
 use airlock_core::approvals::Approvals;
 use airlock_core::vault::Vault;
 use airlock_core::{Engine, EngineConfig, Finish, data_dir, link};
 use parking_lot::Mutex;
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, Manager, RunEvent, UserAttentionType, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
@@ -38,6 +43,15 @@ struct Running {
     host: Option<link::Host>,
 }
 
+/// What the main window should open.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "is", rename_all = "kebab-case")]
+enum Shown {
+    Session { id: String },
+    Task { id: String },
+    Page { name: String },
+}
+
 #[derive(Default)]
 struct Problems {
     settings: Option<String>,
@@ -53,10 +67,15 @@ struct App {
     settings: Mutex<Settings>,
     problems: Mutex<Problems>,
     /// Only a vault with a passphrase can be locked.
-    lock_item: MenuItem<tauri::Wry>,
+    locks: AtomicBool,
+    /// What the user has asked an agent in the app to do.
+    tasks: Arc<Tasks>,
+    /// Files that the user has picked for a task.
+    attached: Mutex<HashSet<PathBuf>>,
+    /// The note in the corner of the screen.
+    note: Mutex<Option<notice::Note>>,
     signing_in: Mutex<Option<SigningIn>>,
-    /// Session the main window should open.
-    shown: Mutex<Option<String>>,
+    shown: Mutex<Option<Shown>>,
     /// Whatever sends pictures to the main window, by the number of its channel.
     watching: Mutex<Option<(u32, AbortHandle)>>,
     updates: updates::Updates,
@@ -88,6 +107,12 @@ static START: Mutex<Start> = Mutex::new(Start {
 
 const MAIN: &str = "main";
 const APPROVALS: &str = "approvals";
+const NOTICE: &str = "notice";
+
+/// Tells the windows to look again.
+fn changed(app: &AppHandle) {
+    let _ = app.emit("changed", ());
+}
 
 fn window(
     app: &AppHandle,
@@ -183,12 +208,25 @@ async fn replace_engine(app: &AppHandle) {
         r.host = None;
         r.engine.clone()
     };
+    // Tasks go on with the new one.
+    state.tasks.hold();
     old.shutdown().await;
     let settings = state.settings.lock().clone();
     let (running, problem) = start(settings, |cfg| old.rebuilt(cfg));
+    state.tasks.use_engine(running.engine.clone());
     *state.running.lock() = running;
     state.problems.lock().link = problem;
     warm_up(app);
+}
+
+/// Forgets the key of the vault. Tasks end before that, since they need it to be saved.
+async fn lock(app: &AppHandle) -> airlock_core::Result<()> {
+    let state = app.state::<App>();
+    state.tasks.end_all("Airlock was locked").await;
+    state.tasks.put_away(None);
+    let done = state.engine().lock_vault().await;
+    changed(app);
+    done
 }
 
 /// Offers to lock the accounts if that is possible.
@@ -196,7 +234,8 @@ async fn update_lock_item(app: &AppHandle) {
     let state = app.state::<App>();
     let dir = state.engine().config().vault.dir.clone();
     let locks = tokio::task::spawn_blocking(move || Vault::is_locked(&dir)).await;
-    let _ = state.lock_item.set_enabled(matches!(locks, Ok(Ok(true))));
+    let locks = matches!(locks, Ok(Ok(true)));
+    state.locks.store(locks, Ordering::Relaxed);
 }
 
 /// Shows or hides a window without taking the keyboard from whatever the user is
@@ -220,7 +259,6 @@ async fn ask(app: AppHandle) {
     let state = app.state::<App>();
     let mut listener = state.approvals.listen();
     let mut newest = 0;
-    let mut told = "Airlock".to_string();
     loop {
         listener.changed.mark_unchanged();
         let open = state.approvals.pending();
@@ -236,23 +274,6 @@ async fn ask(app: AppHandle) {
                 let _ = w.request_user_attention(Some(UserAttentionType::Critical));
             }
             newest = newest.max(last);
-        }
-        let tip = match open.len() {
-            0 => "Airlock".to_string(),
-            1 => "Airlock: 1 question".to_string(),
-            n => format!("Airlock: {n} questions"),
-        };
-        // Only when it changes: it runs on the main thread and waits for the taskbar,
-        // so a busy taskbar would keep the windows from loading.
-        if tip != told
-            && let Some(t) = app.tray_by_id("tray")
-        {
-            let start = Instant::now();
-            let _ = t.set_tooltip(Some(&tip));
-            if start.elapsed() > Duration::from_secs(1) {
-                eprintln!("airlock: the taskbar took {:?} to answer", start.elapsed());
-            }
-            told = tip;
         }
         if state.approvals.take_locked_out() {
             show_main(&app);
@@ -274,57 +295,22 @@ fn quit(app: &AppHandle) {
         // Saves the open accounts.
         let state = app.state::<App>();
         let _last = state.replacing.lock().await;
+        state.tasks.end_all("Airlock was closed").await;
         state.engine().shutdown().await;
         updates::install_on_quit(&app).await;
         app.exit(0);
     });
 }
 
-fn tray(app: &AppHandle, lock: &MenuItem<tauri::Wry>) -> tauri::Result<()> {
-    let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
-    let menu = Menu::with_items(
-        app,
-        &[&item("open", "Open Airlock")?, lock, &item("quit", "Quit")?],
-    )?;
-    let mut tray = TrayIconBuilder::with_id("tray")
-        .tooltip("Airlock")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, e| match e.id().as_ref() {
-            "open" => show_main(app),
-            "lock" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = app.state::<App>().engine().lock_vault().await;
-                    let _ = app.emit("changed", ());
-                });
-            }
-            "quit" => quit(app),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, e| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = e
-            {
-                show_main(tray.app_handle());
-            }
-        });
-    if let Some(i) = app.default_window_icon() {
-        tray = tray.icon(i.clone());
-    }
-    tray.build(app).map(drop)
-}
-
 fn setup(app: &AppHandle, background: bool) -> Result<(), Box<dyn std::error::Error>> {
     let (settings, problem) = Settings::load(&data_dir());
     let first = settings.clone();
     let (running, link) = tauri::async_runtime::block_on(async { start(first, Engine::new) });
-    let lock_item = MenuItem::with_id(app, "lock", "Lock accounts", false, None::<&str>)?;
-    tray(app, &lock_item)?;
+    tray::build(app)?;
     app.manage(App {
+        tasks: Tasks::new(running.engine.clone()),
+        attached: Mutex::default(),
+        note: Mutex::default(),
         approvals: running.engine.config().approvals.clone(),
         running: Mutex::new(running),
         replacing: Default::default(),
@@ -334,7 +320,7 @@ fn setup(app: &AppHandle, background: bool) -> Result<(), Box<dyn std::error::Er
             link,
             browser: None,
         }),
-        lock_item,
+        locks: AtomicBool::new(false),
         signing_in: Mutex::default(),
         shown: Mutex::default(),
         watching: Mutex::default(),
@@ -349,7 +335,19 @@ fn setup(app: &AppHandle, background: bool) -> Result<(), Box<dyn std::error::Er
             .visible(false)
             .focused(false)
     })?;
+    window(app, NOTICE, "notice.html", |b| {
+        b.title("Airlock")
+            .inner_size(380.0, 148.0)
+            .resizable(false)
+            .decorations(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .visible(false)
+            .focused(false)
+    })?;
     tauri::async_runtime::spawn(ask(app.clone()));
+    tauri::async_runtime::spawn(tray::watch(app.clone()));
+    tauri::async_runtime::spawn(tasks::watch(app.clone()));
     let handle = app.clone();
     tauri::async_runtime::spawn(async move { update_lock_item(&handle).await });
     warm_up(app);
@@ -421,6 +419,8 @@ fn main() {
             commands::send_input,
             commands::choose_files,
             commands::close_session,
+            commands::pause_session,
+            commands::session_entries,
             commands::add_account,
             commands::sign_in,
             commands::finish_sign_in,
@@ -448,6 +448,26 @@ fn main() {
             commands::install_update,
             commands::open_release,
             commands::set_beta_builds,
+            tasks::tasks,
+            tasks::task_view,
+            tasks::past_tasks,
+            tasks::attach_files,
+            tasks::start_task,
+            tasks::tell_task,
+            tasks::pause_task,
+            tasks::go_on_task,
+            tasks::set_task_model,
+            tasks::end_task,
+            tasks::put_away,
+            tasks::remove_task,
+            tasks::providers,
+            tasks::test_provider,
+            tasks::save_provider,
+            tasks::remove_provider,
+            tasks::choose_models,
+            tasks::open_provider_page,
+            notice::note,
+            notice::close_note,
         ])
         .build(tauri::generate_context!())
         .expect("the app can start");

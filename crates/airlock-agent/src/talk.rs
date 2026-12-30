@@ -307,12 +307,12 @@ mod tests {
     fn names_are_whole_words_until_the_model_gives_better_ones() {
         let t = Talk::new(
             "a".into(),
-            order("Collect the April statements from the bank and file them all\nand more"),
+            order("Collect the April statements from the bank and file them all today\nand more"),
             "M".into(),
         );
         assert_eq!(
             t.head.name,
-            "Collect the April statements from the bank and file them…"
+            "Collect the April statements from the bank and file them all…"
         );
         assert_eq!(t.head.short, "Collect the April…");
         assert_eq!(first_words("Unbelievablylongword", 8), "Unbelie…");

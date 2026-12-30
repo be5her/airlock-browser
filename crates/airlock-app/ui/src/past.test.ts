@@ -6,11 +6,11 @@ const at = (d: number, h: number, m = 0) => new Date(2026, 11, d, h, m).getTime(
 const now = at(29, 12);
 
 const session = (name: string, start: number, more: Partial<PastSession> = {}): PastSession => ({
-  name, at: start / 1000, open: false, session: name, account: "work", copy: false, goal: "", url: null, ...more,
+  name, at: start / 1000, open: false, session: name, account: "work", copy: false, goal: "", url: null, agent: null, task: null, ...more,
 });
 const digest = (more: Partial<Digest> = {}): Digest => ({
   name: "a", health: { state: "whole" }, until: 0, steps: 1, sites: [], kinds: [], asked: 0, allowed: 0, refused: 0,
-  unanswered: 0, help: 0, stopped: 0, failed: 0, tookOver: 0, login: null, ...more,
+  unanswered: 0, help: 0, stopped: 0, failed: 0, tookOver: 0, course: [], login: null, ...more,
 });
 const fits = (p: PastSession, d: Digest | undefined, f: Partial<HistoryFilters>) => passes(p, d, { ...ALL_SESSIONS, ...f }, now);
 
@@ -34,9 +34,15 @@ test("what is not known yet is neither in nor out", () => {
   expect(fits(p, undefined, { site: "a.test" })).toBe(null);
   expect(fits(p, undefined, { what: "refused", account: "is:other" })).toBe(false);
   expect(fits(p, digest({ refused: 1, sites: ["a.test"] }), { what: "refused", site: "a.test" })).toBe(true);
-  expect(fits(p, digest({ kinds: ["payment"] }), { what: "kind:payment" })).toBe(true);
-  expect(fits(p, digest({ kinds: ["payment"] }), { what: "kind:send" })).toBe(false);
+  expect(fits(p, digest({ kinds: ["payment"] }), { kind: "payment" })).toBe(true);
+  expect(fits(p, digest({ kinds: ["payment"] }), { kind: "send" })).toBe(false);
   expect(fits(p, digest({ health: { state: "altered", why: "" } }), { what: "damaged" })).toBe(true);
+});
+
+test("sessions of the app and of agents from outside can be told apart", () => {
+  const [here, outside] = [session("a", now, { task: "t1" }), session("b", now, { agent: "Claude Code" })];
+  expect([fits(here, undefined, { from: "here" }), fits(outside, undefined, { from: "here" })]).toEqual([true, false]);
+  expect([fits(here, undefined, { from: "outside" }), fits(outside, undefined, { from: "outside" })]).toEqual([false, true]);
 });
 
 test("an account may be called none", () => {
@@ -51,6 +57,7 @@ test("the list is searched at once in what it shows", () => {
   expect(listed(p, undefined, "invoices work shop.test")).toBe(true);
   expect(listed(p, undefined, "invoices play")).toBe(false);
   expect(listed(p, digest({ sites: ["pay.test"] }), "pay.test")).toBe(true);
+  expect(listed(p, undefined, "paper", "Order printer paper")).toBe(true);
 });
 
 test("sessions are grouped by day, sites sorted by use", () => {
@@ -61,5 +68,5 @@ test("sessions are grouped by day, sites sorted by use", () => {
 
 test("facts say who did what, and nothing that did not happen", () => {
   expect(facts(digest())).toEqual([]);
-  expect(facts(digest({ allowed: 2, stopped: 1, failed: 1 })).map((f) => f.text)).toEqual(["you allowed 2", "Airlock stopped 1", "1 step failed"]);
+  expect(facts(digest({ allowed: 2, stopped: 1, failed: 1 })).map((f) => f.text)).toEqual(["Allowed 2", "Airlock stopped 1", "1 step failed"]);
 });

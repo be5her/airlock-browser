@@ -82,29 +82,38 @@ impl Secrets {
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('"', "&quot;");
-        // The way it stands in the path and behind the `#` of an address.
-        let [mut path, mut hash] = [String::new(), String::new()];
+        // The way it stands in an address: as one name of the path, or as a page has put it bare
+        // behind a `/`, `?` or `#`. Each part of an address is written in its own way.
+        let mut spellings: Vec<String> = Vec::new();
         if let Ok(mut u) = url::Url::parse("http://x/") {
             u.set_path(v);
-            u.set_fragment(Some(v));
-            path = u.path()[1..].into();
-            hash = u.fragment().unwrap_or_default().into();
+            spellings.push(u.path()[1..].into());
         }
-        // Some are taken for more than a name, like `../home`.
-        for s in [&mut path, &mut hash] {
-            if percent_decode(s) != v {
-                s.clear();
+        for before in ["http://x/", "http://x/?", "http://x/#"] {
+            if let Ok(u) = url::Url::parse(&format!("{before}{v}")) {
+                spellings.extend(u.as_str().strip_prefix(before).map(str::to_string));
             }
         }
-        for s in [
+        // inject.js also does this to a path, where they would look like a ref.
+        let shown = spellings.iter().map(|s| {
+            let (path, rest) = s.split_at(s.find(['?', '#']).unwrap_or(s.len()));
+            path.replace('[', "%5B").replace(']', "%5D") + rest
+        });
+        let shown: Vec<_> = shown.collect();
+        spellings.extend(shown);
+        // Some are taken for more than a name, like `../home`.
+        spellings.retain(|s| percent_decode(s) == v);
+        let others = [
             v,
-            &path,
-            &hash,
             &encoded,
             &encoded.replace('+', "%20"),
             &quoted[1..quoted.len() - 1],
             &html,
-        ] {
+        ];
+        for s in others
+            .into_iter()
+            .chain(spellings.iter().map(String::as_str))
+        {
             // Shorter ones would blank out half a page.
             if s.len() >= 4 && !self.exact.iter().any(|(e, _)| e == s) {
                 self.exact.push((s.to_string(), number));
@@ -737,6 +746,20 @@ mod tests {
         u.set_path("");
         u.set_fragment(Some("a=p@ss (new) \"wörd\"?"));
         assert_eq!(s.scrub(u.to_string()), format!("http://x.test/#a={HIDDEN}"));
+        // As browsers write it when a page puts it into a link as it is.
+        for (password, link) in [
+            ("correct?it's", "/k/correct?it's"),
+            ("my {pass}?word", "/k/my%20%7Bpass%7D?word"),
+            ("pa^ss#word9", "/k/pa%5Ess#word9"),
+            ("it's <me>^", "/k?it%27s%20%3Cme%3E^"),
+            ("it's <me>^", "/k#it's%20%3Cme%3E^"),
+            ("[ab] cd", "/k/%5Bab%5D%20cd"),
+        ] {
+            let mut s = Secrets::default();
+            s.hide(password);
+            let shown = s.scrub(link.into());
+            assert_eq!(shown, format!("{}{HIDDEN}", &link[..3]), "{password}");
+        }
         s.hide("../home");
         assert_eq!(s.scrub("go home".into()), "go home");
     }

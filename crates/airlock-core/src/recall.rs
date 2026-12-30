@@ -20,6 +20,8 @@ use crate::history::{About, Entry, Event, PastSession, Record};
 
 /// Sites a digest names at most.
 const MAX_SITES: usize = 40;
+/// Marks on its way that a digest has at most.
+const MAX_MARKS: usize = 60;
 /// Places a search shows for one session.
 const MAX_HITS: usize = 3;
 /// Letters of an excerpt before and after what was found.
@@ -53,6 +55,20 @@ pub struct Digest {
     pub took_over: usize,
     /// Whether the account was still signed in the last time that showed.
     pub login: Option<bool>,
+    /// What stands out on its way, and at which step.
+    pub course: Vec<(Mark, usize)>,
+}
+
+/// Something on the way of a session that a user looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mark {
+    /// The user was asked.
+    Asked,
+    /// The user or Airlock did not let it happen.
+    Stopped,
+    /// The user steered.
+    Steered,
 }
 
 /// Where a search found something in a session.
@@ -103,6 +119,7 @@ pub fn digest(name: &str, about: &About, r: &Record) -> Digest {
         failed: 0,
         took_over: 0,
         login: None,
+        course: Vec::new(),
     };
     let mut sites = Vec::new();
     let mut visit = |h: Option<String>| {
@@ -120,6 +137,16 @@ pub fn digest(name: &str, about: &About, r: &Record) -> Digest {
     // Then it is no news that the step did not work.
     let mut explained = false;
     for e in r.entries.iter().flatten() {
+        let mark = match &e.event {
+            Event::Asked { .. } => Some(Mark::Asked),
+            Event::Blocked { .. } => Some(Mark::Stopped),
+            Event::Answered { outcome, .. } if *outcome == Outcome::Denied => Some(Mark::Stopped),
+            Event::TookOver => Some(Mark::Steered),
+            _ => None,
+        };
+        if let Some(m) = mark.filter(|_| d.course.len() < MAX_MARKS) {
+            d.course.push((m, d.steps));
+        }
         match &e.event {
             Event::Act { .. } | Event::Look { .. } => {
                 d.steps += 1;
@@ -607,6 +634,17 @@ mod tests {
         assert_eq!((d.stopped, d.took_over, d.until), (1, 1, 18_000));
         // The page only said so itself.
         assert_eq!(d.login, None);
+        use Mark::{Asked, Steered, Stopped};
+        let course = [
+            (Asked, 1),
+            (Asked, 3),
+            (Stopped, 3),
+            (Asked, 4),
+            (Asked, 4),
+            (Stopped, 4),
+            (Steered, 4),
+        ];
+        assert_eq!(d.course, course);
         assert_eq!(
             d.kinds,
             [Kind::Delete, Kind::Payment, Kind::Send, Kind::Handoff]

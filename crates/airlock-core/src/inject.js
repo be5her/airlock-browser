@@ -1268,22 +1268,14 @@
 
   const quietFor = () => performance.now() - lastMutation;
 
-  // Waits until the page is done, which is when nothing has happened for STILL ms, neither
-  // here nor on the network, where the last request ended `request` ms ago. One need not
-  // watch all that time: an idle callback is told for how long the thread has nothing to do,
-  // up to 50 ms, and that counts timers. As long as `blind` says so, something may be under way
-  // that the thread does not know of, so there one has to watch.
-  // False if it goes on and on.
+  // Waits until the page is done, which is when nothing has happened in it for STILL ms and a frame
+  // has been drawn since the last change. That is watched for the whole time, every time: whatever
+  // says sooner that a page has nothing to do, like an idle callback, does not know of what goes on
+  // outside of its thread. False if it goes on and on.
   //
-  // What has just been done may lead to something SOON ms later without a trace until then,
-  // and things like encryption take a MOMENT outside of the thread.
-  //
-  // Two things are not to be believed. Shortly after a frame, the idle time is only what is left
-  // until the next FRAME, whatever timers there are. And when a wait takes much longer than asked
-  // for, the computer was busy, and the page did not get to do anything either.
-  const STILL = 60;
-  const FREE = 47;
-  const SOON = 30;
+  // When a wait takes much longer than asked for, the page or the computer was busy. Then nothing
+  // can be said about that time, and the watch begins anew.
+  const STILL = 100;
   const MOMENT = 10;
   const FRAME = 17;
   // How much longer it may go on if that is because the computer is slow.
@@ -1297,57 +1289,65 @@
   let undrawn = false;
   const nextFrame = () => new Promise((r) => {
     const asked = performance.now();
-    const late = setTimeout(() => { undrawn = true; r(-1e9); }, undrawn ? 40 : 250);
+    const late = setTimeout(() => { undrawn = true; r(-1e9); }, undrawn ? 40 : SLOW);
     requestAnimationFrame(() => { clearTimeout(late); undrawn = false; r(asked); });
   });
-  const idleTime = (timeout) => new Promise((r) => { requestIdleCallback((d) => r(d.didTimeout ? 0 : d.timeRemaining()), { timeout }); });
-  const rest = async (request, blind, frame, limit) => {
+  const rest = async (frame, limit) => {
     const start = performance.now();
-    let late = -1e9;
+    let busy = start;
     let lost = 0;
     const within = async (ms, wait) => {
       const from = performance.now();
       const r = await wait;
       const now = performance.now();
       const over = now - from - ms - FRAME;
-      if (over > 0) { late = now; lost = Math.min(SLOW, lost + over); }
+      if (over > 0) { busy = now; lost = Math.min(SLOW, lost + over); }
       return r;
     };
+    // In steps. One that ends late tells that the page was at work until now, and what it did may
+    // have been to ask for something. Some pages are always at work, so that does not count for long.
+    const watch = async (ms) => {
+      const end = performance.now() + ms;
+      for (let left = ms; left > 0; left = end - performance.now()) {
+        const step = Math.min(MOMENT, Math.ceil(left));
+        const from = performance.now();
+        await within(step, pause(step));
+        const now = performance.now();
+        if (now - from > step + QUICK && now - start < SLOW) busy = now;
+      }
+    };
     // Whoever keeps the databases answers in turn. While one is being made, the answer has to wait,
-    // and still does not tell of it. So there is none only after two quick answers in a row, the
-    // last of them from after the last change. Where there is one, nothing tells whether the page
-    // waits for it. But if the answers are slow, so is what the page wants, and the wait begins anew.
-    let quick = 0;
+    // and still does not tell of it. So there is none only after two quick answers in a row. Where
+    // there is one, nothing tells whether the page waits for it. But if the answers are slow, so is
+    // what the page wants, and the wait begins anew.
     let slowest = 0;
-    let heard = null;
-    let stir = -1e9;
     const ask = async () => {
-      const [had, from] = [stores, performance.now()];
+      const had = stores;
+      const from = performance.now();
       await Promise.race([findStores(), pause(limit)]);
       const now = performance.now();
       const took = now - from;
-      quick = took > QUICK ? 0 : quick + 1;
       slowest = Math.min(SLOW / 2, Math.max(slowest, took - FRAME));
-      if (stores && (!had || took > QUICK)) stir = now;
-      return took;
+      if (took > (stores ? QUICK : FRAME) || stores && !had) busy = now;
+      return took <= QUICK;
     };
-    const hear = async () => {
-      const change = lastMutation;
-      const had = stores;
-      let took = await ask();
-      for (let i = 0; i < 8 && !stores && quick < 2 && performance.now() - start < limit; i++) took = Math.max(took, await ask());
-      // What the page does with a new one is still to come.
-      heard = took > (stores ? QUICK : FRAME) || stores && !had ? null : change;
+    // An answer is quick, too, when what was before it had just come to its end. The page hears of
+    // that after us, and what it does then takes a moment. So the second one comes later.
+    const quiet = async () => {
+      const [change, before] = [lastMutation, busy];
+      for (let quick = 0, i = 0; i < 6 && quick < 2; i++) {
+        if (quick && stores) await watch(MOMENT);
+        quick = await ask() ? quick + 1 : 0;
+        if (busy !== before || lastMutation !== change) return false;
+        if (quick === 2) return true;
+      }
+      busy = performance.now();
+      return false;
     };
-    const first = ask();
     // Whatever waits for the next frame.
     let drawn = frame ? await within(FRAME, nextFrame()) : 1e9;
-    const early = Math.ceil(start + MOMENT - performance.now());
-    if (early > 0) await within(early, pause(early));
-    await within(0, first);
     for (;;) {
       const now = performance.now();
-      const until = () => Math.max(Math.max(lastMutation, stir) + STILL + (stores ? 2 * slowest : 0), start - request + STILL, start + SOON, late + SOON);
       const enough = now - start - lost > limit;
       if (toRun()) {
         if (enough) return false;
@@ -1360,31 +1360,14 @@
         drawn = await within(FRAME, nextFrame());
         continue;
       }
-      let left = until() - now;
-      if (left <= 0) {
-        if (heard === lastMutation) return true;
+      const left = Math.max(lastMutation, busy) + STILL + (stores ? 2 * slowest : 0) - now;
+      if (left > 0) {
         if (enough) return false;
-        await within(0, hear());
+        await watch(left);
         continue;
       }
+      if (await quiet()) return true;
       if (enough) return false;
-      if (!blind() && !stores) {
-        // Sooner it could not say enough, and asking again gets only what is left of the 50.
-        if (left > FREE) {
-          const ms = Math.ceil(left - FREE);
-          await within(ms, pause(ms));
-          continue;
-        }
-        const heardOf = hear();
-        const free = await within(left + 1, idleTime(left + 1));
-        await within(0, heardOf);
-        if (heard !== lastMutation || stores) continue;
-        left = until() - performance.now();
-        if (free > FRAME && free >= left) return true;
-        // There is something to do then.
-        if (free > FRAME) left = Math.min(left, free + 1);
-      }
-      if (left > 0) await within(left, pause(left));
     }
   };
   const factsOf = (n) => { const el = resolve(n); return el ? { facts: facts(el) } : { err: 'STALE_REF' }; };

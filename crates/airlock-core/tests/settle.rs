@@ -18,8 +18,11 @@ fn alone<F: Future<Output = ()> + Send + 'static>(f: F) {
 /// Clicks "Go" on a page with this script, and checks what the answer has. Returns how many
 /// seconds the fastest step took: the computer may be busy, so one of them says nothing.
 async fn go(s: &Site, path: &str, want: &str) -> f64 {
+    go_on(Agent::open(&s.url("app", path)).await, path, want).await
+}
+
+async fn go_on(mut a: Agent, path: &str, want: &str) -> f64 {
     let mut fastest = f64::MAX;
-    let mut a = Agent::open(&s.url("app", path)).await;
     let go = a.find("button \"Go\"");
     for turn in 0..3 {
         let start = Instant::now();
@@ -96,11 +99,12 @@ const FIRST_STORE: &str = "const go = () => {
             put();
         };
     }";
-/// Making the database takes long, and begins when the page already looked still. Whoever asks for
-/// the names of all databases before that is told of none.
+/// Making the database takes long, and begins as many milliseconds after the click as the address
+/// says, when the page already looked still. Whoever asks for the names of all databases before that
+/// is told of none.
 const LATE_STORE: &str = "const go = () => {
         out.textContent = 'saving';
-        later(30, () => {
+        later(+location.search.slice(1), () => {
             const open = indexedDB.open('later' + n, 1);
             open.onupgradeneeded = () => {
                 const notes = open.result.createObjectStore('notes');
@@ -138,9 +142,23 @@ const FRAMES: &str = "const go = () => {
     f();
 }";
 /// Drawing takes much longer than anything else, as it does on a slow computer. Between two frames
-/// the page has nothing to do.
+/// the page has nothing to do. How much there is to draw for that differs a lot between computers,
+/// so the page adds to it until its frames are far apart, but not further than they are waited for.
 const SLOW_FRAMES: &str = "document.head.insertAdjacentHTML('beforeend', '<style>i { position: fixed; inset: 0; backdrop-filter: blur(40px); pointer-events: none }');
-document.body.insertAdjacentHTML('beforeend', '<i></i>'.repeat(100));
+const frame = () => new Promise(requestAnimationFrame);
+(async () => {
+    let [layers, apart] = [0, 0];
+    while (apart < 70 && layers < 400) {
+        const more = Math.ceil(layers / 3) || 1;
+        document.body.insertAdjacentHTML('beforeend', '<i></i>'.repeat(more));
+        layers += more;
+        for (let i = 0; i < 3; i++) { out.textContent = 'trying ' + i; await frame(); }
+        const from = performance.now();
+        for (let i = 0; i < 3; i++) { out.textContent = 'measuring ' + i; await frame(); }
+        apart = (performance.now() - from) / 3;
+    }
+    out.textContent = `slow enough: ${layers} layers, ${Math.round(apart)} ms`;
+})();
 const go = () => {
     let i = 0;
     const f = () => {
@@ -202,7 +220,11 @@ fn timers_are_waited_for() {
 fn slow_frames_are_waited_for() {
     alone(async {
         let s = late_pages().await;
-        go(&s, "/slow-frames", "six slow frames").await;
+        let mut a = Agent::open(&s.url("app", "/slow-frames")).await;
+        a.act(json!([{ "action": "wait", "text": "slow enough", "ms": 20000 }]))
+            .await;
+        a.page().await;
+        go_on(a, "/slow-frames", "six slow frames").await;
     });
 }
 
@@ -210,7 +232,9 @@ fn slow_frames_are_waited_for() {
 fn a_database_that_is_only_being_made_is_waited_for() {
     alone(async {
         let s = late_pages().await;
-        go(&s, "/late-store", "saved").await;
+        for after in [15, 20, 25, 30, 40] {
+            go(&s, &format!("/late-store?{after}"), "saved").await;
+        }
     });
 }
 

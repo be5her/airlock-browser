@@ -34,8 +34,6 @@ const WATCH: &str = include_str!("watch.js");
 pub(crate) const HELD: Duration = Duration::from_secs(5 * 60);
 const MAIN_WORLD: &str = include_str!("main_world.js");
 const WORLD: &str = "airlock";
-/// How long nothing may happen for a page to be done. The same as in inject.js.
-const STILL: Duration = Duration::from_millis(60);
 pub(crate) const MAX_DOWNLOADS: u32 = 10;
 const MAX_DOWNLOAD_BYTES: u64 = 2 << 30;
 
@@ -254,10 +252,6 @@ pub(crate) struct Tab {
     /// Requests that may have carried a form.
     pub posts: u32,
     watch: Watch,
-    /// The page listens to something that speaks without being asked.
-    listens: bool,
-    /// Its load event has come.
-    loaded: bool,
     /// Workers that never stop computing.
     endless: HashSet<Arc<str>>,
 }
@@ -285,8 +279,6 @@ struct Watch {
     held: bool,
     /// When a watched request last finished, and how deep in the chain it was.
     last_end: Option<(Instant, u8)>,
-    /// When a script last arrived.
-    program: Option<Instant>,
     max_depth: u8,
     open: HashMap<RequestKey, Pending>,
     /// GET addresses already requested. Asking again is polling.
@@ -300,7 +292,6 @@ impl Watch {
             since: Instant::now(),
             held: false,
             last_end: None,
-            program: None,
             max_depth,
             open: HashMap::new(),
             polled: HashSet::new(),
@@ -420,9 +411,6 @@ impl Watch {
         if let Some(p) = self.open.remove(key) {
             let now = Instant::now();
             self.last_end = Some((now, p.depth));
-            if p.program {
-                self.program = Some(now);
-            }
         }
     }
 
@@ -471,9 +459,6 @@ enum Work {
     /// Nothing the browser knows of. The pages of `frames` are to be asked.
     Quiet {
         frames: Vec<String>,
-        /// Whether something may be going on that the thread of the page does not know of,
-        /// for the page to evaluate.
-        blind: &'static str,
         /// Threads that work for the page.
         workers: Vec<Arc<str>>,
         before: Before,
@@ -652,8 +637,6 @@ impl Session {
                         posted: false,
                         posts: 0,
                         watch: Watch::new(3),
-                        listens: false,
-                        loaded: false,
                         endless: HashSet::new(),
                     },
                 );
@@ -1417,8 +1400,6 @@ impl Session {
                     tab.expecting = false;
                     tab.hung = false;
                     tab.watch = Watch::new(5);
-                    tab.listens = false;
-                    tab.loaded = false;
                     tab.endless.clear();
                     tab.frames.clear();
                 }
@@ -1468,11 +1449,6 @@ impl Session {
                 tab.watch.since = Instant::now();
             }
             "Page.domContentEventFired" => tab.watch.parsed(sid, None),
-            // By then the page's scripts have run.
-            "Page.loadEventFired" if *sid == tab.sid => {
-                tab.loaded = true;
-                tab.watch.program = None;
-            }
             "Page.javascriptDialogOpening" if !self.interactive && st.control.user => {
                 st.control.dialog = Some(OpenDialog {
                     kind: str_of(p, "type").to_string(),
@@ -1594,7 +1570,6 @@ impl Session {
                     );
                 }
             }
-            "Network.webSocketCreated" => tab.listens = true,
             "Network.responseReceived" => {
                 let r = &p["response"];
                 let status = r["status"].as_u64().unwrap_or(0) as u16;
@@ -2289,8 +2264,8 @@ impl Session {
     pub(crate) async fn settle(&self, tab: u32, frame: Option<&str>, cap: Duration) -> Settled {
         const TICK: Duration = Duration::from_millis(12);
         /// Tickers and animations never go quiet; don't insist.
-        const RESTLESS: Duration = Duration::from_millis(500);
-        const PATIENCE: Duration = Duration::from_millis(2500);
+        const RESTLESS: Duration = Duration::from_millis(1000);
+        const PATIENCE: Duration = Duration::from_millis(4000);
         let start = Instant::now();
         let mut quiet_since: Option<Instant> = None;
         let mut reasons = Reasons::new();
@@ -2304,7 +2279,7 @@ impl Session {
             }
             let mut changed = std::pin::pin!(self.changed.notified());
             changed.as_mut().enable();
-            let (frames, blind, workers, before) = match self.at_work(tab, frame) {
+            let (frames, workers, before) = match self.at_work(tab, frame) {
                 Work::Gone => return Settled { timed_out: false },
                 Work::Busy(w) => {
                     why = w;
@@ -2315,10 +2290,9 @@ impl Session {
                 }
                 Work::Quiet {
                     frames,
-                    blind,
                     workers,
                     before,
-                } => (frames, blind, workers, before),
+                } => (frames, workers, before),
             };
             // A worker answers when it is not computing. What it found has then been sent.
             let free = join_all(workers.iter().map(|w| self.worker_free(tab, w)));
@@ -2331,18 +2305,15 @@ impl Session {
             if restless.is_zero() {
                 return Settled { timed_out: false };
             }
-            let age = before
-                .last_end
-                .map_or(1e9, |t| t.elapsed().as_secs_f64() * 1e3);
             let ask = |frame: String, top: bool, limit: Duration| async move {
-                let call = format!("rest({age}, () => {blind}, {top}, {})", limit.as_millis());
+                let call = format!("rest({top}, {})", limit.as_millis());
                 self.ask_once(tab, &frame, &call).await
             };
             let mut frames = frames.into_iter();
             let first = frames.next().unwrap_or_default();
             // Other sites' frames run by themselves. They get as much time as it takes to
             // see that they are still.
-            const OTHERS: Duration = Duration::from_millis(70);
+            const OTHERS: Duration = Duration::from_millis(150);
             let others =
                 join_all(frames.map(|f| tokio::time::timeout(OTHERS * 2, ask(f, false, OTHERS))));
             let left = cap.saturating_sub(start.elapsed());
@@ -2421,25 +2392,11 @@ impl Session {
             navigations: t.navigations,
             last_end: t.watch.last_end.map(|(at, _)| at),
         };
-        // Programs are translated outside of the page's thread, workers have their own, and
-        // what comes over a socket nobody announces.
         let worker = |s: &Arc<str>| !t.frames.values().any(|f| f.sid == *s);
         let workers = sids.filter(|(s, on)| **on == tab && worker(s));
         let workers: Vec<_> = workers.map(|(s, _)| s.clone()).collect();
-        let blind = if t.listens || !workers.is_empty() {
-            "true"
-        } else {
-            match t.watch.program {
-                Some(at) if at.elapsed() >= STILL => "false",
-                Some(_) if t.loaded => "true",
-                // The page is loaded only when those have run.
-                Some(_) => "document.readyState !== 'complete'",
-                None => "false",
-            }
-        };
         Work::Quiet {
             frames,
-            blind,
             workers: workers
                 .into_iter()
                 .filter(|w| !t.endless.contains(w))

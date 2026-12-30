@@ -1166,8 +1166,9 @@ fn questions_and_records_are_not_cut_through_a_secret() {
             "api" => typed("text/plain", "ok"),
             _ => {
                 let origin = format!("POST http://{}", r.host).len();
+                let path = "x".repeat(188 - "/api/items/delete/".len() - origin);
                 html(&format!(
-                    r#"<table><tr><td>{row}<td><button aria-label="Delete {name}" onclick="fetch('/api/items/delete/{path}', {{ method: 'DELETE' }})">b</button></table>
+                    r#"<table><tr><td>{row}<td><button aria-label="Delete {name}" onclick="fetch('/api/items/delete/{path},{TOKEN}', {{ method: 'DELETE' }})">b</button></table>
                     <form><input aria-label="{label}" value="{value}"><input type=hidden name=h value="{hidden}"><button type=button aria-label="Delete the draft">c</button></form>
                     <button onclick="fetch('/api/checkout', {{ method: 'POST', body: JSON.stringify({{ note: '{value}' }}) }})">Json</button>
                     <button onclick="fetch('/api/checkout', {{ method: 'POST', body: new URLSearchParams({{ note: '{value}' }}) }})">Fields</button>
@@ -1175,7 +1176,6 @@ fn questions_and_records_are_not_cut_through_a_secret() {
                     <button onclick="confirm('Delete {message}')">Dialog</button>"#,
                     row = cut(500),
                     name = cut(200 - "Delete ".len()),
-                    path = format!("{},{TOKEN}", "x".repeat(188 - "/api/items/delete/".len() - origin)),
                     label = cut(80),
                     value = cut(500),
                     hidden = cut(61),

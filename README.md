@@ -17,6 +17,8 @@ Built in four phases, each on its own stacked branch.
 | 3 | `feature/phase-3-guard-app` | Sensitive-action gate, write firewall, desktop app with approvals and takeover |
 | 4 | `feature/phase-4-power` | Read-only copies of accounts, signing in again by itself, tamper-evident history |
 
+Since then the app has a new design, and can do tasks itself with a model of your choice.
+
 ## Install
 
 Download the installer from the [latest release](https://github.com/be5her/airlock-browser/releases/latest).
@@ -52,6 +54,12 @@ payments on a page with card fields.
 
 In its main window:
 
+- *Start* takes a task in your own words and does it with an AI model. You choose the model, an
+  account or none, and what the agent may do, and can give it a start page and files. Beside the
+  live page you see what it writes and does. You can write to it at any time, also instead of
+  answering a question, pause it, take over the page, or end it. Later you can go on where it
+  stopped, or use the task again.
+- *Questions* has everything that waits for you.
 - *Accounts* shows which ones are signed in, in use, or need you to sign in again, what
   agents may do in each, and when it was last used. With more than a few you can search
   and filter them. An account leads to its sessions, now and earlier.
@@ -60,10 +68,23 @@ In its main window:
   to a day, an account, a site, or what happened, such as "I refused something". A session
   opens as a timeline, where questions, answers, refusals, failures and takeovers stand
   out.
-- *Open sessions* can be watched live and taken over: the page stays as it is, you use
+- The sidebar shows what is running, tasks as well as sessions of agents from outside. All
+  can be watched live and taken over: the page stays as it is, you use
   mouse and keyboard, and the agent waits until you give it back. An agent can also ask
   for that, for example at a captcha.
-- *Settings* has the passphrase, how long history is kept, and how to connect an agent.
+- *Settings* has the AI providers, how to connect an agent from outside, the passphrase, the
+  browser, how long history is kept, and updates.
+
+### AI providers
+
+For tasks in the app you need an API key of Anthropic, OpenAI or Google, or a server that is
+compatible with one of them, such as one in your own network. Add it under *Settings*, *AI
+providers*; Airlock tests it before it is saved. The key is encrypted like your logins and shown to
+no model and no website.
+
+Your text and what the pages show go to the provider you choose for a task, which charges you for
+it. The app shows an estimate of the cost. Passwords, cookies and tokens do not go there. Agents that
+you connect over MCP need none of this and work as before.
 
 `Ctrl+F` or `/` leads to the search, the arrow keys go through lists and steps, with
 `Shift` from one important moment to the next, and `Esc` goes back.

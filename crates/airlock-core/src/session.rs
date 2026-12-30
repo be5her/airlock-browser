@@ -2642,7 +2642,14 @@ impl Session {
                     // Out of time, which says nothing about the page.
                     Err(_) if left < PATIENCE => return Settled { timed_out: true },
                     Err(_) => {
-                        self.unresponsive(tab);
+                        // A page that is only slow to rest still answers.
+                        const ANSWER: Duration = Duration::from_millis(500);
+                        let main = self.with_tab(tab, |t| t.main_frame.clone());
+                        let main = main.unwrap_or_default();
+                        let asked = self.ask_once(tab, &main, "quietFor()");
+                        if tokio::time::timeout(ANSWER, asked).await.is_err() {
+                            self.unresponsive(tab);
+                        }
                         return Settled { timed_out: true };
                     }
                 },

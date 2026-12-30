@@ -843,6 +843,13 @@
     return { want, hits };
   };
 
+  // Scripts that have not run yet. Some never do, so none counts for long.
+  const scripts = globalThis.__airlockScripts || new Map();
+  const toRun = () => {
+    for (const [el, at] of scripts) if (performance.now() - at > 500) scripts.delete(el);
+    return scripts.size > 0;
+  };
+
   const quietFor = () => performance.now() - lastMutation;
 
   // Waits until the page is done, which is when nothing has happened for STILL ms, neither
@@ -885,6 +892,11 @@
     for (;;) {
       const now = performance.now();
       const until = () => Math.max(lastMutation + STILL, start - request + STILL, start + SOON, late + SOON);
+      if (toRun()) {
+        if (now - start > limit) return false;
+        await within(MOMENT, pause(MOMENT));
+        continue;
+      }
       let left = until() - now;
       if (left <= 0) {
         if (!stores || heard === lastMutation) return true;

@@ -1273,10 +1273,14 @@
   // says sooner that a page has nothing to do, like an idle callback, does not know of what goes on
   // outside of its thread. False if it goes on and on.
   //
-  // When a wait takes much longer than asked for, the page or the computer was busy. Then nothing
-  // can be said about that time, and the watch begins anew.
+  // It is watched in steps of a MOMENT. One that takes much longer tells that the page was at work
+  // and may just have asked for something, so MORE steps have to follow. But some computers save
+  // power and let timers wait, the page's as well, so that most take four times as long. So a step
+  // is only late if it took twice as long as usual, and counts for STEP ms at most.
   const STILL = 100;
   const MOMENT = 10;
+  const STEP = 20;
+  const MORE = 5;
   const FRAME = 17;
   // How much longer it may go on if that is because the computer is slow.
   const SLOW = 500;
@@ -1292,82 +1296,71 @@
     const late = setTimeout(() => { undrawn = true; r(-1e9); }, undrawn ? 40 : SLOW);
     requestAnimationFrame(() => { clearTimeout(late); undrawn = false; r(asked); });
   });
+  // How long the last steps took.
+  const recent = [MOMENT, MOMENT, MOMENT, MOMENT, MOMENT];
   const rest = async (frame, limit) => {
     const start = performance.now();
-    let busy = start;
+    // For how long the page was seen to be still since `change`, and the steps since a late one.
+    let [change, still, steps] = [lastMutation, 0, 0];
+    const changed = () => {
+      if (change === lastMutation) return false;
+      [change, still, steps] = [lastMutation, 0, 0];
+      return true;
+    };
     let lost = 0;
     const within = async (ms, wait) => {
       const from = performance.now();
       const r = await wait;
-      const now = performance.now();
-      const over = now - from - ms - FRAME;
-      if (over > 0) { busy = now; lost = Math.min(SLOW, lost + over); }
+      const over = performance.now() - from - ms - FRAME;
+      if (over > 0) { steps = 0; lost = Math.min(SLOW, lost + over); }
       return r;
     };
-    // In steps. One that ends late tells that the page was at work until now, and what it did may
-    // have been to ask for something. Some pages are always at work, so that does not count for long.
-    const watch = async (ms) => {
-      const end = performance.now() + ms;
-      for (let left = ms; left > 0; left = end - performance.now()) {
-        const step = Math.min(MOMENT, Math.ceil(left));
-        const from = performance.now();
-        await within(step, pause(step));
-        const now = performance.now();
-        if (now - from > step + QUICK && now - start < SLOW) busy = now;
-      }
+    const watch = async () => {
+      const usual = [...recent].sort((a, b) => a - b)[2];
+      const from = performance.now();
+      steps++;
+      await within(Math.max(MOMENT, 2 * usual - FRAME), pause(MOMENT));
+      const took = performance.now() - from;
+      recent.push(took);
+      recent.shift();
+      if (changed()) return;
+      still += Math.min(STEP, took);
     };
     // Whoever keeps the databases answers in turn. While one is being made, the answer has to wait,
     // and still does not tell of it. So there is none only after two quick answers in a row. Where
     // there is one, nothing tells whether the page waits for it. But if the answers are slow, so is
-    // what the page wants, and the wait begins anew.
-    let slowest = 0;
+    // what the page wants, and it takes longer to be sure.
     const ask = async () => {
       const had = stores;
       const from = performance.now();
       await Promise.race([findStores(), pause(limit)]);
-      const now = performance.now();
-      const took = now - from;
-      slowest = Math.min(SLOW / 2, Math.max(slowest, took - FRAME));
-      if (took > (stores ? QUICK : FRAME) || stores && !had) busy = now;
+      const took = performance.now() - from;
+      if (stores && !had) still = 0;
+      if (stores && took > QUICK) still = Math.min(still, STILL - Math.min(SLOW / 2, 2 * took));
+      if (took > (stores ? QUICK : FRAME) || stores && !had) steps = 0;
       return took <= QUICK;
     };
     // An answer is quick, too, when what was before it had just come to its end. The page hears of
     // that after us, and what it does then takes a moment. So the second one comes later.
     const quiet = async () => {
-      const [change, before] = [lastMutation, busy];
       for (let quick = 0, i = 0; i < 6 && quick < 2; i++) {
-        if (quick && stores) await watch(MOMENT);
+        if (quick && stores) await watch();
         quick = await ask() ? quick + 1 : 0;
-        if (busy !== before || lastMutation !== change) return false;
+        if (changed() || !steps) return false;
         if (quick === 2) return true;
       }
-      busy = performance.now();
+      steps = 0;
       return false;
     };
     // Whatever waits for the next frame.
     let drawn = frame ? await within(FRAME, nextFrame()) : 1e9;
     for (;;) {
-      const now = performance.now();
-      const enough = now - start - lost > limit;
-      if (toRun()) {
-        if (enough) return false;
-        await within(MOMENT, pause(MOMENT));
-        continue;
-      }
+      changed();
+      if (!toRun() && (drawn >= lastMutation || undrawn) && still >= STILL && steps >= MORE && await quiet()) return true;
+      if (performance.now() - start - lost > limit) return false;
       // What a frame has changed may go on with the next one.
-      if (drawn < lastMutation && !undrawn) {
-        if (enough) return false;
-        drawn = await within(FRAME, nextFrame());
-        continue;
-      }
-      const left = Math.max(lastMutation, busy) + STILL + (stores ? 2 * slowest : 0) - now;
-      if (left > 0) {
-        if (enough) return false;
-        await watch(left);
-        continue;
-      }
-      if (await quiet()) return true;
-      if (enough) return false;
+      if (!toRun() && drawn < lastMutation && !undrawn) drawn = await within(FRAME, nextFrame());
+      else await watch();
     }
   };
   const factsOf = (n) => { const el = resolve(n); return el ? { facts: facts(el) } : { err: 'STALE_REF' }; };

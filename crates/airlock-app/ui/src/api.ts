@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState } from "react";
-import type { Entry } from "./replay";
+import type { Entry } from "./moments";
 import type { UserInput } from "./input";
 
 export type Kind =
@@ -26,6 +26,14 @@ export interface Pending {
   message: string | null;
   page: { label: string; fields: [string, string][]; context: string };
   files: { path: string; size: number }[];
+  /** The agent's name for itself, if it is one from outside. */
+  agent: string | null;
+  /** The task it belongs to, if that was given in the app. */
+  task: string | null;
+  /** If the agent waits no longer, the seconds for which an answer still counts. */
+  left: number | null;
+  /** What the agent in the app has written last. */
+  writes: string | null;
 }
 
 export interface Picture {
@@ -60,6 +68,8 @@ export interface PastSession {
   copy: boolean;
   goal: string;
   url: string | null;
+  agent: string | null;
+  task: string | null;
 }
 
 export interface History {
@@ -89,6 +99,8 @@ export interface Digest {
   tookOver: number;
   /** Whether the account was still signed in, the last time that showed. */
   login: boolean | null;
+  /** What stands out on its way, and at which step. */
+  course: [mark: "asked" | "stopped" | "steered", step: number][];
 }
 
 /** Where a search found something in a session. */
@@ -106,10 +118,17 @@ export interface Record {
 
 export interface Session {
   id: string;
+  /** Milliseconds since 1970. */
+  started: number;
   account: string | null;
   /** On a copy of the account that cannot change anything. */
   copy: boolean;
   goal: string;
+  /** The user has told the agent to wait. */
+  paused: boolean;
+  agent: string | null;
+  task: string | null;
+  guard: Guard | null;
   tabs: { id: number; url: string; active: boolean }[];
   user: boolean;
   busy: boolean;
@@ -150,6 +169,8 @@ export interface Overview {
   passphrase: boolean;
   accounts: Account[];
   sessions: Session[];
+  /** Programs that are connected from outside. */
+  clients: { name: string; idle: number }[];
   signingIn: string | null;
   settings: Settings;
   stale: boolean;
@@ -157,6 +178,155 @@ export interface Overview {
   cli: string;
   cliFound: boolean;
   update: Update;
+}
+
+/** One model of one provider. */
+export interface Choice {
+  provider: string;
+  model: string;
+}
+
+export interface Order {
+  text: string;
+  account: string | null;
+  copy: boolean;
+  guard: Guard;
+  model: Choice;
+  url: string | null;
+  files: string[];
+}
+
+export type TroubleKind =
+  | "key-refused" | "not-allowed" | "no-credit" | "limit" | "unreachable" | "overloaded" | "model-gone" | "too-long"
+  | "declined" | "odd";
+
+export interface Trouble {
+  kind: TroubleKind;
+  status: number | null;
+  /** In the words of the provider. */
+  said: string;
+  /** Seconds until it is worth trying again. */
+  after: number | null;
+}
+
+/** Why a task cannot go on by itself. */
+export type Halt =
+  | { why: "provider"; provider: string; name: string; trouble: Trouble }
+  | { why: "browser"; code: string; message: string }
+  | { why: "long" };
+
+export type TaskState =
+  | { is: "working" }
+  /** It has said something and waits for what the user says to it. */
+  | { is: "idle" }
+  | { is: "stopped"; halt: Halt }
+  | { is: "finished" }
+  | { is: "ended"; why: string };
+
+/** What lists show of a task. */
+export interface Head {
+  id: string;
+  /** Seconds since 1970. */
+  created: number;
+  changed: number;
+  name: string;
+  short: string;
+  order: Order;
+  /** The name of its model. */
+  model: string;
+  state: TaskState;
+  usage: { input: number; cached: number; written: number; output: number };
+  /** Dollars, as far as they are known. */
+  cost: number | null;
+}
+
+export interface Status extends Head {
+  /** Whether anything can still happen without the user. */
+  live: boolean;
+  paused: boolean;
+  phase: "quiet" | "opening" | "thinking" | "acting" | "shortening";
+  session: string | null;
+  /** What the user has written and the model has not read. */
+  waiting: string[];
+  retry: { trouble: Trouble; at: number } | null;
+}
+
+/** What only the conversation has, and not the record of a session. */
+export type Own = { at: number } & (
+  | { type: "stopped"; halt: Halt }
+  | { type: "model"; name: string }
+  | { type: "finished" | "reopened" | "shortened" }
+);
+export type Line = Entry | Own;
+
+export interface View extends Status {
+  lines: Line[];
+  total: number;
+  /** What the model is writing. */
+  draft: string;
+}
+
+export interface Work {
+  tasks: Status[];
+  /** Providers that do not work at the moment, by id. */
+  troubles: { [provider: string]: Trouble };
+}
+
+export interface Attached {
+  path: string;
+  name: string;
+  size: number;
+}
+
+export type Wire = "anthropic" | "responses" | "interactions" | "chat";
+
+export interface Model {
+  id: string;
+  name: string;
+  window: number | null;
+  output: number | null;
+  sees: boolean | null;
+}
+
+export interface Provider {
+  id: string;
+  name: string;
+  wire: Wire;
+  url: string;
+  /** The company that made the protocol, and not a server that is compatible with it. */
+  maker: boolean;
+  models: Model[];
+  /** The last characters of its key. Empty for a short one, and null without one. */
+  keyEnd: string | null;
+  spent: { month: string; usd: number; tokens: number } | null;
+}
+
+export interface Providers {
+  list: Provider[];
+  model: Choice | null;
+  /** Offered when a provider fails. */
+  fallback: Choice | null;
+}
+
+/** Where a provider is, as it was typed. Without a key, the one that is stored counts. */
+export interface Typed {
+  id: string;
+  wire: Wire;
+  url: string;
+  key: string | null;
+}
+
+/** Dollars for a million tokens that it reads and writes, if they are known. */
+export type Offered = Model & { price: [number, number] | null };
+
+/** What another window or the tray asked the main window to open. */
+export type Shown = { is: "session" | "task"; id: string } | { is: "page"; name: string };
+
+export interface Note {
+  task: string;
+  name: string;
+  kind: "finished" | "wrote" | "stopped";
+  text: string;
 }
 
 export interface Frame {
@@ -171,7 +341,7 @@ export const api = {
   picture: (id: number) => invoke<Picture | null>("picture", { id }),
   answer: (id: number, answer: Answer) => invoke<boolean>("answer", { id, answer }),
   showSession: (session: string) => invoke<void>("show_session", { session }),
-  takeShown: () => invoke<string | null>("take_shown"),
+  takeShown: () => invoke<Shown | null>("take_shown"),
   watch: (session: string, onFrame: (f: Frame) => void) => {
     const frames = new Channel<Frame>();
     frames.onmessage = onFrame;
@@ -217,7 +387,36 @@ export const api = {
   installUpdate: () => invoke<void>("install_update"),
   openRelease: () => invoke<void>("open_release"),
   setBetaBuilds: (on: boolean) => invoke<void>("set_beta_builds", { on }),
+  pauseSession: (session: string, pause: boolean) => invoke<void>("pause_session", { session, pause }),
+  /** In short, and without pictures. */
+  entries: (session: string, from: number) => invoke<Entry[]>("session_entries", { session, from }),
+  tasks: () => invoke<Work>("tasks"),
+  taskView: (id: string, from: number) => invoke<View>("task_view", { id, from }),
+  pastTasks: () => invoke<Head[]>("past_tasks"),
+  attachFiles: () => invoke<Attached[]>("attach_files"),
+  startTask: (order: Order) => invoke<string>("start_task", { order, when: when() }),
+  tellTask: (id: string, text: string) => invoke<void>("tell_task", { id, text, when: when() }),
+  pauseTask: (id: string, pause: boolean) => invoke<void>("pause_task", { id, pause }),
+  goOnTask: (id: string, model: Choice | null) => invoke<void>("go_on_task", { id, model }),
+  setTaskModel: (id: string, model: Choice) => invoke<void>("set_task_model", { id, model }),
+  endTask: (id: string) => invoke<void>("end_task", { id }),
+  putAway: (id: string | null) => invoke<void>("put_away", { id }),
+  removeTask: (id: string) => invoke<void>("remove_task", { id }),
+  providers: () => invoke<Providers>("providers"),
+  /** Rejects with a `Trouble`. */
+  testProvider: (typed: Typed) => invoke<Offered[]>("test_provider", { typed }),
+  saveProvider: (typed: Typed, name: string, models: Model[]) => invoke<string>("save_provider", { typed, name, models }),
+  removeProvider: (id: string) => invoke<void>("remove_provider", { id }),
+  chooseModels: (model: Choice | null, fallback: Choice | null) => invoke<void>("choose_models", { model, fallback }),
+  openProviderPage: (wire: Wire, page: "keys" | "billing") => invoke<void>("open_provider_page", { wire, page }),
+  note: () => invoke<Note | null>("note"),
+  closeNote: (open: boolean) => invoke<void>("close_note", { open }),
 };
+
+/** The date and time where the user is, for the model to know. */
+const when = () =>
+  new Date().toLocaleString("en-GB", { dateStyle: "full", timeStyle: "long" }) +
+  ` (${Intl.DateTimeFormat().resolvedOptions().timeZone})`;
 
 export function useEvent(name: string, run: () => void) {
   useEffect(() => {

@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::account::blocking;
 use crate::action::{DialogChoice, ObserveMode, ObserveOptions, Step, tab_id};
@@ -27,10 +28,19 @@ use crate::session::{HELD, Session};
 use crate::snapshot::clip;
 use crate::tools::ToolOutput;
 
+/// Milliseconds since 1970.
+pub(crate) fn now_ms() -> u64 {
+    let at = SystemTime::now().duration_since(UNIX_EPOCH);
+    at.map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Longer texts are cut. An agent sees at most a little less by default.
 const MAX_TEXT: usize = 20_000;
 /// What may wait for a slow disk, in bytes. Beyond that the record ends.
 const MAX_WAITING: usize = 64 << 20;
+/// What stays in memory of one text that the agent saw, and how many entries do.
+const MAX_BRIEF: usize = 300;
+const MAX_RECENT: usize = 20_000;
 /// Elements whose names are remembered. Their refs are never used twice.
 const MAX_ELEMENTS: usize = 50_000;
 
@@ -89,6 +99,17 @@ pub enum Event {
     },
     TookOver,
     GaveBack,
+    /// The user told the agent to wait, and to go on.
+    Paused,
+    WentOn,
+    /// What the user wrote to an agent in the app.
+    Told {
+        text: String,
+    },
+    /// What that agent answered.
+    Said {
+        text: String,
+    },
     /// The stored login was used.
     SignedIn {
         error: Option<String>,
@@ -106,6 +127,27 @@ pub struct Entry {
     pub event: Event,
 }
 
+impl Entry {
+    /// Without pictures and long texts.
+    fn brief(&self) -> Self {
+        let event = match &self.event {
+            Event::Saw { text, failed, .. } => Event::Saw {
+                text: clip(text, MAX_BRIEF),
+                failed: *failed,
+                image: None,
+            },
+            e => {
+                let mut e = e.clone();
+                if let Event::Asked { picture, .. } = &mut e {
+                    *picture = None;
+                }
+                e
+            }
+        };
+        Self { at: self.at, event }
+    }
+}
+
 /// What a session was opened for.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -117,6 +159,10 @@ pub struct About {
     pub goal: String,
     /// Where it was to go first.
     pub url: Option<String>,
+    /// The agent's name for itself.
+    pub agent: Option<String>,
+    /// The task it was for, if that was given in the app.
+    pub task: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -147,8 +193,9 @@ pub struct Record {
     pub health: Health,
 }
 
-/// The book of a running session.
+/// The book of a running session, and what is in it in short for whoever watches.
 pub(crate) struct Log {
+    recent: watch::Sender<Vec<Entry>>,
     tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     waiting: Arc<AtomicUsize>,
@@ -193,16 +240,34 @@ impl Log {
             tx: Mutex::new(Some(tx)),
             writer: Mutex::new(Some(writer)),
             waiting,
+            ..Self::fleeting()
+        }
+    }
+
+    /// One that is gone with its session.
+    pub fn fleeting() -> Self {
+        Self {
+            recent: watch::Sender::default(),
+            tx: Mutex::default(),
+            writer: Mutex::default(),
+            waiting: Arc::default(),
             elements: Mutex::default(),
         }
     }
 
     fn add(&self, event: Event) {
-        let at = SystemTime::now().duration_since(UNIX_EPOCH);
-        let at = at.map_or(0, |d| d.as_millis() as u64);
+        let at = now_ms();
         let mut slot = self.tx.lock();
+        let entry = Entry { at, event };
+        self.recent.send_if_modified(|all| {
+            let room = all.len() < MAX_RECENT;
+            if room {
+                all.push(entry.brief());
+            }
+            room
+        });
         if let Some(tx) = &*slot {
-            let mut raw = serde_json::to_vec(&Entry { at, event }).expect("serialisable");
+            let mut raw = serde_json::to_vec(&entry).expect("serialisable");
             let full = self.waiting.fetch_add(raw.len(), Ordering::Relaxed) > MAX_WAITING;
             if full {
                 raw.clear();
@@ -369,6 +434,41 @@ impl Session {
         }
     }
 
+    /// What has happened here so far, from one entry on, without pictures and long texts.
+    pub fn entries(&self, from: usize) -> Vec<Entry> {
+        let all = self.log.get().map(|l| l.recent.borrow());
+        all.and_then(|a| a.get(from..).map(<[_]>::to_vec))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn has_ended(&self) -> bool {
+        let last = |l: &Log| matches!(l.recent.borrow().last(), Some(e) if matches!(e.event, Event::Closed { .. }));
+        self.log.get().is_some_and(last)
+    }
+
+    /// Changes whenever there are more of them.
+    pub fn entries_grow(&self) -> watch::Receiver<Vec<Entry>> {
+        match self.log.get() {
+            Some(l) => l.recent.subscribe(),
+            None => watch::channel(Vec::new()).1,
+        }
+    }
+
+    /// Notes what the user writes to the agent, and returns it as the agent may read it:
+    /// without what is stored for signing in, should they have pasted that.
+    pub fn user_wrote(&self, text: &str) -> String {
+        let text = self.scrub_all(text.into());
+        // From here on the agent knows these words, so a page may show them too.
+        self.heard(&text);
+        self.log(Event::Told { text: text.clone() });
+        text
+    }
+
+    /// Notes what the agent writes to the user.
+    pub fn agent_wrote(&self, text: &str) {
+        self.log(Event::Said { text: text.into() });
+    }
+
     pub(crate) fn log_steps(&self, tab: Option<&str>, steps: &[Step]) {
         if let Some(log) = self.log.get() {
             let place = in_tab(tab);
@@ -436,7 +536,8 @@ impl Session {
         patience: Option<Duration>,
     ) -> Outcome {
         let a = &self.approvals;
-        let patience = patience.unwrap_or(HELD);
+        // Whoever calls may have more time than that.
+        let patience = patience.unwrap_or_else(|| HELD.max(*self.patience.lock()));
         if self.log.get().is_none() {
             return a.ask(q, key, picture, patience).await;
         }
@@ -537,17 +638,24 @@ impl Engine {
     /// Starts the record of a session, unless there is to be none.
     pub(crate) async fn start_log(self: &Arc<Self>, s: &Session, about: About) {
         let cfg = self.config();
-        if cfg.history_days == 0 || cfg.interactive {
+        if cfg.interactive {
             return;
         }
-        let vault = match self.vault().await {
-            Ok(v) => v,
-            // Then there is no account in this session either.
-            Err(e) if e.code == Code::VaultLocked => return,
-            Err(e) => {
-                tracing::warn!("no history: {}", e.message);
-                return;
-            }
+        let vault = match cfg.history_days {
+            0 => None,
+            _ => match self.vault().await {
+                Ok(v) => Some(v),
+                // Then there is no account in this session either.
+                Err(e) if e.code == Code::VaultLocked => None,
+                Err(e) => {
+                    tracing::warn!("no history: {}", e.message);
+                    None
+                }
+            },
+        };
+        let Some(vault) = vault else {
+            let _ = s.log.set(Log::fleeting());
+            return;
         };
         let keep = {
             let day = Duration::from_secs(24 * 60 * 60);
@@ -558,6 +666,15 @@ impl Engine {
                 day * cfg.history_days
             })
         };
+        // Conversations go with the records of what was done in them.
+        if let Some(k) = keep {
+            let vault = vault.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = vault.remove_talks(Some(k)) {
+                    tracing::warn!("old conversations could not be deleted: {e}");
+                }
+            });
+        }
         let _ = s.log.set(Log::start(move || vault.journal(), &about, keep));
     }
 
@@ -626,12 +743,18 @@ impl Engine {
         .await
     }
 
-    /// Deletes the records of all sessions that are closed.
+    /// Deletes the records of all sessions that are closed, and all conversations. One that
+    /// goes on is written again.
     pub async fn clear_history(self: &Arc<Self>) -> Result<()> {
-        match self.journal().await? {
-            Some(j) => blocking(move || j.delete(None)).await,
-            None => Ok(()),
-        }
+        let Some(j) = self.journal().await? else {
+            return Ok(());
+        };
+        let vault = self.vault().await?;
+        blocking(move || {
+            vault.remove_talks(None)?;
+            j.delete(None)
+        })
+        .await
     }
 }
 

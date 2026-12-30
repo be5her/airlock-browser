@@ -19,7 +19,9 @@ export type Event =
   | { type: "answered"; id: string; kind: Kind | null; outcome: "allowed" | "denied" | "unanswered" | "nobody-there"; lasting: boolean }
   | { type: "passed"; kind: Kind | null; what: string; why: string }
   | { type: "blocked"; what: string; why: string }
-  | { type: "took-over" | "gave-back" }
+  | { type: "took-over" | "gave-back" | "paused" | "went-on" }
+  /** What the user wrote to an agent in the app, and what that answered. */
+  | { type: "told" | "said"; text: string }
   | { type: "signed-in"; error: string | null }
   | { type: "closed"; why: string };
 
@@ -58,7 +60,9 @@ export interface Moment {
   first: number;
 }
 
-const STARTS = new Set<Event["type"]>(["act", "look", "took-over", "gave-back", "closed"]);
+const STARTS = new Set<Event["type"]>([
+  "act", "look", "took-over", "gave-back", "paused", "went-on", "told", "said", "closed",
+]);
 
 /** Refs such as kqx12 in `[kqx12 button "Save"]` mean nothing to a person. */
 export const nameless = (step: string) => step.replace(/\[[a-z]{1,14}\d+ (.*)\]/s, "$1");
@@ -82,7 +86,7 @@ export function said(step: string): string {
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
 
-function looked(what: string): string {
+export function looked(what: string): string {
   const names = { page: "Read the page", changes: "Looked at what changed", network: "Read the data the page loaded", screenshot: "Took a picture of the page" };
   const [, mode = "", rest = ""] = /^(\w+)(.*)$/s.exec(nameless(what)) ?? [];
   return mode in names ? names[mode as keyof typeof names] + rest.replace(/^ find /, ", looking for ") : `Looked at ${what}`;
@@ -100,6 +104,14 @@ function title(e: Entry | null): string {
       return "You took over";
     case "gave-back":
       return "You gave the page back";
+    case "paused":
+      return "You paused the agent";
+    case "went-on":
+      return "You let it go on";
+    case "told":
+      return `You: “${e.text}”`;
+    case "said":
+      return `Agent: “${e.text}”`;
     case "closed":
       return `Closed: ${e.why}`;
     case undefined:
@@ -175,6 +187,9 @@ function texts(e: Entry | null): string[] {
       return [e.error ?? ""];
     case "closed":
       return [e.why];
+    case "told":
+    case "said":
+      return [e.text];
     default:
       return [];
   }
@@ -211,3 +226,42 @@ export function neighbour(among: number[], n: number, by: 1 | -1): number | unde
 
 /** The moment an entry belongs to. */
 export const momentOf = (all: Moment[], entry: number) => Math.max(0, all.findLastIndex((m) => m.first <= entry));
+
+/** The page as it was at a moment, as far as the record knows. */
+export interface Then {
+  url: string | null;
+  /** In the words of the page. */
+  title: string;
+  /** What the agent got to read at this moment. */
+  text: string | null;
+  failed: boolean;
+  picture: { entry: number; spot: [number, number] | null } | null;
+}
+
+const own = (text: string) => text.split("<page untrusted=")[0]!;
+
+export function pageAt(all: Moment[], n: number): Then {
+  const t: Then = { url: null, title: "", text: null, failed: false, picture: null };
+  const now = all[n];
+  for (const [i, e] of (now?.entries ?? []).entries()) {
+    if (e?.type === "asked" && e.picture) t.picture = { entry: now!.first + i, spot: e.picture.spot };
+    if (e?.type !== "saw") continue;
+    t.text = e.text;
+    t.failed = e.failed;
+    // What it looked at says more than the page as it was before.
+    if (e.image != null) t.picture = { entry: now!.first + i, spot: null };
+  }
+  // Not every result says where it was.
+  for (let i = n; i >= 0 && t.url === null; i--)
+    for (const e of all[i]!.entries.toReversed()) {
+      const url = e?.type === "saw" && /^url: (\S+)$/m.exec(own(e.text))?.[1];
+      if (!url) continue;
+      t.url = url;
+      t.title = /^title: (.*)$/m.exec((e as { text: string }).text.slice(own((e as { text: string }).text).length))?.[1] ?? "";
+      break;
+    }
+  return t;
+}
+
+/** The last moment that is not later than `at`. */
+export const momentAt = (all: Moment[], at: number) => Math.max(0, all.findLastIndex((m) => m.at <= at));

@@ -297,7 +297,7 @@ impl Session {
             turned = st.turn_to_named();
             let now = std::time::Instant::now();
             st.last_used = now;
-            st.consent.until = Some(now + self.patience);
+            st.consent.until = Some(now + *self.patience.lock());
             // From here on, what happens in the tab of an earlier call is not this one's doing.
             let tab = st.in_use();
             st.at = tab;
@@ -352,7 +352,7 @@ impl Session {
         for step in steps {
             // Waiting for the user is all that makes sense while they are busy here.
             if step.action != "ask_user"
-                && let Err(e) = self.agents_turn()
+                && let Err(e) = self.unpaused().await.and_then(|()| self.agents_turn())
             {
                 error = Some(e);
                 break;
@@ -600,7 +600,7 @@ impl Session {
         spot: Option<(f64, f64)>,
     ) -> Result<()> {
         if self.guard() == Some(airlock_vault::Guard::ReadOnly) && kind != Kind::Handoff {
-            return Err(crate::session::read_only(kind));
+            return Err(self.read_only(kind));
         }
         if self.state.lock().consent.granted(kind) {
             return Ok(());
@@ -732,7 +732,7 @@ impl Session {
             .on_element(tab, s, r, &format!("factsOf({})", r.n))
             .await?;
         if self.guard() == Some(airlock_vault::Guard::ReadOnly) {
-            return Err(crate::session::read_only(Kind::Upload));
+            return Err(self.read_only(Kind::Upload));
         }
         let field = v["facts"]["type"] == "file";
         if !field && let Some(kind) = self.sensitive(&v["facts"], false) {

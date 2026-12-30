@@ -108,6 +108,7 @@ where
         };
         let answer = match method {
             "initialize" => {
+                tools.introduce(&params["clientInfo"]);
                 let asked = params["protocolVersion"].as_str().unwrap_or_default();
                 let version = VERSIONS
                     .iter()

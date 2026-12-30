@@ -12,6 +12,7 @@ publish = false
 airlock-cdp = { path = "crates/airlock-cdp" }
 airlock-vault = { path = "crates/airlock-vault" }
 airlock-core = { path = "crates/airlock-core" }
+airlock-agent = { path = "crates/airlock-agent" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std", "fs", "signal"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -20,6 +21,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
 url = "2"
+# The version and TLS that tauri-plugin-updater uses.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 base64 = "0.22"
 similar = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

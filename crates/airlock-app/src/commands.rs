@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use airlock_core::approvals::{Answer, Pending, Picture};
-use airlock_core::history::{History, Record};
+use airlock_core::history::{Entry, History, Record};
 use airlock_core::recall::{Digest, Found};
 use airlock_core::vault::journal::Health;
 use airlock_core::vault::{Account, Guard, Login, Vault, parse_site};
 use airlock_core::{
-    Code, Error, Finish, Kind, ScreenFrame, Session, SessionInfo, SignedIn, UserInput, data_dir,
+    Client, Code, Error, Finish, Kind, Pause, ScreenFrame, Session, SessionInfo, SignedIn,
+    UserInput, data_dir,
 };
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -17,9 +18,9 @@ use tauri_plugin_dialog::DialogExt;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use crate::App;
 use crate::settings::Settings;
 use crate::updates;
+use crate::{App, Shown};
 
 type Answered<T> = Result<T, String>;
 
@@ -39,7 +40,10 @@ pub struct Overview {
     /// Whether opening the vault takes a passphrase.
     passphrase: bool,
     accounts: Vec<Account>,
+    /// In the order in which they were opened.
     sessions: Vec<SessionInfo>,
+    /// Programs that are connected from outside.
+    clients: Vec<Client>,
     signing_in: Option<String>,
     settings: Settings,
     /// Settings were changed but not applied yet.
@@ -71,7 +75,7 @@ pub async fn overview(app: State<'_, App>) -> Answered<Overview> {
         }
     };
     let mut sessions: Vec<_> = engine.sessions().await.iter().map(|s| s.info()).collect();
-    sessions.sort_by(|a, b| (a.idle_seconds, &a.id).cmp(&(b.idle_seconds, &b.id)));
+    sessions.sort_by(|a, b| (a.started, &a.id).cmp(&(b.started, &b.id)));
     let cli = std::env::current_exe()
         .unwrap_or_default()
         .with_file_name(format!("airlock{}", std::env::consts::EXE_SUFFIX));
@@ -81,6 +85,7 @@ pub async fn overview(app: State<'_, App>) -> Answered<Overview> {
         passphrase: matches!(passphrase, Ok(Ok(true))),
         accounts,
         sessions,
+        clients: engine.clients(),
         signing_in: app.signing_in.lock().as_ref().map(|s| s.name.clone()),
         stale: !settings.same_engine(&app.running.lock().applied),
         update: app.updates.shown(settings.beta_builds),
@@ -91,9 +96,21 @@ pub async fn overview(app: State<'_, App>) -> Answered<Overview> {
     })
 }
 
+#[derive(Serialize)]
+pub struct Asked {
+    #[serde(flatten)]
+    pending: Pending,
+    /// What the agent has written last, if it works in the app.
+    writes: Option<String>,
+}
+
 #[tauri::command]
-pub fn pending(app: State<'_, App>) -> Vec<Pending> {
-    app.approvals.pending()
+pub fn pending(app: State<'_, App>) -> Vec<Asked> {
+    let asked = |p: Pending| Asked {
+        writes: app.tasks.last_words(&p.question.session),
+        pending: p,
+    };
+    app.approvals.pending().into_iter().map(asked).collect()
 }
 
 #[tauri::command]
@@ -118,13 +135,13 @@ pub async fn answer(app: State<'_, App>, id: u64, answer: Answer) -> Answered<bo
 /// Opens a session in the main window.
 #[tauri::command]
 pub fn show_session(handle: AppHandle, app: State<'_, App>, session: String) {
-    *app.shown.lock() = Some(session);
+    *app.shown.lock() = Some(Shown::Session { id: session });
     crate::show_main(&handle);
 }
 
-/// The session the main window should open, once.
+/// What the main window should open, once.
 #[tauri::command]
-pub fn take_shown(app: State<'_, App>) -> Option<String> {
+pub fn take_shown(app: State<'_, App>) -> Option<Shown> {
     app.shown.lock().take()
 }
 
@@ -222,7 +239,30 @@ pub async fn choose_files(
 pub async fn close_session(app: State<'_, App>, session: String) -> Answered<()> {
     let why = "you ended it";
     let engine = app.engine();
+    // A task would open another one.
+    if let Some(t) = self::session(&app, &session).await?.info().task {
+        app.tasks.end(&t, why).await;
+        return Ok(());
+    }
     engine.close_because(&session, why).await.map_err(say)
+}
+
+/// Lets the next step of an agent from outside wait, or go on.
+#[tauri::command]
+pub async fn pause_session(app: State<'_, App>, session: String, pause: bool) -> Answered<()> {
+    let s = self::session(&app, &session).await?;
+    s.set_pause(if pause { Pause::Hold } else { Pause::Off });
+    Ok(())
+}
+
+/// What has happened in a session, from one entry on.
+#[tauri::command]
+pub async fn session_entries(
+    app: State<'_, App>,
+    session: String,
+    from: usize,
+) -> Answered<Vec<Entry>> {
+    Ok(self::session(&app, &session).await?.entries(from))
 }
 
 /// Reserves the one sign-in that can run at a time. The result tells it when the user
@@ -285,7 +325,7 @@ pub fn finish_sign_in(app: State<'_, App>, save: bool) {
 }
 
 /// Changes something about an account, away from the async threads.
-async fn change<T: Send + 'static>(
+pub async fn change<T: Send + 'static>(
     app: &App,
     f: impl FnOnce(&Arc<Vault>) -> Result<T, airlock_core::vault::Error> + Send + 'static,
 ) -> Answered<T> {
@@ -403,6 +443,7 @@ pub async fn check_history(app: State<'_, App>) -> Answered<Vec<(String, Health)
 
 #[tauri::command]
 pub async fn clear_history(app: State<'_, App>) -> Answered<()> {
+    app.tasks.put_away(None);
     app.engine().clear_history().await.map_err(say)
 }
 
@@ -423,8 +464,8 @@ pub async fn unlock(app: State<'_, App>, passphrase: Zeroizing<String>) -> Answe
 }
 
 #[tauri::command]
-pub async fn lock(app: State<'_, App>) -> Answered<()> {
-    app.engine().lock_vault().await.map_err(say)
+pub async fn lock(handle: AppHandle) -> Answered<()> {
+    crate::lock(&handle).await.map_err(say)
 }
 
 #[tauri::command]

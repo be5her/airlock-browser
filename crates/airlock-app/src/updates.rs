@@ -340,7 +340,8 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
             r.host = None;
             r.engine.clone()
         };
-        // Saves the open accounts.
+        // Saves the conversations and the open accounts.
+        state.tasks.end_all("Airlock was updated").await;
         old.shutdown().await;
         run_installer(update, bytes).await
     };

@@ -6,7 +6,9 @@
   anonymous pipes. There is no debugging TCP port, because any local process could
   use one to read every session.
 - `airlock-core`: sessions, snapshots, actions, egress guard, tools, MCP server.
-- `airlock-vault`: encrypted account store and history.
+- `airlock-agent`: the agent in the app. It does the user's tasks with the models of AI
+  providers.
+- `airlock-vault`: encrypted store for accounts, AI providers, conversations and history.
 - `airlock-cli`: the `airlock` binary.
 - `airlock-app`: the desktop app (Tauri, React). It hosts the engine that all agents
   share, and is the only place where questions are answered.
@@ -323,6 +325,63 @@ an entry of its own.
 If the record cannot be written, because the disk is full or far too slow, agents go on.
 The record ends there and says that it is not complete.
 
+## Tasks in the app
+
+The user can write a task in the app instead of using an agent of their own. `airlock-agent`
+then asks a model of an AI provider what to do, does it, and tells it what came of it, until
+the task is finished or needs the user.
+
+**No way round anything.** All that this agent has of the browser is `Toolbox`, the same as an
+agent from outside. So the egress guard, the questions, the limits of an account, the hiding of
+credentials and the history apply to it as well, without a line of code that would have to
+remember them. It has less, in fact: Airlock opens the session itself, with the account, the
+limit and the start page the user has chosen, and the model has no tool to open another. A task
+can be held to a stricter limit than its account, never to a looser one. Only files that the user
+attached or the session downloaded can be uploaded. Besides `act` and `observe` the model can
+give the task a name and finish it.
+
+**Who is speaking.** The user's words are messages of the user. Airlock's own go into the same
+messages as `<airlock>` notes, and that mark is taken out of everything else. What pages say is
+only ever in the result of a tool, in the block with the random id. A page can still try to talk
+a model into something, which is why questions do not depend on the model.
+
+**Messages.** What the user writes while the agent works is delivered after the current step.
+During a question it counts as *Don't allow* for that step, which the window says before, and the
+model gets the refusal and then the message. When the user steers, it goes along when they give
+the page back. Pausing holds the next step on the page. The agent still
+answers what the user writes meanwhile.
+
+**When a provider fails.** An answer counts only once it is there as a whole, so a connection
+that breaks off never leads to half a step. Limits, overload and lost connections are tried
+again, with growing pauses. A refused key, missing credit or a missing model stop the task at
+once, and so does a provider that goes on failing. The page stays open and nothing is lost: the
+user can try again, or go on with another model. Airlock never changes the provider or the model
+by itself, since the pages would go to somebody else. After 250 answers without a word from the
+user the task stops and asks whether to go on. A conversation that gets too long is summed up by
+the model; the user still sees all of it.
+
+**What leaves the computer.** The task, the messages, the text of the pages the agent reads, the
+screenshots it asks for and the names of attached files go to the provider the user has chosen,
+and to nobody else. The window says so beside the button that starts a task. Credentials are
+hidden before, as for every agent. OpenAI and Google are asked not to store the conversation;
+what a provider really keeps is up to its terms.
+
+**API keys** are sealed in the vault, each in a file of its own together with the address it was
+entered for. A key is never sent to another address, redirects are not followed, and plain http
+is accepted only within the user's own network. After it is saved, the window gets no more than its
+last four letters. Neither the model nor an agent from outside gets it. If a provider repeats a
+key in an error, it is taken out before anybody reads it.
+
+**Conversations** are kept in the vault, sealed like the rest, for as long as the history, and not
+at all if the history is turned off. That is how a task can be continued later: the browser is
+opened again at the last page, and the model is told that it was closed. What the user and the
+agent wrote is also in the record of the session, without stored logins. While a vault with a
+passphrase is locked, neither the keys nor the conversations can be read, so no task can run.
+
+The protocols are Anthropic's Messages, OpenAI's Responses, Google's Interactions, and Chat
+Completions for servers that are compatible with it. The prices in `price.rs` are a fixed list,
+so costs in the app are estimates, and there are none for models that are not in it.
+
 ## The app and its agents
 
 `airlock mcp` passes messages between its client and the app, over a named pipe (a Unix
@@ -333,13 +392,17 @@ They are closed when it disconnects. When the app closes or applies new settings
 `airlock mcp` answers what was open with an error, and finds or starts the app again for
 the next call.
 
-The two windows load only the app's own files, under a content security policy without
-inline scripts or network access. Each may call only the commands it needs
+The windows load only the app's own files, fonts included, under a content security policy
+without inline scripts or network access. The main one and the one for questions draw their own
+title bar. A third, small one says when a task is done and can do nothing but open it. Each may call only the commands it needs
 (`capabilities/`). Text from pages and agents is shown as text, set apart from Airlock's
-own words, without characters that reorder or hide it. In the history, the marks that say
+own words, without characters that reorder or hide it. It stands behind "glass", with round
+corners and the name of who said it, while Airlock's own words are flat with straight corners. The
+headline of a question says only what Airlock knows itself; an amount or a name from the page is shown
+as the page's. In the history, the marks that say
 what the user answered or Airlock stopped come from the record's own kinds of entry, never from
 text, and a step with a name Airlock does not know is shown as unknown. The buttons of a question stay off
-for a moment after it appears, and none is focused.
+for a moment after it appears, and none is focused, so neither `Enter` nor `Esc` answers it.
 
 Watching a session streams the live page. Taking over passes the user's mouse and keyboard
 to that same page, so nothing is moved or reloaded, and agent steps are refused meanwhile;

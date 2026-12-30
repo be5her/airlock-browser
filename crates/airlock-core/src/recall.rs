@@ -20,6 +20,8 @@ use crate::history::{About, Entry, Event, PastSession, Record};
 
 /// Sites a digest names at most.
 const MAX_SITES: usize = 40;
+/// Marks on its way that a digest has at most.
+const MAX_MARKS: usize = 60;
 /// Places a search shows for one session.
 const MAX_HITS: usize = 3;
 /// Letters of an excerpt before and after what was found.
@@ -53,6 +55,20 @@ pub struct Digest {
     pub took_over: usize,
     /// Whether the account was still signed in the last time that showed.
     pub login: Option<bool>,
+    /// What stands out on its way, and at which step.
+    pub course: Vec<(Mark, usize)>,
+}
+
+/// Something on the way of a session that a user looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mark {
+    /// The user was asked.
+    Asked,
+    /// The user or Airlock did not let it happen.
+    Stopped,
+    /// The user steered.
+    Steered,
 }
 
 /// Where a search found something in a session.
@@ -103,6 +119,7 @@ pub fn digest(name: &str, about: &About, r: &Record) -> Digest {
         failed: 0,
         took_over: 0,
         login: None,
+        course: Vec::new(),
     };
     let mut sites = Vec::new();
     let mut visit = |h: Option<String>| {
@@ -120,6 +137,16 @@ pub fn digest(name: &str, about: &About, r: &Record) -> Digest {
     // Then it is no news that the step did not work.
     let mut explained = false;
     for e in r.entries.iter().flatten() {
+        let mark = match &e.event {
+            Event::Asked { .. } => Some(Mark::Asked),
+            Event::Blocked { .. } => Some(Mark::Stopped),
+            Event::Answered { outcome, .. } if *outcome == Outcome::Denied => Some(Mark::Stopped),
+            Event::TookOver => Some(Mark::Steered),
+            _ => None,
+        };
+        if let Some(m) = mark.filter(|_| d.course.len() < MAX_MARKS) {
+            d.course.push((m, d.steps));
+        }
         match &e.event {
             Event::Act { .. } | Event::Look { .. } => {
                 d.steps += 1;
@@ -175,7 +202,12 @@ pub fn digest(name: &str, about: &About, r: &Record) -> Digest {
             }
             Event::TookOver => d.took_over += 1,
             Event::SignedIn { error } => d.login = Some(error.is_none()),
-            Event::GaveBack | Event::Closed { .. } => {}
+            Event::GaveBack
+            | Event::Paused
+            | Event::WentOn
+            | Event::Told { .. }
+            | Event::Said { .. }
+            | Event::Closed { .. } => {}
         }
     }
     d.unanswered = open.len();
@@ -209,7 +241,12 @@ fn texts(e: &Event) -> Vec<&str> {
         Event::Passed { what, why, .. } | Event::Blocked { what, why } => vec![what, why],
         Event::SignedIn { error } => error.iter().map(|s| &**s).collect(),
         Event::Closed { why } => vec![why],
-        Event::Answered { .. } | Event::TookOver | Event::GaveBack => Vec::new(),
+        Event::Told { text } | Event::Said { text } => vec![text],
+        Event::Answered { .. }
+        | Event::TookOver
+        | Event::GaveBack
+        | Event::Paused
+        | Event::WentOn => Vec::new(),
     }
 }
 
@@ -246,6 +283,7 @@ pub fn find(name: &str, about: &About, r: &Record, words: &[String]) -> Option<F
     let known = [
         about.account.as_deref().unwrap_or_default(),
         &about.goal,
+        about.agent.as_deref().unwrap_or_default(),
         about.url.as_deref().unwrap_or_default(),
     ];
     let known = small(&known.join("\n"));
@@ -367,6 +405,10 @@ fn tell(e: &Event) -> String {
         Event::Blocked { what, why } => format!("STOPPED {what} ({why})"),
         Event::TookOver => "You took over".into(),
         Event::GaveBack => "You gave the page back".into(),
+        Event::Paused => "You paused the agent".into(),
+        Event::WentOn => "You let the agent go on".into(),
+        Event::Told { text } => format!("YOU WROTE:\n{text}"),
+        Event::Said { text } => format!("The agent wrote:\n{text}"),
         Event::SignedIn { error: None } => "Signed in with the stored login".into(),
         Event::SignedIn { error: Some(e) } => {
             format!("Signing in with the stored login did not work: {e}")
@@ -400,7 +442,14 @@ impl Record {
         };
         let _ = writeln!(out, "Account: {}", line(&account));
         if !a.goal.is_empty() {
-            let _ = writeln!(out, "The agent said it was for: {}", line(&a.goal));
+            let by = match a.task {
+                Some(_) => "Your task",
+                None => "The agent said it was for",
+            };
+            let _ = writeln!(out, "{by}: {}", line(&a.goal));
+        }
+        if let Some(n) = &a.agent {
+            let _ = writeln!(out, "Agent: {}", line(n));
         }
         let _ = writeln!(out, "Started: {} UTC", date(p.at));
         let health = match &self.health {
@@ -585,6 +634,17 @@ mod tests {
         assert_eq!((d.stopped, d.took_over, d.until), (1, 1, 18_000));
         // The page only said so itself.
         assert_eq!(d.login, None);
+        use Mark::{Asked, Steered, Stopped};
+        let course = [
+            (Asked, 1),
+            (Asked, 3),
+            (Stopped, 3),
+            (Asked, 4),
+            (Asked, 4),
+            (Stopped, 4),
+            (Steered, 4),
+        ];
+        assert_eq!(d.course, course);
         assert_eq!(
             d.kinds,
             [Kind::Delete, Kind::Payment, Kind::Send, Kind::Handoff]

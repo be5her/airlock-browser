@@ -6,11 +6,11 @@ const account = (alias: string, more: Partial<Account> = {}): Account => ({
   alias, home: `https://${alias}.test/`, sites: [`${alias}.test`], created: 100, saved: 1000, guard: "sensitive", login: null, ...more,
 });
 const past = (name: string, at: number, more: Partial<PastSession> = {}): PastSession => ({
-  name, at, open: false, session: name, account: "a", copy: false, goal: "", url: null, ...more,
+  name, at, open: false, session: name, account: "a", copy: false, goal: "", url: null, agent: null, task: null, ...more,
 });
 const digest = (name: string, until: number, login: boolean | null): [string, Digest] => [
   name,
-  { name, until: until * 1000, login, health: { state: "whole" }, steps: 0, sites: [], kinds: [], asked: 0, allowed: 0, refused: 0, unanswered: 0, help: 0, stopped: 0, failed: 0, tookOver: 0 },
+  { name, until: until * 1000, login, health: { state: "whole" }, steps: 0, sites: [], kinds: [], asked: 0, allowed: 0, refused: 0, unanswered: 0, help: 0, stopped: 0, failed: 0, tookOver: 0, course: [] },
 ];
 const session = (account: string, copy: boolean) => ({ id: `${account}${copy}`, account, copy }) as Session;
 

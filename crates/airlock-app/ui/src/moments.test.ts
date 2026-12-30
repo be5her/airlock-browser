@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { type Entry, momentOf, moments, neighbour, said, select, wordsIn } from "./replay";
+import { type Entry, momentOf, moments, neighbour, said, select, wordsIn } from "./moments";
 
 const entries: (Entry | null)[] = [
   { at: 1000, type: "act", steps: ["navigate https://a.test/"] },

@@ -1,11 +1,10 @@
 import type { Digest, Kind, PastSession } from "./api";
-import type { Mark } from "./replay";
+import type { Mark } from "./moments";
 import { count, dayName, hostOf, midnight, searchWords } from "./text";
 
 /** What must have happened in a session for it to be listed. */
 export type What =
-  | "" | "asked" | "allowed" | "refused" | "unanswered" | "help" | "stopped" | "failed" | "took-over" | "damaged"
-  | `kind:${Kind}`;
+  | "" | "asked" | "allowed" | "refused" | "unanswered" | "help" | "stopped" | "failed" | "took-over" | "expired" | "damaged";
 
 export interface HistoryFilters {
   query: string;
@@ -15,9 +14,13 @@ export interface HistoryFilters {
   /** Empty for any, `today`, `yesterday`, `week`, or a date such as 2026-12-28. */
   when: string;
   what: What;
+  /** What it wanted to do. */
+  kind: "" | Kind;
+  /** Whether the task was given in the app. */
+  from: "" | "here" | "outside";
 }
 
-export const ALL_SESSIONS: HistoryFilters = { query: "", account: "", site: "", when: "", what: "" };
+export const ALL_SESSIONS: HistoryFilters = { query: "", account: "", site: "", when: "", what: "", kind: "", from: "" };
 
 /** From when until when, in milliseconds since 1970. */
 export function span(when: string, now: number): [number, number] {
@@ -38,7 +41,7 @@ export function span(when: string, now: number): [number, number] {
   }
 }
 
-const WHAT: Record<Exclude<What, "" | `kind:${Kind}`>, (d: Digest) => boolean> = {
+const WHAT: Record<Exclude<What, "">, (d: Digest) => boolean> = {
   asked: (d) => d.asked > 0,
   allowed: (d) => d.allowed > 0,
   refused: (d) => d.refused > 0,
@@ -47,14 +50,9 @@ const WHAT: Record<Exclude<What, "" | `kind:${Kind}`>, (d: Digest) => boolean> =
   stopped: (d) => d.stopped > 0,
   failed: (d) => d.failed > 0,
   "took-over": (d) => d.tookOver > 0,
+  expired: (d) => d.login === false,
   damaged: (d) => d.health.state === "altered" || d.health.state === "cut-short",
 };
-
-function happened(d: Digest, what: What) {
-  if (!what) return true;
-  if (what.startsWith("kind:")) return d.kinds.includes(what.slice(5) as Kind);
-  return WHAT[what as keyof typeof WHAT](d);
-}
 
 /** Sites of a session, as far as they are known. */
 export function sitesOf(p: PastSession, d: Digest | undefined): string[] {
@@ -66,17 +64,18 @@ export function sitesOf(p: PastSession, d: Digest | undefined): string[] {
 /** Whether a session passes everything but the search. `null` while that is not known. */
 export function passes(p: PastSession, d: Digest | undefined, f: HistoryFilters, now: number): boolean | null {
   if (f.account === "none" ? p.account !== null : f.account && f.account !== `is:${p.account}`) return false;
+  if (f.from && (f.from === "here") !== (p.task !== null)) return false;
   const [from, to] = span(f.when, now);
   const until = p.open ? now : Math.max(p.at * 1000, d?.until ?? 0);
   if (p.at * 1000 >= to || until < from) return false;
-  if (!f.site && !f.what) return true;
+  if (!f.site && !f.what && !f.kind) return true;
   if (!d) return null;
-  return (!f.site || d.sites.includes(f.site)) && happened(d, f.what);
+  return (!f.site || d.sites.includes(f.site)) && (!f.what || WHAT[f.what](d)) && (!f.kind || d.kinds.includes(f.kind));
 }
 
 /** Whether the words are all in what the list itself shows. */
-export function listed(p: PastSession, d: Digest | undefined, query: string): boolean {
-  const says = [p.account ?? "", p.goal, p.url ?? "", ...sitesOf(p, d)].join("\n").toLowerCase();
+export function listed(p: PastSession, d: Digest | undefined, query: string, name = ""): boolean {
+  const says = [name, p.account ?? "", p.goal, p.url ?? "", p.agent ?? "", ...sitesOf(p, d)].join("\n").toLowerCase();
   return searchWords(query).every((w) => says.includes(w));
 }
 
@@ -101,13 +100,13 @@ export function allSites(digests: Iterable<Digest>): string[] {
 /** What the user should know about a session at a glance. */
 export function facts(d: Digest): { mark: Mark; text: string }[] {
   const all: [number, Mark, string][] = [
-    [d.refused, "refused", `you refused ${d.refused}`],
-    [d.allowed, "allowed", `you allowed ${d.allowed}`],
-    [d.unanswered, "unanswered", `${d.unanswered} without an answer`],
+    [d.refused, "refused", `You refused ${d.refused}`],
+    [d.allowed, "allowed", `Allowed ${d.allowed}`],
+    [d.unanswered, "unanswered", d.unanswered === 1 ? "No answer came" : `${d.unanswered} without an answer`],
     [d.stopped, "stopped", `Airlock stopped ${d.stopped}`],
-    [d.tookOver, "took-over", "you took over"],
-    [d.help, "helped", d.help === 1 ? "asked for your help" : `asked for your help ${d.help} times`],
-    [d.login === false ? 1 : 0, "sign-in-failed", "login expired"],
+    [d.tookOver, "took-over", "You steered"],
+    [d.help, "helped", d.help === 1 ? "Asked for help" : `Asked for help ${d.help} times`],
+    [d.login === false ? 1 : 0, "sign-in-failed", "Login expired"],
     [d.failed, "failed", `${count(d.failed, "step")} failed`],
   ];
   return all.filter(([n]) => n > 0).map(([, mark, text]) => ({ mark, text }));

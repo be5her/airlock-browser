@@ -33,6 +33,15 @@ export function dayName(ms: number, now = Date.now()) {
   return new Date(ms).toLocaleDateString("en", { weekday: "long", day: "numeric", month: "long", year });
 }
 
+/** The same in few words, for lists: `today`, `yesterday`, or such as `Dec 5`. */
+export function shortDay(ms: number, now = Date.now()) {
+  const day = midnight(ms);
+  if (day === midnight(now)) return "today";
+  if (day === midnight(now, -1)) return "yesterday";
+  const year = new Date(ms).getFullYear() === new Date(now).getFullYear() ? undefined : "numeric";
+  return new Date(ms).toLocaleDateString("en", { day: "numeric", month: "short", year });
+}
+
 const two = (n: number) => String(n).padStart(2, "0");
 
 /** Time of day, such as 14:05 or 14:05:09. */

@@ -29,6 +29,10 @@ pub struct Question {
     pub account: Option<String>,
     /// The agent's own words about what the session is for.
     pub goal: String,
+    /// The agent's name for itself.
+    pub agent: Option<String>,
+    /// The task it works on, if that was given in the app.
+    pub task: Option<String>,
     pub kind: Option<Kind>,
     /// What the agent is doing, in our words.
     pub action: String,
@@ -76,6 +80,8 @@ pub struct Pending {
     pub asked: u64,
     /// Whether the agent is still waiting. If not, it has to repeat the step.
     pub waiting: bool,
+    /// If not, the seconds for which it can still be answered.
+    pub left: Option<u64>,
     #[serde(flatten)]
     pub question: Question,
 }
@@ -182,6 +188,12 @@ impl Approvals {
         self.changed.send_modify(|n| *n += 1);
     }
 
+    /// Changes with every question and answer. Unlike [`Self::listen`] it does not promise that
+    /// somebody is there to answer.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
     /// Open questions, oldest first.
     pub fn pending(&self) -> Vec<Pending> {
         let mut st = self.inner.lock();
@@ -193,6 +205,7 @@ impl Approvals {
                 id: *id,
                 asked: e.asked,
                 waiting: e.waiting > 0,
+                left: (e.waiting == 0).then(|| KEPT.saturating_sub(e.made.elapsed()).as_secs()),
                 question: e.question.clone(),
             })
             .collect()

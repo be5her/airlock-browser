@@ -32,8 +32,21 @@ pub(crate) struct OpenDialog {
     pub sid: Arc<str>,
 }
 
+/// What an agent finds that wants to do something.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Pause {
+    #[default]
+    Off,
+    /// Its next step waits, for as long as its call can.
+    Hold,
+    /// Its next step fails, so that it can hear what the user has to say.
+    Refuse,
+}
+
 #[derive(Default)]
 pub(crate) struct Control {
+    pub pause: Pause,
     /// The user is steering. Agents have to wait.
     pub user: bool,
     /// The tab a running call had in use when the user took over. It goes on there.
@@ -76,6 +89,8 @@ pub struct TabInfo {
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub id: String,
+    /// Milliseconds since 1970.
+    pub started: u64,
     pub account: Option<String>,
     pub goal: String,
     /// It works on a copy of the account that cannot change anything.
@@ -85,6 +100,14 @@ pub struct SessionInfo {
     pub user: bool,
     /// The agent is in the middle of a step.
     pub busy: bool,
+    /// The user has told the agent to wait.
+    pub paused: bool,
+    /// The agent's name for itself.
+    pub agent: Option<String>,
+    /// The task it works on, if that was given in the app.
+    pub task: Option<String>,
+    /// How closely the agent is watched, if it is.
+    pub guard: Option<airlock_vault::Guard>,
     pub idle_seconds: u64,
     /// Kind, message and suggested answer of an open dialog.
     pub dialog: Option<(String, String, String)>,
@@ -147,9 +170,11 @@ pub enum UserInput {
 
 impl Session {
     pub fn info(&self) -> SessionInfo {
+        let guard = self.guard();
         let st = self.state.lock();
         SessionInfo {
             id: self.id.clone(),
+            started: st.started,
             account: self.account.get().map(|b| b.account().alias.clone()),
             goal: st.goal.clone(),
             copy: self.account.get().is_some_and(|b| b.snapshot),
@@ -164,6 +189,10 @@ impl Session {
                 .collect(),
             user: st.control.user,
             busy: st.acting,
+            paused: st.control.pause != Pause::Off,
+            agent: st.agent.clone(),
+            task: st.task.clone(),
+            guard,
             idle_seconds: st.last_used.elapsed().as_secs(),
             dialog: st
                 .control
@@ -171,6 +200,51 @@ impl Session {
                 .as_ref()
                 .map(|d| (d.kind.clone(), d.message.clone(), d.default.clone())),
             wants_file: st.control.chooser.is_some(),
+        }
+    }
+
+    /// The whole address of the page in use. Unlike all that agents are told, it may have
+    /// secrets in it: it is only for opening the page again.
+    pub fn place(&self) -> Option<String> {
+        let st = self.state.lock();
+        let t = st.tabs.get(&st.active)?;
+        t.url.starts_with("http").then(|| t.url.clone())
+    }
+
+    /// Whether it still has a browser.
+    pub fn is_open(&self) -> bool {
+        !self.state.lock().closed && !self.has_ended()
+    }
+
+    /// Lets the agent's next step wait, or go on.
+    pub fn set_pause(&self, pause: Pause) {
+        let before = std::mem::replace(&mut self.state.lock().control.pause, pause);
+        match (before, pause) {
+            (Pause::Off, Pause::Off) => {}
+            (Pause::Off, _) => self.log(Event::Paused),
+            (_, Pause::Off) => self.log(Event::WentOn),
+            _ => {}
+        }
+        self.told();
+    }
+
+    /// Waits until the agent may go on, for as long as its call can.
+    pub(crate) async fn unpaused(&self) -> Result<()> {
+        loop {
+            let mut changed = std::pin::pin!(self.changed());
+            changed.as_mut().enable();
+            let (pause, left) = {
+                let st = self.state.lock();
+                (st.control.pause, st.consent.patience())
+            };
+            if pause == Pause::Off {
+                return Ok(());
+            }
+            let waited = tokio::time::timeout(left, changed).await;
+            if pause == Pause::Refuse || waited.is_err() {
+                return Err(Error::new(Code::Paused, "the user has paused this session")
+                    .hint("this step was not done; try it again later, or ask the user"));
+            }
         }
     }
 
@@ -231,6 +305,8 @@ impl Session {
                 return;
             }
             st.last_used = std::time::Instant::now();
+            // Whoever hands the page back wants the agent to go on.
+            st.control.pause = Pause::Off;
             st.control.chooser = None;
             st.resume();
             push_notice(
@@ -249,6 +325,7 @@ impl Session {
             );
         }
         self.log(Event::GaveBack);
+        self.told();
         self.update_resource_rules();
         self.save_account_soon();
     }

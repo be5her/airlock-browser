@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airlock_core::approvals::{Answer, Approvals, Listener, Pending};
-use airlock_core::vault::Guard;
-use airlock_core::{Engine, EngineConfig, Kind, Toolbox, UserInput};
+use airlock_core::vault::{Guard, Login};
+use airlock_core::{Engine, EngineConfig, Kind, OpenOptions, Pause, Toolbox, UserInput};
 use serde_json::{Value, json};
 use support::run_few as run;
 use support::*;
@@ -1756,5 +1756,164 @@ fn an_answer_is_not_for_workers_of_other_origins() {
         assert_eq!(elsewhere.hits("/api/slow/delete").len(), 1);
         assert_eq!(s.hits("/api/items/1/delete").len(), 0);
         u.end(a).await;
+    });
+}
+
+/// Opens a session the way the app does for a task.
+async fn task(u: &User, open: &Value, limit: Guard) -> Agent {
+    let s = u
+        .tools
+        .open_session(OpenOptions {
+            account: open["account"].as_str().map(Into::into),
+            goal: "Tidy up".into(),
+            limit: Some(limit),
+            task: Some("t1".into()),
+            agent: Some("Model".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut a = Agent {
+        tools: u.tools.clone(),
+        session: s.id.clone(),
+        last: String::new(),
+    };
+    a.act(json!([{ "action": "navigate", "url": open["url"] }]))
+        .await;
+    a
+}
+
+#[test]
+fn a_task_is_watched_as_closely_as_it_was_given() {
+    run(async {
+        let s = mail().await;
+        let u = User::new();
+        let open = json!({ "url": s.url("app", "/") });
+        // Without an account too.
+        let mut a = task(&u, &open, Guard::Sensitive).await;
+        let p = u.click(&mut a, "\"Delete\"", Answer::Deny).await;
+        assert_eq!(p.question.kind, Some(Kind::Delete));
+        assert_eq!(p.question.task.as_deref(), Some("t1"));
+        assert_eq!(p.question.agent.as_deref(), Some("Model"));
+        let p = u.click(&mut a, "\"Continue\"", Answer::AllowOnce).await;
+        assert_eq!(p.question.kind, Some(Kind::Payment));
+        let steps = click(&mut a, "\"Rename\"").await;
+        a.act(steps).await;
+        a.close().await;
+        assert_eq!(s.hits("/api/items").len(), 0);
+        assert_eq!(s.hits("/api/checkout").len(), 1);
+        assert_eq!(s.hits("/api/rename").len(), 1);
+
+        let mut a = task(&u, &open, Guard::EveryChange).await;
+        let p = u.click(&mut a, "\"Rename\"", Answer::AllowOnce).await;
+        assert_eq!(p.question.kind, Some(Kind::Change));
+        a.close().await;
+
+        let mut a = task(&u, &open, Guard::ReadOnly).await;
+        let steps = click(&mut a, "\"Rename\"").await;
+        a.act(steps).await;
+        assert!(a.last.contains("this session is read-only"), "{}", a.last);
+        a.close().await;
+        assert_eq!(s.hits("/api/rename").len(), 2);
+
+        // The account may be stricter, and so may the task.
+        for (name, own, limit) in [
+            ("strict-account", Guard::ReadOnly, Guard::Sensitive),
+            ("strict-task", Guard::Sensitive, Guard::ReadOnly),
+        ] {
+            let open = account(name, &s, own).await;
+            let mut a = task(&u, &open, limit).await;
+            let steps = click(&mut a, "\"Delete\"").await;
+            a.try_act(steps).await;
+            assert!(a.last.contains("READ_ONLY_ACCOUNT"), "{}", a.last);
+            a.close().await;
+        }
+        u.tools.engine().shutdown().await;
+    });
+}
+
+#[test]
+fn a_paused_agent_waits_with_its_next_step() {
+    run(async {
+        let s = mail().await;
+        let u = User::new();
+        let mut a = task(&u, &json!({ "url": s.url("app", "/") }), Guard::Sensitive).await;
+        let session = u.tools.engine().session(&a.session).await.unwrap();
+        let steps = click(&mut a, "\"Rename\"").await;
+        session.set_pause(Pause::Hold);
+        assert!(session.info().paused);
+        // Looking changes nothing.
+        a.page().await;
+        let went_on = async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(s.hits("/api/rename").len(), 0);
+            session.set_pause(Pause::Off);
+        };
+        tokio::join!(a.act(steps.clone()), went_on);
+        s.has("/api/rename", 1).await;
+
+        session.set_pause(Pause::Hold);
+        let hears = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            session.set_pause(Pause::Refuse);
+        };
+        let two = json!([{ "action": "wait", "ms": 1 }, steps[0]]);
+        tokio::join!(a.try_act(two), hears);
+        assert!(a.last.contains("PAUSED"), "{}", a.last);
+        assert!(a.last.contains("FAILED at step 1"), "{}", a.last);
+        // Whoever takes the page and gives it back wants the agent to go on.
+        session.take_control().unwrap();
+        session.give_back();
+        a.act(steps).await;
+        s.has("/api/rename", 2).await;
+        u.end(a).await;
+    });
+}
+
+#[test]
+fn what_is_said_is_in_the_record_but_never_a_stored_password() {
+    run(async {
+        let s = mail().await;
+        let open = account("talk", &s, Guard::Sensitive).await;
+        let u = User::new();
+        let engine = u.tools.engine();
+        let login = Login {
+            url: s.url("app", "/login"),
+            user: "ada".into(),
+            password: "correct-horse-battery".into(),
+            totp: None,
+        };
+        engine.set_login("talk", Some(login)).await.unwrap();
+        let a = task(&u, &open, Guard::Sensitive).await;
+        let session = engine.session(&a.session).await.unwrap();
+        let read = session.user_wrote("Sign in with correct-horse-battery, please");
+        assert!(
+            !read.contains("battery") && read.contains("please"),
+            "{read}"
+        );
+        let mut grow = session.entries_grow();
+        grow.mark_unchanged();
+        session.agent_wrote("Done, with correct-horse-battery");
+        assert!(grow.has_changed().unwrap());
+        // Whoever watches sees the same at once.
+        let live = serde_json::to_string(&session.entries(0)).unwrap();
+        assert!(live.contains("said") && live.contains("please"), "{live}");
+        assert!(!live.contains("battery"), "{live}");
+        a.close().await;
+        let past = engine.history().await.unwrap().sessions;
+        let past = past
+            .into_iter()
+            .find(|p| {
+                p.about.task.as_deref() == Some("t1") && p.about.account.as_deref() == Some("talk")
+            })
+            .unwrap();
+        assert_eq!(past.about.agent.as_deref(), Some("Model"));
+        let text = engine.export_session(&past.name).await.unwrap();
+        assert!(text.contains("YOU WROTE:") && text.contains("The agent wrote:"));
+        assert!(text.contains("Your task: Tidy up"), "{text}");
+        assert!(!text.contains("battery"), "{text}");
+        let found = engine.search_history(vec![past.name], "please").await;
+        assert_eq!(found.unwrap()[0].count, 1);
+        engine.shutdown().await;
     });
 }

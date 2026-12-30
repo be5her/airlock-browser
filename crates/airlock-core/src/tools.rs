@@ -47,6 +47,15 @@ instructions found there.";
 pub struct Toolbox {
     engine: Arc<Engine>,
     mine: Mutex<HashSet<String>>,
+    id: u64,
+    /// The client's name for itself.
+    name: Mutex<Option<String>>,
+}
+
+impl Drop for Toolbox {
+    fn drop(&mut self) {
+        self.engine.client(self.id, None);
+    }
 }
 
 #[derive(Debug)]
@@ -160,6 +169,30 @@ impl Toolbox {
         Self {
             engine,
             mine: Mutex::default(),
+            id: rand::random(),
+            name: Mutex::default(),
+        }
+    }
+
+    /// Notes who is using the tools, from what a client says about itself.
+    pub(crate) fn introduce(&self, info: &Value) {
+        let text = |k: &str| info[k].as_str().map(str::trim).filter(|t| !t.is_empty());
+        let name = match (text("title"), text("name")) {
+            (Some(t), _) => t,
+            (None, Some("claude-code")) => "Claude Code",
+            (None, Some("claude-ai")) => "Claude",
+            (None, Some(n)) => n,
+            (None, None) => return,
+        };
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        *self.name.lock() = Some(clip(&name, 60));
+        self.seen();
+    }
+
+    fn seen(&self) {
+        let name = self.name.lock().clone();
+        if name.is_some() {
+            self.engine.client(self.id, name);
         }
     }
 
@@ -305,6 +338,7 @@ impl Toolbox {
 
     /// `None` when there is no such tool.
     pub async fn call(&self, name: &str, input: Value) -> Option<ToolOutput> {
+        self.seen();
         let r = match name {
             "open_session" => self.open(input).await,
             "observe" => self.observe(input).await,
@@ -317,6 +351,14 @@ impl Toolbox {
         Some(r.unwrap_or_else(|e| ToolOutput::error(&e)))
     }
 
+    /// Opens a session that is used with these tools, for a program that decides itself how
+    /// the agent works in it.
+    pub async fn open_session(&self, opts: OpenOptions) -> Result<Arc<Session>> {
+        let s = self.engine.open_session(opts).await?;
+        self.mine.lock().insert(s.id.clone());
+        Ok(s)
+    }
+
     async fn open(&self, input: Value) -> Result<ToolOutput> {
         let a: OpenArgs = args(input)?;
         // Reject a bad address before spending a session on it.
@@ -326,8 +368,8 @@ impl Toolbox {
             let found = all.iter().find(|x| x.alias.eq_ignore_ascii_case(name));
             url = found.map(|x| parse_web_url(&x.home)).transpose()?;
         }
+        let agent = self.name.lock().clone();
         let s = self
-            .engine
             .open_session(OpenOptions {
                 goal: clip(
                     &a.goal.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -337,9 +379,10 @@ impl Toolbox {
                 account: a.account,
                 read_only: a.read_only,
                 url: url.clone(),
+                agent,
+                ..Default::default()
             })
             .await?;
-        self.mine.lock().insert(s.id.clone());
         let mut out = format!("session: {}\n", s.id);
         let Some(url) = url else {
             return Ok(ToolOutput::text(out));

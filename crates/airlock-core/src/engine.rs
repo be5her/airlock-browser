@@ -1,7 +1,7 @@
 //! Owns the browser process, routes its events to sessions, and keeps a small
 //! pool of ready-made contexts.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -36,6 +36,23 @@ pub struct OpenOptions {
     /// Where the session will go first. Checked against the account's sites before
     /// any work is done; opening does not navigate.
     pub url: Option<url::Url>,
+    /// Watches the agent at least this closely, whatever the account says. It also counts
+    /// without an account.
+    pub limit: Option<Guard>,
+    /// How long a call waits for the user, if other than usual.
+    pub patience: Option<Duration>,
+    /// Who opens it, by the name they gave themselves.
+    pub agent: Option<String>,
+    /// The task it is for, if it was given in the app.
+    pub task: Option<String>,
+}
+
+/// A program that uses the tools from outside.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Client {
+    pub name: String,
+    /// Seconds since it last did something.
+    pub idle: u64,
 }
 
 pub struct Engine {
@@ -54,6 +71,8 @@ pub struct Engine {
     attempts: Arc<Attempts>,
     /// When old history was last deleted.
     pub(crate) tidied: Mutex<Option<Instant>>,
+    /// Those who said their name, and when they last did something.
+    clients: Mutex<BTreeMap<u64, (String, Instant)>>,
 }
 
 struct Browser {
@@ -123,6 +142,7 @@ impl Engine {
             signing: Mutex::default(),
             attempts: Arc::default(),
             tidied: Mutex::default(),
+            clients: Mutex::default(),
         });
         tokio::spawn(reap_idle(Arc::downgrade(&engine)));
         engine
@@ -130,6 +150,25 @@ impl Engine {
 
     pub fn config(&self) -> &EngineConfig {
         &self.cfg
+    }
+
+    /// The programs that are connected from outside, in the order they came.
+    pub fn clients(&self) -> Vec<Client> {
+        let all = self.clients.lock();
+        let one = |(name, at): &(String, Instant)| Client {
+            name: name.clone(),
+            idle: at.elapsed().as_secs(),
+        };
+        all.values().map(one).collect()
+    }
+
+    /// Notes that a client is there, or with `None` that it has left.
+    pub(crate) fn client(&self, id: u64, name: Option<String>) {
+        let mut all = self.clients.lock();
+        match name {
+            Some(n) => drop(all.insert(id, (n, Instant::now()))),
+            None => drop(all.remove(&id)),
+        }
     }
 
     /// Starts the browser ahead of the first request.
@@ -411,20 +450,31 @@ impl Engine {
             copy: opts.read_only,
             goal: opts.goal.clone(),
             url: opts.url.as_ref().map(|u| crate::redact::url(u.as_str())),
+            agent: opts.agent.clone(),
+            task: opts.task.clone(),
         };
         let sids: Vec<Arc<str>> = {
             let mut st = s.state.lock();
             st.goal = opts.goal;
+            st.agent = opts.agent;
+            st.task = opts.task;
             st.visual |= opts.visual;
+            st.started = crate::history::now_ms();
             st.last_used = std::time::Instant::now();
             st.tabs.values().map(|t| t.sid.clone()).collect()
         };
-        let signed_in = binding.is_some();
+        if let Some(p) = opts.patience {
+            *s.patience.lock() = p;
+        }
+        let watched = binding.is_some() || opts.limit.is_some();
+        if let Some(g) = opts.limit {
+            let _ = s.limit.set(g);
+        }
         if let Some(b) = binding {
             b.hide_stored_login().await;
             let _ = s.account.set(b);
         }
-        if opts.visual || signed_in {
+        if opts.visual || watched {
             for sid in sids {
                 s.apply_resource_rules(&sid);
             }
@@ -516,7 +566,6 @@ impl Engine {
         }
     }
 
-    /// Closes the browser and everything in it.
     /// Closes the window for signing in and keeps what was done in it.
     async fn end_signing_in(&self) {
         let engine = self.signing.lock().upgrade();
@@ -525,6 +574,7 @@ impl Engine {
         }
     }
 
+    /// Closes the browser and everything in it.
     pub async fn shutdown(&self) {
         self.end_signing_in().await;
         let b = self.browser.lock().await.take();

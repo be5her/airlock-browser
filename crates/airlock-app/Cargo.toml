@@ -10,22 +10,22 @@ publish.workspace = true
 default = ["tauri/custom-protocol"]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 # Written the way the Tauri command line rewrites it.
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+airlock-agent.workspace = true
 airlock-core.workspace = true
 parking_lot.workspace = true
-# The version and TLS that tauri-plugin-updater uses.
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "system-proxy"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+reqwest.workspace = true
+rustls.workspace = true
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["image-png", "tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"

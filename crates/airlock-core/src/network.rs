@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -33,6 +34,7 @@ pub(crate) struct PendingRequest {
     pub url: String,
     pub status: u16,
     pub json: bool,
+    pub since: Instant,
 }
 
 #[derive(Default)]
@@ -65,6 +67,14 @@ impl NetLog {
 
     pub fn is_open(&self, key: &RequestKey) -> bool {
         self.pending.contains_key(key)
+    }
+
+    /// Whether a tab waits for data it asked for after `since`. One that takes very long is
+    /// rather a page listening for news.
+    pub fn fetching(&self, tab: u32, since: Instant) -> bool {
+        const NEWS: Duration = Duration::from_secs(5);
+        let mut open = self.pending.values().filter(|p| p.tab == tab);
+        open.any(|p| p.since >= since && p.since.elapsed() < NEWS)
     }
 
     pub fn forget(&mut self, key: &RequestKey) {
@@ -181,6 +191,7 @@ mod tests {
                     url: "u".into(),
                     status: 200,
                     json: true,
+                    since: Instant::now(),
                 },
                 0,
                 Some(("x".repeat(100_000), String::new())),

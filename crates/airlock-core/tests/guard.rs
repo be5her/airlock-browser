@@ -1099,3 +1099,55 @@ fn what_is_chosen_by_name_is_judged_like_any_click() {
         u.end(a).await;
     });
 }
+
+#[test]
+fn each_click_of_a_choice_is_agreed_to_by_itself() {
+    run(async {
+        let s = site(|r| match r.path.split('?').next().unwrap() {
+            "/login" => html("<script>localStorage.a = 1</script>signed in"),
+            "/" => html(
+                r#"<button aria-haspopup=menu aria-expanded=false aria-controls=m onclick="m.hidden = !m.hidden">Delete</button>
+                <ul id=m role=menu hidden><li role=menuitem onclick="o.textContent += ' account'; m.hidden = true">Delete account permanently</li></ul>
+                <div role=combobox tabindex=0 aria-label=Bills aria-expanded=false aria-controls=l onclick="l.hidden = false">None</div>
+                <ul id=l role=listbox aria-multiselectable=true hidden><li role=option onclick="pay(this)">Pay $1</li><li role=option onclick="pay(this)">Pay $10000</li></ul>
+                <p id=o>done:</p><script>const pay = e => { e.setAttribute('aria-selected', true); o.textContent += ' ' + e.textContent; }</script>"#,
+            ),
+            _ => html("not found").status(404),
+        })
+        .await;
+        let open = account("each", &s, Guard::Sensitive).await;
+        let u = User::new();
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        for (what, values, kind, second, done) in [
+            (
+                "button \"Delete\"",
+                json!(["Delete account permanently"]),
+                Kind::Delete,
+                "Delete account permanently",
+                "done:",
+            ),
+            (
+                "combobox \"Bills\"",
+                json!(["Pay $1", "Pay $10000"]),
+                Kind::Payment,
+                "Pay $10000",
+                "done: Pay $1",
+            ),
+        ] {
+            let steps = json!([{ "action": "select", "ref": a.find(what), "values": values }]);
+            tokio::join!(a.try_act(steps), async {
+                let first = u.asked().await;
+                assert_eq!(first.question.kind, Some(kind));
+                assert!(u.approvals.answer(first.id, Answer::AllowOnce));
+                let next = u.asked().await;
+                assert_eq!(next.question.page.label, second);
+                assert!(u.approvals.answer(next.id, Answer::Deny));
+            });
+            assert!(a.last.contains("DECLINED"), "{}", a.last);
+            let t = a.page().await;
+            let line = t.lines().find(|l| l.contains("done:")).unwrap();
+            assert!(line.trim().ends_with(done), "{line}");
+        }
+        u.end(a).await;
+    });
+}

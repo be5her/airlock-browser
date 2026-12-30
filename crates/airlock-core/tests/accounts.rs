@@ -1050,3 +1050,45 @@ fn a_stored_login_goes_nowhere_else() {
             .unwrap();
     });
 }
+
+#[test]
+fn errors_about_lists_give_away_no_part_of_a_secret() {
+    run(async {
+        const FRESH: &str = "ghp_99Z8y7X6w5V4u3T2s1R0q9P8o7N6m5L4k3J2";
+        let s = site(|r| match r.path.split('?').next().unwrap() {
+            "/login" => html("signed in").header("Set-Cookie", &format!("sid={TOKEN}; HttpOnly; Path=/")),
+            // So long that a cut falls into the secret.
+            _ => html(&format!(
+                r#"<button aria-haspopup=listbox aria-controls=l onclick="l.hidden = false">Old</button>
+                <ul id=l role=listbox hidden><li role=option>Your production API credential token string is: {TOKEN}</li><li role=option>Next</li><li role=option>Next</li></ul>
+                <button aria-haspopup=listbox aria-controls=f onclick="localStorage.fresh = '{FRESH}'; f.innerHTML = '<li role=option>The key that has just been made for you is this: ' + localStorage.fresh; f.hidden = false">Fresh</button>
+                <ul id=f role=listbox hidden></ul>
+                <select aria-label=Native><option value=1>{pad} {TOKEN}<option value=2>{pad} {TOKEN}<option selected value="{pad} {TOKEN}">Same<option value=3>Same</select>"#,
+                pad = "x".repeat(84),
+            )),
+        })
+        .await;
+        sign_in("lists", &s.url("app", "/login"), &["app.localhost"]).await;
+        let mut a =
+            Agent::open_with(json!({ "account": "lists", "url": s.url("app", "/p") })).await;
+        let (old, fresh, native) = (a.find("\"Old\""), a.find("\"Fresh\""), a.find("\"Native\""));
+        for (r, what, code) in [
+            (&old, "Next", "AMBIGUOUS"),
+            (&old, "None", "OPTION_NOT_FOUND"),
+            (&fresh, "None", "OPTION_NOT_FOUND"),
+            (&native, "Same", "AMBIGUOUS"),
+            (&native, "None", "OPTION_NOT_FOUND"),
+        ] {
+            a.try_act(json!([{ "action": "select", "ref": r, "values": [what] }]))
+                .await;
+            assert!(a.last.contains(code), "{what}: {}", a.last);
+            for secret in [TOKEN, FRESH] {
+                for w in secret.as_bytes().windows(6) {
+                    let part = std::str::from_utf8(w).unwrap();
+                    assert!(!a.last.contains(part), "{what}: {part} in {}", a.last);
+                }
+            }
+        }
+        a.close().await;
+    });
+}

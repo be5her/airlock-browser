@@ -7,15 +7,16 @@ use serde_json::json;
 use support::*;
 
 /// Like Select2: opens on mousedown, its list hangs at the end of the body, options are
-/// `treeitem`s that take a mouseup, and a longer list loads the rest once it is scrolled.
+/// `treeitem`s that take a mouseup, and a longer list loads the rest once it is scrolled. While
+/// it loads, scrolling does nothing. Opened again, it first shows what it had before.
 const SELECT2: &str = r#"<script>
 let shut = () => {};
 function dropdown(id, label, load, group) {
   const box = document.body.appendChild(document.createElement('div'));
   box.innerHTML = `<span>${label}</span> <span role=combobox tabindex=0 aria-haspopup=true aria-expanded=false aria-label="${label}" id=${id} style="display:inline-block;width:200px;border:1px solid"><span class=v>Choose</span></span>`;
   const c = box.querySelector('[role=combobox]');
-  let list;
-  const close = () => { list?.remove(); list = null; c.setAttribute('aria-expanded', false); c.removeAttribute('aria-owns'); shut = () => {}; };
+  let list, had = '';
+  const close = () => { had = list?.innerHTML || ''; list?.remove(); list = null; c.setAttribute('aria-expanded', false); c.removeAttribute('aria-owns'); shut = () => {}; };
   c.onmousedown = async () => {
     if (list) return close();
     shut(); shut = close;
@@ -23,6 +24,7 @@ function dropdown(id, label, load, group) {
     list.id = 'list-' + id; list.setAttribute('role', 'tree');
     list.style = 'height:90px;width:200px;overflow-y:auto;margin:0;padding:0;list-style:none';
     c.setAttribute('aria-expanded', true); c.setAttribute('aria-owns', list.id);
+    list.innerHTML = had;
     let page = 0, busy = false;
     const more = async () => {
       if (busy || page < 0) return;
@@ -30,7 +32,7 @@ function dropdown(id, label, load, group) {
       const wait = list.appendChild(document.createElement('li'));
       wait.setAttribute('role', 'treeitem'); wait.setAttribute('aria-disabled', true); wait.textContent = 'Loading';
       const items = await load(page++);
-      wait.remove();
+      if (page === 1) list.replaceChildren(); else wait.remove();
       if (!items.length) page = -1;
       for (const [value, text, off] of items) {
         const li = list.appendChild(document.createElement('li'));
@@ -39,8 +41,10 @@ function dropdown(id, label, load, group) {
         else li.onmouseup = () => { c.querySelector('.v').textContent = text; c.dataset.value = value; out.textContent += ` ${id}=${value}`; close(); };
       }
       busy = false;
+      if (page > 0) near();
     };
-    list.onscroll = () => { if (list && list.scrollTop + list.clientHeight > list.scrollHeight - 30) more(); };
+    const near = () => { if (list && list.scrollTop + list.clientHeight > list.scrollHeight - 30) more(); };
+    list.onscroll = near;
     await more();
   };
 }
@@ -94,6 +98,13 @@ fn an_option_of_a_built_list_is_one_step() {
             .await;
         let t = a.page().await;
         assert!(t.contains("chosen: subject=2 lesson=23"), "{t}");
+        // Opened again, it is still loading when one looks.
+        for _ in 0..2 {
+            a.try_act(json!([pick(&lesson, "Lesson 4")])).await;
+            assert!(a.last.contains("AMBIGUOUS"), "{}", a.last);
+            assert!(a.last.contains("Escape"), "{}", a.last);
+            a.act(json!([pick(&lesson, "Lesson 23")])).await;
+        }
         a.act(json!([pick(&subject, "رياضيات")])).await;
         assert!(a.page().await.contains("subject=4"), "{}", a.last);
 
@@ -178,9 +189,14 @@ fn trees_fields_and_lists_that_take_several() {
             <ul id=d role=listbox aria-multiselectable=true hidden>
               <li role=option aria-selected=true onclick="flip(this)">Sunday</li><li role=option aria-selected=false onclick="flip(this)">Monday</li><li role=option aria-selected=false onclick="flip(this)">Tuesday</li></ul>
             <button onclick="this.textContent = 'pressed'">Plain</button>
+            <div role=combobox tabindex=0 aria-label=Floor aria-expanded=false aria-controls=f onclick="f.hidden = !f.hidden">Room 12</div><ul id=f role=listbox hidden><li role=option>Room 1</li></ul>
+            <div><label for=mt>Maths teacher</label><input id=mt role=combobox aria-expanded=false aria-controls=ml onmousedown="ml.hidden = !ml.hidden"></div><ul id=ml role=listbox hidden><li role=option>Maths</li></ul>
+            <div role=combobox tabindex=0 aria-label=Team aria-expanded=false aria-controls=tl onclick="tl.hidden = !tl.hidden"><span id=team>team</span></div>
+            <ul id=tl role=listbox aria-multiselectable=true hidden><li role=option onclick="add(this)">Ada</li><li role=option onclick="add(this)">Bob</li><li role=option onclick="add(this)">Cid</li></ul>
             <p id=o></p><script>
             // Names given with aria-label hide what a control shows.
-            new MutationObserver(() => { const t = 'topic ' + tv.textContent + ', city ' + cv.textContent; if (o.textContent !== t) o.textContent = t; }).observe(document.body, { subtree: true, childList: true, attributes: true });
+            new MutationObserver(() => { const t = 'topic ' + tv.textContent + ', city ' + cv.textContent + ', ' + team.textContent; if (o.textContent !== t) o.textContent = t; }).observe(document.body, { subtree: true, childList: true, attributes: true });
+            const add = o => { team.textContent += ' ' + o.textContent; tl.hidden = true; };
             const flip = o => o.setAttribute('aria-selected', o.getAttribute('aria-selected') !== 'true')</script>"#,
         )])
         .await;
@@ -212,6 +228,27 @@ fn trees_fields_and_lists_that_take_several() {
         assert!(a.last.contains("INVALID_VALUE"), "{}", a.last);
         a.try_act(json!([pick(&city, &["Riyadh", "Jeddah"])])).await;
         assert!(a.last.contains("INVALID_VALUE"), "{}", a.last);
+        // A name inside another, or in a label, is no sign that it was chosen.
+        a.page().await;
+        let (floor, topics) = (
+            a.find(r#"combobox "Floor""#),
+            a.find(r#"combobox "Maths teacher""#),
+        );
+        for (r, what) in [(&floor, "Room 1"), (&topics, "Maths")] {
+            a.try_act(json!([pick(r, &[what])])).await;
+            assert!(a.last.contains("INVALID_VALUE"), "{what}: {}", a.last);
+        }
+        // One that closes after each choice is opened again.
+        a.page().await;
+        let team = a.find(r#"combobox "Team""#);
+        a.act(json!([pick(&team, &["Ada", "Bob"])])).await;
+        assert!(a.page().await.contains("team Ada Bob"), "{}", a.last);
+        a.try_act(json!([pick(&team, &["Cid", "Zed"])])).await;
+        assert!(
+            a.last.contains("OPTION_NOT_FOUND") && a.last.contains("the first 1 of the values"),
+            "{}",
+            a.last
+        );
         // Nothing is clicked that does not claim to open a list.
         a.try_act(json!([pick(&plain, &["x"])])).await;
         assert!(a.last.contains("NOT_A_SELECT"), "{}", a.last);
@@ -225,7 +262,7 @@ fn native_lists_do_not_guess_between_equal_names() {
     run(async {
         let s = pages(&[(
             "/",
-            r#"<select aria-label=Plan onchange="o.textContent = 'got ' + value"><option value=0>None<optgroup label=Old><option value=a>Pro</optgroup><optgroup label=New><option value=b>Pro<option value=c disabled>Free</optgroup></select><p id=o></p>"#,
+            r#"<select aria-label=Plan onchange="o.textContent = 'got ' + value"><option value=0>None<optgroup label=Old><option value=a>Pro</optgroup><optgroup label=New><option value=b>Pro<option value=c disabled>Free</optgroup><option value=us>United States<option value=ca>Canada<option value=us>United States</select><p id=o></p>"#,
         )])
         .await;
         let mut a = Agent::open(&s.url("app", "/")).await;
@@ -245,6 +282,9 @@ fn native_lists_do_not_guess_between_equal_names() {
         a.try_act(json!([{ "action": "select", "ref": plan, "values": ["pro"], "nth": 3 }]))
             .await;
         assert!(a.last.contains("nth is 3, but only 2"), "{}", a.last);
+        // The same one twice is no choice.
+        a.act(pick("United States")).await;
+        assert!(a.page().await.contains("got us"), "{}", a.last);
         a.try_act(pick("Free")).await;
         assert!(a.last.contains("ELEMENT_DISABLED"), "{}", a.last);
         a.close().await;
@@ -315,6 +355,175 @@ fn a_click_can_name_what_an_earlier_step_brings() {
             a.try_act(json!([bad])).await;
             assert!(a.last.contains("BAD_REQUEST"), "{bad}: {}", a.last);
         }
+        a.close().await;
+    });
+}
+
+#[test]
+fn what_comes_late_is_waited_for() {
+    run(async {
+        let s = pages(&[
+            (
+                "/list",
+                // Asks for more only a while after it was moved.
+                r#"<button id=b aria-haspopup=listbox aria-expanded=false aria-controls=l onclick="l.hidden = false">Lesson</button>
+                <div id=l role=listbox hidden style="height:100px;overflow-y:auto"></div><p id=o></p><script>
+                let n = 0, t;
+                const more = () => { for (let i = 0; i < 10 && n < 30; i++, n++) { const d = l.appendChild(document.createElement('div')); d.setAttribute('role', 'option'); d.dataset.n = n; d.textContent = 'Lesson ' + (n === 27 ? 4 : n); d.onclick = () => { b.textContent = d.textContent; o.textContent = 'took ' + d.dataset.n; l.hidden = true; }; } };
+                more();
+                l.onscroll = () => { clearTimeout(t); t = setTimeout(() => { if (l.scrollTop + 110 > l.scrollHeight) more(); }, 200); };
+                </script>"#,
+            ),
+            (
+                "/dialog",
+                r#"<button onclick="setTimeout(() => dlg.hidden = false, +ms.value)">Add</button><input id=ms aria-label=Delay value=400>
+                <button onclick="o.textContent = 'page saved'">Save</button>
+                <div id=dlg role=dialog hidden><button onclick="o.textContent = 'dialog saved'">Save</button></div><p id=o></p>"#,
+            ),
+            (
+                "/tree",
+                r#"<style>i{display:inline-block;width:16px;height:16px;background:red}</style><p id=o></p>
+                <ul role=tree><li role=treeitem aria-label=Folder onclick="o.textContent = 'folder'"><i></i><ul role=group><li role=treeitem onclick="event.stopPropagation(); o.textContent = 'file'">One</li><li role=treeitem onclick="event.stopPropagation(); o.textContent = 'file'">Two</li><li role=treeitem onclick="event.stopPropagation(); o.textContent = 'file'">Three</li></ul></li></ul>"#,
+            ),
+        ])
+        .await;
+        let mut a = Agent::open(&s.url("app", "/list")).await;
+        let lesson = a.find(r#"button "Lesson""#);
+        a.try_act(json!([{ "action": "select", "ref": lesson, "values": ["Lesson 4"] }]))
+            .await;
+        assert!(a.last.contains("AMBIGUOUS"), "{}", a.last);
+        a.act(json!([{ "action": "select", "ref": lesson, "values": ["Lesson 4"], "nth": 2 }]))
+            .await;
+        assert!(a.page().await.contains("took 27"), "{}", a.last);
+
+        // The Save of the page is not the one that Add brings.
+        a.act(json!([{ "action": "navigate", "url": s.url("app", "/dialog") }]))
+            .await;
+        let both =
+            json!([{ "action": "click", "name": "Add" }, { "action": "click", "name": "Save" }]);
+        a.try_act(both.clone()).await;
+        assert!(a.last.contains("AMBIGUOUS"), "{}", a.last);
+        assert!(!a.page().await.contains("saved"), "{}", a.last);
+        // If none comes, it is said which one was taken.
+        a.act(json!([{ "action": "reload" }])).await;
+        let delay = a.find(r#"textbox "Delay""#);
+        a.act(json!([{ "action": "type", "ref": delay, "text": "99999" }]))
+            .await;
+        a.act(both).await;
+        assert!(a.last.contains("already there"), "{}", a.last);
+        assert!(a.page().await.contains("page saved"), "{}", a.last);
+
+        a.act(json!([{ "action": "navigate", "url": s.url("app", "/tree") }]))
+            .await;
+        let folder = a.find(r#"treeitem "Folder""#);
+        a.act(json!([{ "action": "click", "ref": folder }])).await;
+        assert!(a.page().await.contains("folder"), "{}", a.last);
+        a.close().await;
+    });
+}
+
+#[test]
+fn lists_of_every_make() {
+    run(async {
+        // `took` tells which one it was, by its place in the list.
+        const HEAD: &str = r#"<p id=o></p><script>
+            const took = (i, name) => { o.textContent = 'took ' + i; b.textContent = name; l.hidden = true; };
+            const row = (i, name) => { const d = l.appendChild(document.createElement('div')); d.setAttribute('role', 'option'); d.textContent = name; d.style.height = '20px'; d.onclick = () => took(i, name); return d; };
+            </script><button id=b aria-haspopup=listbox aria-controls=l onclick="l.hidden = false; window.opened?.()">Pick</button>"#;
+        const BOX: &str = r#"<div id=l role=listbox hidden style="height:100px;width:200px;overflow-y:auto;position:relative"></div>"#;
+        let page = |rest: &str| format!("{HEAD}{rest}");
+        // All rows are there, but only those in view are shown.
+        let hides = page(&format!(
+            r#"{BOX}<script>const all = [...Array(100)].map((_, i) => {{ const d = row(i, i === 50 ? 'Dup' : i ? 'Row ' + i : 'Dup'); d.style.cssText += 'position:absolute;top:' + i * 20 + 'px'; return d; }});
+            const end = l.appendChild(document.createElement('div')); end.style.height = '2000px';
+            l.onscroll = window.opened = () => all.forEach((d, i) => d.style.visibility = Math.abs(i * 20 - l.scrollTop) < 140 ? '' : 'hidden');</script>"#
+        ));
+        // Few rows, used in turn, so that later ones stand first in the document. Those at the
+        // top and at the end have the same names.
+        let turns = page(&format!(
+            r#"{BOX}<script>const name = i => ({{ 18: 'Target', 21: 'Target', 50: 'Special' }})[i] || (i < 10 || i > 88 ? 'Free' : 'Row ' + i);
+            const end = l.appendChild(document.createElement('div')); end.style.height = '2000px';
+            const pool = [...Array(10)].map(() => {{ const d = row(0, ''); d.style.cssText += 'position:absolute;top:0'; return d; }});
+            l.onscroll = window.opened = () => {{ const from = Math.min(90, Math.floor(l.scrollTop / 20)); for (let i = from; i < from + 10; i++) {{ const d = pool[i % 10]; d.textContent = name(i); d.style.transform = `translateY(${{i * 20}}px)`; d.onclick = () => took(i, name(i)); }} }};</script>"#
+        ));
+        // Its own list is still empty when another one is built anew.
+        let empty = page(
+            r#"<ul id=l role=listbox hidden></ul><ul id=x role=listbox aria-label=Other><li role=option>Wrong</li></ul>
+            <script>x.onclick = () => o.textContent = 'took the wrong one'; window.opened = () => { x.innerHTML = x.innerHTML; };</script>"#,
+        );
+        let unlinked = empty.replace(" aria-controls=l", "");
+        // Grows to the left once a longer one is loaded.
+        let right = page(
+            r#"<div style="position:relative;height:200px"><div id=l role=listbox hidden style="position:absolute;right:20px;height:100px;overflow-y:auto;white-space:nowrap"></div></div>
+            <script>row(0, 'Maths'); for (let i = 1; i < 10; i++) row(i, 'Row ' + i); l.onscroll = () => { l.onscroll = null; row(10, 'A much longer name than all of those that were there before'); };</script>"#,
+        );
+        // Shut by its height only.
+        let folded = page(
+            r#"<ul id=l role=listbox style="max-height:0;overflow:hidden;margin:0"></ul>
+            <script>row(0, 'One'); row(1, 'Two'); window.opened = () => l.style.maxHeight = '200px';</script>"#,
+        );
+        let folded_unlinked = folded.replace(" aria-controls=l", "");
+        let many_off = page(&format!(
+            r#"{BOX}<script>for (let i = 0; i < 53; i++) {{ const d = row(i, 'Slot'); if (i < 51) d.setAttribute('aria-disabled', true); }} for (let i = 53; i < 55; i++) row(i, 'Full').setAttribute('aria-disabled', true); for (let i = 55; i < 115; i++) row(i, 'Same');</script>"#
+        ));
+        // What was chosen shows only in the menu, which is gone then.
+        let radio = r#"<p id=o></p><button aria-haspopup=menu aria-controls=m onclick="m.hidden = false">Pick</button>
+            <ul id=m role=menu hidden><li role=menuitemradio onclick="o.textContent = 'took 0'; m.replaceChildren()">Newest</li></ul>"#;
+        // The first button in the item only unfolds it.
+        let tree = page(
+            r#"<ul id=l role=tree hidden><li role=treeitem onclick="took(0, 'Algebra')"><button onclick="event.stopPropagation(); o.textContent = 'took the button'"><svg width=16 height=16></svg></button><span>Algebra</span>
+            <ul role=group><li role=treeitem>Rings</li></ul></li></ul>"#,
+        );
+        for (made, html, want, nth, says) in [
+            ("hides", &hides, "Dup", None, "2 have that name"),
+            ("hides", &hides, "Dup", Some(2), "took 50"),
+            ("turns", &turns, "Target", Some(1), "took 18"),
+            ("turns", &turns, "Target", Some(2), "took 21"),
+            ("turns", &turns, "Special", None, "took 50"),
+            ("empty", &empty, "Wrong", None, "NOT_A_SELECT"),
+            ("unlinked", &unlinked, "Wrong", None, "NOT_A_SELECT"),
+            ("right", &right, "Maths", None, "took 0"),
+            ("folded", &folded, "Two", None, "took 1"),
+            ("folded_unlinked", &folded_unlinked, "Two", None, "took 1"),
+            ("many_off", &many_off, "Slot", None, "2 have that name"),
+            ("many_off", &many_off, "Slot", Some(2), "took 52"),
+            ("many_off", &many_off, "Full", None, "ELEMENT_DISABLED"),
+            ("many_off", &many_off, "Same", Some(55), "took 109"),
+            ("radio", &radio.to_string(), "Newest", None, "took 0"),
+            ("tree", &tree, "Algebra", None, "took 0"),
+        ] {
+            let html = html.clone();
+            let s = pages(&[("/", html.as_str())]).await;
+            let mut a = Agent::open(&s.url("app", "/")).await;
+            let r = a.find("button \"Pick\"");
+            a.try_act(json!([{ "action": "select", "ref": r, "values": [want], "nth": nth }]))
+                .await;
+            let said = a.last.clone();
+            let t = a.page().await;
+            assert!(
+                said.contains(says) || t.contains(says),
+                "{made}, {want} {nth:?}: {said}\n{t}"
+            );
+            assert!(!t.contains("took the"), "{made}: {t}");
+            assert_eq!(
+                said.contains("FAILED"),
+                !says.starts_with("took"),
+                "{made}: {said}"
+            );
+            a.close().await;
+        }
+
+        // The second one of a name can come late, too.
+        let s = pages(&[(
+            "/",
+            r#"<button onclick="setTimeout(() => d.hidden = false, 400)">Open</button><button>Edit</button>
+            <div id=d role=dialog hidden><button onclick="o.textContent = 'second'">Edit</button></div><p id=o></p>"#,
+        )])
+        .await;
+        let mut a = Agent::open(&s.url("app", "/")).await;
+        a.act(json!([{ "action": "click", "name": "Open" }, { "action": "click", "name": "Edit", "nth": 2 }]))
+            .await;
+        assert!(a.page().await.contains("second"), "{}", a.last);
         a.close().await;
     });
 }

@@ -1569,6 +1569,7 @@ impl Session {
                             url: str_of(&p["request"], "url").to_string(),
                             status: 0,
                             json: false,
+                            since: Instant::now(),
                         },
                     );
                 }

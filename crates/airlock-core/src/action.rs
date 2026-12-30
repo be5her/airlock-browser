@@ -1,5 +1,6 @@
 //! What an agent can do to a page, and what it is told afterwards.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -123,7 +124,7 @@ pub(crate) fn untrusted(body: &str) -> String {
     format!("<page untrusted=\"true\" id=\"{nonce:08x}\">\n{body}</page id=\"{nonce:08x}\">\n")
 }
 
-pub(crate) fn page_error(v: &Value, r: &str) -> Option<Error> {
+fn page_error(v: &Value, r: &str) -> Option<Error> {
     let code = Code::from_page(v["err"].as_str()?);
     // Role and code are ours; names, labels and options are the page's.
     let role = v["facts"]["role"].as_str().unwrap_or("element");
@@ -143,6 +144,7 @@ pub(crate) fn page_error(v: &Value, r: &str) -> Option<Error> {
         );
     }
     let matches = v["matches"].as_array().map_or(&[][..], Vec::as_slice);
+    let matches = &matches[..matches.len().min(50)];
     if !matches.is_empty() {
         detail.push_str(match code {
             Code::Ambiguous => "The ones of that name are: ",
@@ -292,6 +294,25 @@ impl Session {
         let _reset = Reset(self);
         self.state.lock().acting = true;
 
+        // What a step names may be meant to come from an earlier one.
+        let brings = |s: &Step| matches!(s.action.as_str(), "click" | "press" | "check" | "select");
+        let waits = |s: &Step| !matches!(s.action.as_str(), "type" | "scroll" | "hover");
+        let named: Vec<_> = (1..steps.len())
+            .filter(|i| {
+                steps[..*i]
+                    .iter()
+                    .rev()
+                    .find(|s| waits(s))
+                    .is_some_and(brings)
+            })
+            .filter_map(|i| steps[i].name.as_deref())
+            .collect();
+        let already = if named.is_empty() {
+            HashSet::new()
+        } else {
+            self.named_already(&named).await
+        };
+
         let mut error: Option<Error> = None;
         let mut done = 0;
         for step in steps {
@@ -321,7 +342,7 @@ impl Session {
                 self.allow_downloads(true).await;
             }
             let result = tokio::select! {
-                r = self.consented_step(step, quick) => r,
+                r = self.consented_step(step, quick, &already) => r,
                 () = self.probe() => unreachable!("goes on for ever"),
             };
             if step.download {
@@ -376,9 +397,14 @@ impl Session {
 
     /// Runs a step and waits for the user if it raised a question on the way: a dialog,
     /// or requests.
-    async fn consented_step(self: &Arc<Self>, step: &Step, quick: bool) -> Result<()> {
+    async fn consented_step(
+        self: &Arc<Self>,
+        step: &Step,
+        quick: bool,
+        already: &HashSet<String>,
+    ) -> Result<()> {
         let answers = self.state.lock().consent.answers;
-        let done = self.step(step, quick).await;
+        let done = self.step(step, quick, already).await;
         // What the user allows meanwhile starts only then, whether they still think now or
         // have just answered.
         let stopped = {
@@ -399,7 +425,7 @@ impl Session {
 
     /// Waits until the user has answered what stops the page, for as long as this tool
     /// call can.
-    async fn answers_in(&self) -> Result<()> {
+    pub(crate) async fn answers_in(&self) -> Result<()> {
         loop {
             let (held, dialog, left, what) = {
                 let c = &self.state.lock().consent;
@@ -904,7 +930,12 @@ impl Session {
         Ok(untrusted(&format!("{chunk}{tail}")))
     }
 
-    async fn step(self: &Arc<Self>, s: &Step, quick: bool) -> Result<()> {
+    async fn step(
+        self: &Arc<Self>,
+        s: &Step,
+        quick: bool,
+        already: &HashSet<String>,
+    ) -> Result<()> {
         if s.name.is_some() && s.action != "click" {
             return Err(Error::bad("name goes with click only; use ref"));
         }
@@ -928,7 +959,7 @@ impl Session {
             "click" => {
                 let mut s = s.clone();
                 if let Some(name) = &s.name {
-                    s.target = Some(self.find_named(tab, name, s.nth).await?);
+                    s.target = Some(self.find_named(tab, name, s.nth, already).await?);
                 }
                 let r = self.need_ref(tab, &s).await?;
                 self.click(tab, &s, &r).await?;
@@ -1011,7 +1042,8 @@ impl Session {
                         let v = self
                             .page_call(tab, &r.frame, &format!("focusOnly({})", r.n))
                             .await?;
-                        if let Some(e) = page_error(&v, s.target.as_deref().unwrap_or_default()) {
+                        let r_name = s.target.as_deref().unwrap_or_default();
+                        if let Some(e) = self.page_error(v, r_name).await {
                             return Err(e);
                         }
                         r.sid
@@ -1043,7 +1075,8 @@ impl Session {
                     format!("scrollBy({n}, {}, {pages})", json!(dir))
                 };
                 let v = self.page_call(tab, &frame, &call).await?;
-                if let Some(e) = page_error(&v, s.target.as_deref().unwrap_or("the page")) {
+                let what = s.target.as_deref().unwrap_or("the page");
+                if let Some(e) = self.page_error(v.clone(), what).await {
                     return Err(e);
                 }
                 if v["moved"] == 0 {
@@ -1315,10 +1348,33 @@ impl Session {
         call: &str,
     ) -> Result<Value> {
         let v = self.page_call(tab, &r.frame, call).await?;
-        match page_error(&v, s.target.as_deref().unwrap_or_default()) {
-            Some(e) => Err(e),
-            None => Ok(v),
+        if v["err"].is_null() {
+            return Ok(v);
         }
+        let target = s.target.as_deref().unwrap_or_default();
+        Err(self
+            .page_error(v.clone(), target)
+            .await
+            .unwrap_or_else(|| Error::new(Code::Internal, "the page gave no reason")))
+    }
+
+    /// What the page says went wrong. It is shortened there, and half a secret could not be
+    /// told from other text any more, so they are taken out first.
+    pub(crate) async fn page_error(&self, mut v: Value, r: &str) -> Option<Error> {
+        fn each(v: &mut Value, f: &impl Fn(String) -> String) {
+            match v {
+                Value::String(s) => *s = f(std::mem::take(s)),
+                Value::Array(a) => a.iter_mut().for_each(|v| each(v, f)),
+                Value::Object(o) => o.values_mut().for_each(|v| each(v, f)),
+                _ => {}
+            }
+        }
+        v["err"].as_str()?;
+        if self.account.get().is_some() {
+            self.refresh_secrets().await;
+            each(&mut v, &|s| self.scrub(s));
+        }
+        page_error(&v, r)
     }
 
     /// Scrolls the element into view and returns a point on it that is not
@@ -1349,7 +1405,8 @@ impl Session {
             if v.get("err").is_some() {
                 v["facts"] = json!({ "role": "element" });
             }
-            if let Some(e) = page_error(&v, s.target.as_deref().unwrap_or_default()) {
+            let target = s.target.as_deref().unwrap_or_default();
+            if let Some(e) = self.page_error(v.clone(), target).await {
                 return Err(e);
             }
             (x, y) = (c(&v, "x"), c(&v, "y"));
@@ -1422,7 +1479,7 @@ impl Session {
         let mut v = self
             .page_call(tab, &r.frame, &format!("detail({})", r.n))
             .await?;
-        if let Some(e) = page_error(&v, target) {
+        if let Some(e) = self.page_error(v.clone(), target).await {
             return Err(e);
         }
         if let Some(h) = v["href"].as_str() {

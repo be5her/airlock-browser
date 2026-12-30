@@ -155,9 +155,10 @@ async fn mail() -> Site {
             </script><button onclick="ask()">Ask</button><button onclick="window.open('/window')">Window</button>
             <button onclick="w.port.postMessage('{0}')">Shared</button>
             <button onclick="setTimeout(() => w.port.postMessage('{0}'), 2000)">Shared later</button>
+            <button onclick="setTimeout(() => w.port.postMessage('{0}'), 6000)">Shared at last</button>
             <button onclick="fetch('/api/slow/delete', {{ method: 'POST' }})">Delete slowly</button>
             <button onclick="o.textContent = confirm('Really delete it?') ? 'yes' : 'no'">It</button>
-            <button onclick="setTimeout(() => window.open('http://' + location.host.replace('app', 'other') + '/away'), 1200)">Away</button>"#,
+            <button onclick="setTimeout(() => window.open('http://' + location.host.replace('app', 'other') + '/away'), 3000)">Away</button>"#,
             r.path.split('?').nth(1).unwrap_or("all")
         )),
         "/shared.js" => typed(
@@ -1365,8 +1366,7 @@ fn a_call_goes_on_in_its_own_tab_after_the_user() {
             html(&format!(
                 "<h1>Page {}</h1><p id=k>keys 0</p><script>let n = 0;
                 addEventListener('keydown', () => k.textContent = 'keys ' + ++n)</script>
-                <button onclick=\"setTimeout(() => window.open('/popup'), 800)\">Soon</button>
-                <button onclick=\"setTimeout(() => window.open('/popup'), 2200)\">Later</button>",
+                <button onclick=\"setTimeout(() => window.open('/popup'), 3000)\">Later</button>",
                 r.path
             ))
         })
@@ -1438,59 +1438,50 @@ fn a_call_goes_on_in_its_own_tab_after_the_user() {
             assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
         }
         assert_eq!(u.approvals.pending().len(), before + 2);
-        // A window that a call opens while the user looks elsewhere leaves them there.
-        let steps = json!([{ "action": "click", "name": "Soon" }, { "action": "wait", "ms": 1800 }, { "action": "press", "key": "x" }]);
-        tokio::join!(a.act_in("t2", steps), async {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            session.take_control().unwrap();
-            let look = UserInput::SwitchTab { tab: 1 };
-            session.user_input(look).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(900)).await;
-            let shown = session.info().tabs.into_iter().find(|t| t.active);
-            assert_eq!(shown.unwrap().id, 1);
-            session.give_back();
-        });
-        assert!(
-            a.last.contains("Page /popup") && a.last.contains("keys 1"),
-            "{}",
-            a.last
-        );
-        // One that they open themselves in another tab is not for the call.
+        // Takes over, looks at a tab if one is given, and gives back when a window has opened.
+        let until_window = |to: Option<u32>| {
+            let session = session.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let before = session.info().tabs.len();
+                session.take_control().unwrap();
+                if let Some(tab) = to {
+                    let look = UserInput::SwitchTab { tab };
+                    session.user_input(look).await.unwrap();
+                }
+                while session.info().tabs.len() == before {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let shown = session.info().tabs.into_iter().find(|t| t.active);
+                session.give_back();
+                shown.unwrap().id
+            }
+        };
         let later = json!([{ "action": "click", "name": "Later" }]);
-        a.act_in("t1", later).await;
-        let steps = json!([{ "action": "wait", "ms": 3000 }, { "action": "press", "key": "x" }]);
-        tokio::join!(a.act_in("t2", steps), async {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            session.take_control().unwrap();
-            let look = UserInput::SwitchTab { tab: 1 };
-            session.user_input(look).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(2200)).await;
-            session.give_back();
-        });
+        let steps = json!([{ "action": "wait", "ms": 4500 }, { "action": "press", "key": "x" }]);
+        let in_window = |t: &str| t.contains("Page /popup") && t.contains("keys 1");
+        // A window that the tab of the call opens while the user looks elsewhere leaves them there.
+        a.act_in("t2", later.clone()).await;
+        let (_, shown) = tokio::join!(a.act_in("t2", steps.clone()), until_window(Some(1)));
+        assert_eq!(shown, 1);
+        assert!(in_window(&a.last), "{}", a.last);
+        // One that they open themselves in another tab is not for the call.
+        a.act_in("t1", later.clone()).await;
+        let (_, shown) = tokio::join!(a.act_in("t2", steps.clone()), until_window(Some(1)));
+        assert!(shown > 4, "{shown}");
         assert!(
             a.last.contains("Page /b") && !a.last.contains("this call goes on in it"),
             "{}",
             a.last
         );
-        // The same if they only look at the page that opens it.
-        let steps = json!([{ "action": "click", "name": "Later" }, { "action": "wait", "ms": 3200 }, { "action": "press", "key": "x" }]);
-        for named in [true, false] {
-            let user = async {
-                tokio::time::sleep(Duration::from_millis(1300)).await;
-                session.take_control().unwrap();
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                session.give_back();
-            };
-            match named {
-                true => tokio::join!(a.act_in("t2", steps.clone()), user).0,
-                false => tokio::join!(a.act(steps.clone()), user).0,
-            };
-            assert!(
-                a.last.contains("Page /popup") && a.last.contains("keys 1"),
-                "{}",
-                a.last
-            );
-        }
+        // The same as at first if they only look at the page that opens it.
+        a.act_in("t2", later.clone()).await;
+        tokio::join!(a.act_in("t2", steps.clone()), until_window(None));
+        assert!(in_window(&a.last), "{}", a.last);
+        a.act(later).await;
+        tokio::join!(a.act(steps), until_window(None));
+        assert!(in_window(&a.last), "{}", a.last);
         u.end(a).await;
     });
 }
@@ -1676,7 +1667,7 @@ fn what_a_window_did_is_told_in_the_tab_that_opened_it() {
         let away = json!([{ "action": "click", "name": "Away" }]);
         a.act_in("t2", away).await;
         assert!(!a.last.contains("blocked"), "{}", a.last);
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(Duration::from_millis(4500)).await;
         let t = a.observe(json!({ "tab": "t1" })).await;
         assert!(!t.contains("blocked") && !t.contains("/away"), "{t}");
         let t = a.observe(json!({ "tab": "t2" })).await;
@@ -1733,7 +1724,7 @@ fn a_late_request_of_a_shared_worker_is_asked_about() {
     run(async {
         let s = mail().await;
         let (u, mut a) = two_beside("late", &s, 6000).await;
-        let later = json!([{ "action": "click", "name": "Shared later" }]);
+        let later = json!([{ "action": "click", "name": "Shared at last" }]);
         a.act_in("t2", later).await;
         let ask = json!([{ "action": "click", "name": "Ask", "dialog": "accept" }]);
         tokio::join!(a.act_in("t1", ask), u.answer("delete 1", Answer::AllowOnce));

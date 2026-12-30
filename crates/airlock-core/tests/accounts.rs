@@ -474,6 +474,14 @@ fn credentials_cannot_be_pieced_together() {
             let t = a.observe(json!({ "mode": "network", "find": guess })).await;
             assert!(t.contains("no matching"), "{guess}: {t}");
         }
+        for guess in [
+            "See ghs_16C7e42F292c6912E77…",
+            "See ghs_16C7e42F292c6912E78…",
+        ] {
+            a.try_act(json!([{ "action": "click", "name": guess }]))
+                .await;
+            assert!(a.last.contains("ELEMENT_NOT_FOUND"), "{guess}: {}", a.last);
+        }
         a.act(json!([{ "action": "wait", "text": "HERE" }])).await;
         // Nor may a cut through the middle give away a part.
         let list = a.observe(json!({ "mode": "network" })).await;

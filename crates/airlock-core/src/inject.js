@@ -87,12 +87,12 @@
     return SECRET_NAME.test(`${el.name} ${el.id} ${el.placeholder || ''} ${nameOf(el)}`);
   };
 
-  const labelText = (el) => {
+  const labelText = (el, without) => {
     let out = '';
     const visit = (n) => {
       if (out.length > 400) return;
       if (n.nodeType === 3) { out += n.data; return; }
-      if (n.nodeType !== 1 || SKIP.has(n.tagName)) return;
+      if (n.nodeType !== 1 || SKIP.has(n.tagName) || without && n.matches(without)) return;
       if (n.tagName === 'SELECT' || n.tagName === 'TEXTAREA') return;
       const al = n.getAttribute('aria-label');
       if (al) { out += ' ' + al + ' '; return; }
@@ -155,6 +155,15 @@
     if (el.isContentEditable && !el.parentElement?.isContentEditable) return 'textbox';
     return '';
   };
+
+  // What lists that pages build themselves consist of.
+  const OPTIONS = '[role=option],[role=treeitem],[role=menuitem],[role=menuitemradio]';
+  const LISTS = '[role=listbox],[role=tree],[role=menu]';
+  const NESTED = `${OPTIONS},[role=group]`;
+  // An item of a tree can hold those below it.
+  const holdsOptions = (el) => el.matches(OPTIONS) && !!el.querySelector(OPTIONS);
+  const ownName = (el) => clean(holdsOptions(el) && !el.hasAttribute('aria-label') && !el.hasAttribute('aria-labelledby')
+    ? labelText(el, NESTED) || el.title : nameOf(el)).trim();
 
   const isDisabled = (el) => el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true' || !!el.closest('[inert]');
 
@@ -259,7 +268,8 @@
     return positioned && (r.right + scrollX < -200 || r.bottom + scrollY < -200 || r.left + scrollX > innerWidth * 4);
   };
 
-  const snap = () => {
+  // `found` gets every element that has a ref in the text, with its role.
+  const snap = (found) => {
     sweep();
     const active = deepActive();
     const lines = [];
@@ -346,6 +356,7 @@
         const leaf = native || role === 'textbox' || (name.length <= 100 && !el.querySelector(INTERACTIVE) &&
           !(el.shadowRoot || el).querySelector('h1,h2,h3,h4,p,li,table'));
         if (sized || native || tag === 'A') {
+          if (!leaf || name || role !== 'clickable') found?.push([el, role]);
           if (!leaf) {
             buf += ' ' + token(el, role, el.getAttribute('aria-label') || '') + ' ';
             walkChildren(el, { vis, ptr: true });
@@ -587,11 +598,35 @@
     return { fields, context: box && box !== f ? clip(clean(box.innerText || '').trim(), 500) : '' };
   };
 
+  // Where an item's own text and pictures are, without those of the items in it.
+  const ownRects = (el) => {
+    const out = [];
+    const range = document.createRange();
+    const visit = (n) => {
+      if (n.nodeType === 3 && n.data.trim()) { range.selectNodeContents(n); out.push(...range.getClientRects()); }
+      if (n.nodeType !== 1 || n.matches(NESTED)) return;
+      if (/^(img|svg)$/i.test(n.tagName)) out.push(rectOf(n));
+      else for (const c of childNodesOf(n)) visit(c);
+    };
+    for (const c of childNodesOf(el)) visit(c);
+    return out;
+  };
+
   const point = async (n) => {
     const el = resolve(n);
     if (!el) return { err: 'STALE_REF' };
+    // Moving the page can close a list, so an option is only moved within it if that will do.
+    if (el.matches(OPTIONS)) {
+      const r = await pointAt(el, 'nearest');
+      if (r.err !== 'ELEMENT_OBSCURED' && r.err !== 'ELEMENT_NOT_VISIBLE') return r;
+    }
+    return pointAt(el, 'center');
+  };
+  const pointAt = async (el, block) => {
     const f = facts(el);
     if (f.disabled) return { err: 'ELEMENT_DISABLED', facts: f };
+    const holds = holdsOptions(el);
+    const within = (a, hit) => composedContains(a, hit) && (!holds || hit.closest(OPTIONS) === el);
     let target = el;
     // Custom checkboxes hide the real input and style its label.
     if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) {
@@ -599,14 +634,14 @@
       const cs = getComputedStyle(el);
       if ((r.width < 2 || r.height < 2 || parseFloat(cs.opacity) < 0.05 || cs.visibility !== 'visible') && el.labels?.length) target = el.labels[0];
     }
-    target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    target.scrollIntoView({ block, inline: block, behavior: 'instant' });
     let r;
     let prev = null;
     // Wait for the element to stop moving.
     for (let i = 0; i < 25; i++) {
       await tick();
       if (!target.isConnected) return { err: 'STALE_REF' };
-      const rs = [...target.getClientRects()].filter((q) => q.width > 0 && q.height > 0);
+      const rs = (holds ? ownRects(el) : [...target.getClientRects()]).filter((q) => q.width > 0 && q.height > 0);
       r = rs[0] || null;
       if (r && prev && Math.abs(r.x - prev.x) < 1 && Math.abs(r.y - prev.y) < 1 && Math.abs(r.width - prev.width) < 1) break;
       prev = r;
@@ -621,7 +656,7 @@
       sawViewport = true;
       const hit = deepHit(x, y);
       if (!hit) continue;
-      if (composedContains(target, hit) || composedContains(el, hit)) return { x, y, facts: f };
+      if (within(target, hit) || within(el, hit)) return { x, y, facts: f };
       // Clicking anywhere on its label works a control just as well.
       if ([...(el.labels || [])].some((l) => composedContains(l, hit))) return { x, y, facts: f };
       obscured = obscured || hit;
@@ -754,26 +789,261 @@
     return { ok: true, matches: clean(got).trim() === clean(v).trim(), empty: !got };
   };
 
-  const selectOption = (n, wanted) => {
+  // Which of `all` are called `want`. The way it is written counts only when it tells some
+  // of them apart.
+  const same = (t) => clean(t).normalize('NFKC').trim().toLowerCase();
+  const called = (all, want, namesOf = (o) => [o.name]) => {
+    const exact = clean(want).trim();
+    const loose = same(want);
+    const hits = all.filter((o) => namesOf(o).includes(exact));
+    return hits.length ? hits : all.filter((o) => namesOf(o).some((t) => same(t) === loose));
+  };
+  // The agent sees long names shortened.
+  const shortened = (all, want) => {
+    const start = /^(.{20,})\u2026$/.exec(same(want))?.[1];
+    return start ? all.filter((o) => same(o.name).startsWith(start)) : [];
+  };
+
+  const selectOption = (n, wanted, nth) => {
     const el = resolve(n);
     if (!el) return { err: 'STALE_REF' };
     const f = facts(el);
     if (el.tagName !== 'SELECT') return { err: 'NOT_A_SELECT', facts: f };
     if (f.disabled) return { err: 'ELEMENT_DISABLED', facts: f };
     const opts = [...el.options];
-    const norm = (s) => clean(s).trim().toLowerCase();
+    const label = (o) => clean(o.label).trim();
+    const off = (o) => o.disabled || !!o.closest('optgroup')?.disabled;
     const picked = [];
     for (const w of wanted) {
-      const o = opts.find((x) => x.value === w) || opts.find((x) => clean(x.label).trim() === w) ||
-        opts.find((x) => norm(x.label) === norm(w));
-      if (!o || o.disabled) return { err: 'OPTION_NOT_FOUND', options: opts.slice(0, 200).map((x) => clip(clean(x.label).trim(), 60)) };
-      picked.push(o);
+      const all = called(opts, w, (o) => [o.value, label(o)]);
+      const hits = all.filter((o) => !off(o));
+      if (!hits.length) return { err: all.length ? 'OPTION_DISABLED' : 'OPTION_NOT_FOUND', facts: f, options: opts.slice(0, 200).map(label) };
+      if (hits.length > 1 && !nth || nth > hits.length) {
+        const about = (o) => [o.closest('optgroup')?.label, `value ${JSON.stringify(clip(clean(o.value), 80))}`].filter(Boolean).join(', ');
+        return { err: 'AMBIGUOUS', facts: f, nth, matches: hits.slice(0, 50).map((o) => ({ name: label(o), role: 'option', near: about(o) })), count: hits.length };
+      }
+      picked.push(hits[nth ? nth - 1 : 0]);
     }
     if (el.multiple) for (const o of opts) o.selected = picked.includes(o);
     else el.selectedIndex = picked[0].index;
     fire(el, 'input');
     fire(el, 'change');
     return { ok: true };
+  };
+
+  // Every element the agent could click that is called `want`. Of one inside another, only
+  // the inner one: a click on it is a click on both.
+  const named = (want) => {
+    const found = [];
+    snap(found);
+    const all = found.map(([el, role]) => ({ el, role, name: ownName(el) })).filter((o) => o.name);
+    let hits = called(all, want);
+    if (!hits.length) hits = shortened(all, want);
+    hits = hits.filter((o) => !hits.some((x) => x !== o && composedContains(o.el, x.el)));
+    const part = same(want);
+    const close = hits.length ? [] : all.filter((o) => same(o.name).includes(part)).slice(0, 10);
+    const tell = (o) => ({ ref: `${tagOfDoc}${idOf(o.el)}`, role: o.role, name: o.name, near: around(o.el), disabled: isDisabled(o.el) });
+    return { hits: hits.slice(0, 50).map(tell), count: hits.length, close: close.map(tell) };
+  };
+  // What tells an element from others of its name.
+  const around = (el) => {
+    const own = ownName(el);
+    for (let b = el.parentElement; b; b = b.parentElement) {
+      if (!b.matches('tr,[role=row],li,article,fieldset,section,form,dialog,[role=dialog],[role=group],[role=treeitem]')) continue;
+      const t = b.matches(OPTIONS) ? ownName(b) : clean(b.getAttribute('aria-label') || labelText(b)).trim();
+      if (t && t !== own) return clip(t, 400);
+    }
+    return '';
+  };
+
+  // Dropdowns that the page builds itself: a control that opens a list, which can be anywhere
+  // in the document, and hold only what is in view or has been loaded.
+  // Element -> what is known about its list.
+  const pickers = new WeakMap();
+  const shown = (el) => { const r = rectOf(el); return r.width > 0 && r.height > 0 && seen(el); };
+  const shownOptions = () => {
+    const roots = [document];
+    for (const r of roots) for (const el of r.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+    return roots.flatMap((r) => [...r.querySelectorAll(OPTIONS)]).filter(shown);
+  };
+  const listOf = (o) => { let l = o; for (let p = o; p; p = p.parentElement) if (p.matches(LISTS)) l = p; return l; };
+  // The element that says it opens a list: the one given, or one just inside or around it.
+  const CONTROL = '[role=combobox],[aria-haspopup],[aria-expanded]';
+  const controlOf = (el) => {
+    const is = (c) => c.matches(CONTROL) && !c.matches(OPTIONS)
+      && (attr(c, 'role') === 'combobox' || c.hasAttribute('aria-expanded') || /^(true|listbox|tree|menu)$/.test(attr(c, 'aria-haspopup')));
+    if (el.matches(OPTIONS)) return null;
+    if (is(el)) return el;
+    const inside = [...el.querySelectorAll(CONTROL)].filter(is);
+    const boxes = inside.filter((c) => attr(c, 'role') === 'combobox');
+    if (boxes.length === 1 || inside.length === 1) return boxes[0] || inside[0];
+    for (let c = el.parentElement, i = 0; c && i < 3; c = c.parentElement, i++) if (is(c)) return c;
+    return null;
+  };
+  // The options of the list that the control names as its own.
+  const linked = (el, c) => {
+    const from = [c, el, ...c.querySelectorAll('[aria-controls],[aria-owns]')];
+    const ids = from.flatMap((x) => `${attr(x, 'aria-controls') || ''} ${attr(x, 'aria-owns') || ''}`.split(/\s+/)).filter(Boolean);
+    const lists = [...new Set(ids)].map((id) => c.getRootNode().getElementById?.(id) || document.getElementById(id)).filter(Boolean);
+    return [...new Set(lists.flatMap((l) => [...l.querySelectorAll(OPTIONS)]))].filter(shown);
+  };
+  // Without such a link, it is the options that were not there before.
+  const optionsOf = (el, p) => {
+    const own = linked(el, p.control);
+    return own.length ? own : shownOptions().filter((o) => !p.before.has(o) && !composedContains(o, el));
+  };
+  // What the control shows, not counting its list.
+  const says = (el, c) => {
+    const inner = composedContains(el, c) ? el : c;
+    const values = [inner, ...inner.querySelectorAll('input')].map((x) => (typeof x.value === 'string' && !isSecret(x) ? x.value : ''));
+    let text = '';
+    // Beside a bare field, its value often stands in the element around it.
+    for (let b = inner, i = 0; b && !text && i < 4; b = b.parentElement, i++) {
+      if (b !== inner && [...b.querySelectorAll(`select,textarea,${CONTROL}`)].some((x) => !composedContains(inner, x) && !composedContains(x, inner))) break;
+      text = labelText(b, `${LISTS},${OPTIONS}`);
+    }
+    return clean([...values, text].join(' ')).trim();
+  };
+
+  // Gets ready to choose from the list of an element. Says whether it is open already, which
+  // is only so if one can tell that a list is the one of this element and not of another.
+  const picker = (n) => {
+    const el = resolve(n);
+    if (!el) return { err: 'STALE_REF' };
+    const f = facts(el);
+    const control = controlOf(el);
+    if (!control) return { err: 'NOT_A_SELECT', facts: f };
+    if (f.disabled || isDisabled(control)) return { err: 'ELEMENT_DISABLED', facts: f };
+    const p = { control, before: new WeakSet(), seen: [], box: null, said: '' };
+    let open = linked(el, control).length > 0;
+    if (!open) {
+      const all = shownOptions();
+      const old = pickers.get(el);
+      if (old && all.some((o) => old.mine.has(o))) {
+        // Still open from an earlier step.
+        p.before = old.before;
+        open = true;
+      } else for (const o of all) p.before.add(o);
+    }
+    p.mine = new WeakSet();
+    pickers.set(el, p);
+    return { ok: true, open, expanded: attr(control, 'aria-expanded') === 'true' };
+  };
+
+  const scrolls = (e) => e.scrollHeight > e.clientHeight + 4 && /(auto|scroll|overlay)/.test(getComputedStyle(e).overflowY);
+  const placeOf = (o, box) => {
+    const r = rectOf(o);
+    return box ? [r.left, r.top - rectOf(box).top + box.scrollTop] : [r.left, r.top + scrollY];
+  };
+  const near = (a, b) => Math.abs(a[0] - b[0]) < 4 && Math.abs(a[1] - b[1]) < 4;
+
+  // Adds the options there are now to those seen before. With `fresh`, starts anew.
+  const readOptions = async (n, fresh) => {
+    const el = resolve(n);
+    const p = el && pickers.get(el);
+    if (!p) return { err: 'STALE_REF' };
+    let now = optionsOf(el, p);
+    // Lists slide in, and places tell apart what looks the same.
+    for (let i = 0, last = null; now.length && i < 25; i++) {
+      const at = rectOf(now[0]);
+      if (last && Math.abs(at.y - last.y) < 1 && Math.abs(at.x - last.x) < 1 && at.height === last.height) break;
+      last = at;
+      await tick();
+      now = optionsOf(el, p);
+    }
+    if (fresh) { p.seen = []; p.names = new Map(); }
+    p.box = null;
+    if (now.length) {
+      const edge = listOf(now[0]).parentElement?.parentElement;
+      for (let b = now[0].parentElement; b && b !== document.body && !composedContains(b, p.control); b = b.parentElement) {
+        if (scrolls(b)) { p.box = b; break; }
+        if (b === edge) break;
+      }
+    }
+    const top = p.box ? p.box.scrollTop : 0;
+    // Lists that draw only what is in view use their elements again, or drop them.
+    const kept = p.seen.every((s) => s.disabled || s.el.isConnected && ownName(s.el) === s.name);
+    let added = 0;
+    let before = '';
+    for (const o of now) {
+      p.mine.add(o);
+      const name = ownName(o);
+      const at = placeOf(o, p.box);
+      const twins = p.names.get(name) || [];
+      const old = twins.find((s) => near(s.at, at)) || twins.find((s) => s.el === o && s.top === top);
+      if (old) Object.assign(old, { el: o, at, top, disabled: isDisabled(o) });
+      else {
+        const group = o.parentElement?.closest(NESTED);
+        const entry = {
+          el: o, name, at, top, disabled: isDisabled(o), role: roleOf(o),
+          near: [group && (group.matches(OPTIONS) ? ownName(group) : clean(nameOf(group)).trim()), o.title !== name && clean(o.title).trim(), before && `after ${quote(before, 60)}`].filter(Boolean).join(', '),
+        };
+        p.names.set(name, [...twins, entry]);
+        p.seen.push(entry);
+        added++;
+      }
+      before = name;
+    }
+    const busy = now.some((o) => listOf(o).getAttribute('aria-busy') === 'true');
+    return {
+      ok: true, kept, added, count: p.seen.length, ready: !busy && now.some((o) => !isDisabled(o)), rolls: !!p.box,
+      many: now.some((o) => listOf(o).getAttribute('aria-multiselectable') === 'true'),
+    };
+  };
+
+  const shownOptionIn = (b) => [...b.querySelectorAll(OPTIONS)].find(shown);
+  // Moves the list: to its top, its bottom, a page on, or a place.
+  const rollOptions = async (n, to) => {
+    const el = resolve(n);
+    const b = el && pickers.get(el)?.box;
+    if (!b) return { moved: false };
+    const from = b.scrollTop;
+    const top = to === 'top' ? 0 : to === 'bottom' ? b.scrollHeight : to === 'on' ? from + Math.max(20, b.clientHeight - rectOf(shownOptionIn(b) || b).height, b.clientHeight / 2) : to;
+    b.scrollTo({ top, behavior: 'instant' });
+    // The page hears of it with the next frame, and mostly draws in that one or the one after.
+    await tick();
+    await tick();
+    return { moved: Math.abs(b.scrollTop - from) >= 1 };
+  };
+
+  const optionsCalled = (n, want) => {
+    const el = resolve(n);
+    const p = el && pickers.get(el);
+    if (!p) return { err: 'STALE_REF' };
+    let hits = called(p.seen, want);
+    if (!hits.length) hits = shortened(p.seen, want);
+    return {
+      hits: hits.slice(0, 50).map((s) => ({ i: p.seen.indexOf(s), name: s.name, role: s.role, near: clip(s.near, 400), disabled: s.disabled })),
+      count: hits.length, options: p.seen.slice(0, 200).map((s) => s.name),
+    };
+  };
+
+  // The ref of an option that was seen, or where the list has to be for it to be there.
+  const optionAt = (n, i) => {
+    const el = resolve(n);
+    const p = el && pickers.get(el);
+    const s = p?.seen[i];
+    if (!s) return { err: 'STALE_REF' };
+    p.said = says(el, p.control);
+    const there = s.el.isConnected && shown(s.el) && ownName(s.el) === s.name && near(placeOf(s.el, p.box), s.at);
+    return there ? { ref: `${tagOfDoc}${idOf(s.el)}`, on: isOn(s.el) } : { top: s.top };
+  };
+  const isOn = (o) => attr(o, 'aria-selected') === 'true' || attr(o, 'aria-checked') === 'true';
+
+  // Whether the control took the option that was clicked.
+  const tookOption = (n, i) => {
+    const el = resolve(n);
+    const p = el && pickers.get(el);
+    const s = p?.seen[i];
+    if (!s) return { gone: true };
+    const now = says(el, p.control);
+    return {
+      // Commands leave no trace in what opened them.
+      command: s.role === 'menuitem',
+      shows: same(now).includes(same(s.name)),
+      changed: now !== p.said,
+      on: s.el.isConnected && isOn(s.el),
+    };
   };
 
   const checkedState = (n) => {
@@ -789,14 +1059,13 @@
     let el = n ? resolve(n) : null;
     if (n && !el) return { err: 'STALE_REF' };
     // Scroll the nearest scrollable ancestor, else the biggest scrollable area.
-    const can = (e) => e.scrollHeight > e.clientHeight + 4 && /(auto|scroll|overlay)/.test(getComputedStyle(e).overflowY);
-    while (el && !can(el)) el = el.parentElement;
+    while (el && !scrolls(el)) el = el.parentElement;
     if (!el) {
       el = document.scrollingElement || document.documentElement;
       if (!n && el.scrollHeight <= el.clientHeight + 4) {
         let best = null; let area = 0;
         for (const e of document.querySelectorAll('div,main,section,ul,article')) {
-          if (e.clientHeight > 100 && e.clientWidth * e.clientHeight > area && can(e)) { best = e; area = e.clientWidth * e.clientHeight; }
+          if (e.clientHeight > 100 && e.clientWidth * e.clientHeight > area && scrolls(e)) { best = e; area = e.clientWidth * e.clientHeight; }
         }
         if (best) el = best;
       }
@@ -934,6 +1203,7 @@
 
   globalThis.__airlock = {
     doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
+    named, picker, readOptions, rollOptions, optionsCalled, optionAt, tookOption,
     scrollBy, reveal, hasText, textAround, quietFor, rest, factsOf, summary, showImages, loginForm, fillLogin, pressLogin, activeFacts, elementOf, seen, hop, detail, mask, unmask,
   };
   return tagOfDoc;

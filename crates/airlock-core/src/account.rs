@@ -674,7 +674,7 @@ impl Session {
             // Single letters add up to words.
             let key = s.key.as_deref().filter(|k| k.chars().count() == 1);
             let texts = s.values.iter().flatten().map(String::as_str);
-            for t in [s.text.as_deref(), s.url.as_deref(), key]
+            for t in [s.text.as_deref(), s.url.as_deref(), s.name.as_deref(), key]
                 .into_iter()
                 .flatten()
                 .chain(texts)

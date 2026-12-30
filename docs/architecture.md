@@ -31,6 +31,19 @@ they are masked in screenshots too.
 Everything a page controls is returned inside a `<page untrusted="true" id="…">` block
 whose id is random per reply. Text outside the block is Airlock's own.
 
+**Choosing by name.** `click` takes the name of an element instead of its ref, for what an
+earlier step of the same call brings up. `select` works on dropdowns that a page builds
+itself as well as on native ones: it opens the list with a click, finds the option and
+clicks that, so the approval rules see each of them like any other click. Names have to
+match as a whole, apart from case. If several things have the name, nothing is chosen: the
+answer lists them, and `nth` says which one is meant. So a list is read to its end, also
+one that loads or draws its options only when scrolled, for up to ten seconds; if that is
+not enough, the agent is told so. A list counts as that of a control when the control
+names it or when it appeared after the click, never because it happens to be open.
+Afterwards the control has to show the option. If nothing about it has changed, the step
+fails, and with it the rest of the call. Lists without ARIA roles are not recognized;
+there the option can be clicked by name.
+
 After each action the core waits for the page to settle and returns a line diff against
 what the agent last saw. Only requests that the action started, directly or as a short
 chain, are waited for: pages poll and stream all the time. When navigation and requests

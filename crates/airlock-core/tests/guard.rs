@@ -1059,3 +1059,43 @@ fn history_tells_what_happened_and_who_agreed() {
         assert_eq!(r.health, Health::Whole);
     });
 }
+
+#[test]
+fn what_is_chosen_by_name_is_judged_like_any_click() {
+    run(async {
+        let s = site(|r| match r.path.split('?').next().unwrap() {
+            "/login" => html("<script>localStorage.a = 1</script>signed in"),
+            "/" => html(
+                r#"<button aria-haspopup=menu aria-expanded=false aria-controls=m onclick="m.hidden = !m.hidden">More</button>
+                <ul id=m role=menu hidden><li role=menuitem onclick="o.textContent = 'renamed'; m.hidden = true">Rename</li><li role=menuitem onclick="o.textContent = 'deleted'; m.hidden = true">Delete</li></ul>
+                <button onclick="o.textContent = 'sent'">Send</button><p id=o>ready</p>"#,
+            ),
+            _ => html("not found").status(404),
+        })
+        .await;
+        let open = account("chooser", &s, Guard::Sensitive).await;
+        let u = User::new();
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        let more = a.find("\"More\"");
+        let pick = |v: &str| json!([{ "action": "select", "ref": more, "values": [v] }]);
+        a.act(pick("Rename")).await;
+        assert!(a.page().await.contains("renamed"), "{}", a.last);
+        let p = u.during(&mut a, pick("Delete"), Answer::Deny).await;
+        assert_eq!(p.question.kind, Some(Kind::Delete));
+        assert_eq!(p.question.page.label, "Delete");
+        assert!(a.last.contains("DECLINED"), "{}", a.last);
+        assert!(!a.page().await.contains("deleted"), "{}", a.last);
+        u.during(&mut a, pick("Delete"), Answer::AllowOnce).await;
+        assert!(a.page().await.contains("deleted"), "{}", a.last);
+        let p = u
+            .during(
+                &mut a,
+                json!([{ "action": "click", "name": "Send" }]),
+                Answer::Deny,
+            )
+            .await;
+        assert_eq!(p.question.kind, Some(Kind::Send));
+        assert!(!a.page().await.contains("sent"), "{}", a.last);
+        u.end(a).await;
+    });
+}

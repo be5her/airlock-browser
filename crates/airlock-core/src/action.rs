@@ -20,7 +20,7 @@ use crate::session::{DialogAnswer, FrameRef, Session};
 use crate::snapshot::{DEFAULT_MAX_CHARS, clip};
 use crate::timing::timed;
 
-const ACTION_CAP: Duration = Duration::from_secs(5);
+pub(crate) const ACTION_CAP: Duration = Duration::from_secs(5);
 const NAV_CAP: Duration = Duration::from_secs(20);
 const MAX_STEPS: usize = 25;
 const MAX_WAIT: Duration = Duration::from_secs(30);
@@ -32,6 +32,10 @@ pub struct Step {
     pub action: String,
     #[serde(rename = "ref")]
     pub target: Option<String>,
+    /// `click`: what the element is called, instead of its ref.
+    pub name: Option<String>,
+    /// Which one, counted from 1, when several have the name or the option's text.
+    pub nth: Option<usize>,
     pub text: Option<String>,
     pub url: Option<String>,
     pub key: Option<String>,
@@ -119,7 +123,7 @@ pub(crate) fn untrusted(body: &str) -> String {
     format!("<page untrusted=\"true\" id=\"{nonce:08x}\">\n{body}</page id=\"{nonce:08x}\">\n")
 }
 
-fn page_error(v: &Value, r: &str) -> Option<Error> {
+pub(crate) fn page_error(v: &Value, r: &str) -> Option<Error> {
     let code = Code::from_page(v["err"].as_str()?);
     // Role and code are ours; names, labels and options are the page's.
     let role = v["facts"]["role"].as_str().unwrap_or("element");
@@ -138,7 +142,51 @@ fn page_error(v: &Value, r: &str) -> Option<Error> {
             clip(&v["options"].to_string(), 4000)
         );
     }
+    let matches = v["matches"].as_array().map_or(&[][..], Vec::as_slice);
+    if !matches.is_empty() {
+        detail.push_str(match code {
+            Code::Ambiguous => "The ones of that name are: ",
+            _ => "Similar ones are: ",
+        });
+    }
+    for (i, m) in matches.iter().enumerate() {
+        let s = |k: &str| m[k].as_str().unwrap_or_default();
+        let _ = write!(
+            detail,
+            "{}. {} {:?}",
+            i + 1,
+            s("role"),
+            clip(s("name"), 100)
+        );
+        if !s("ref").is_empty() {
+            let _ = write!(detail, " ref {}", s("ref"));
+        }
+        if !s("near").is_empty() {
+            let _ = write!(detail, " ({})", clip(s("near"), 120));
+        }
+        detail.push_str("; ");
+    }
+    let count = v["count"].as_u64().unwrap_or_default();
     let e = match code {
+        Code::Ambiguous if !v["nth"].is_null() => Error::new(
+            code,
+            format!("nth is {}, but only {count} have that name", v["nth"]),
+        ),
+        Code::Ambiguous => Error::new(code, format!("{count} have that name"))
+            .hint("say which one with nth, counted from 1 in the order listed, or use a ref"),
+        Code::ElementNotFound => {
+            Error::new(code, "nothing that can be clicked has exactly that name").hint(
+                "names are the texts in quotes after a role in the page content; or use a ref",
+            )
+        }
+        Code::NotASelect => Error::new(
+            code,
+            format!("{what} does not open a list that Airlock can tell"),
+        )
+        .hint("click it, and then the option, by ref or name"),
+        Code::ElementDisabled if v["err"] == "OPTION_DISABLED" => {
+            Error::new(code, format!("that option in {r} is disabled"))
+        }
         Code::StaleRef => Error::new(code, format!("{r} is no longer on the page"))
             .hint("use refs from the latest page content"),
         Code::ElementDisabled => Error::new(code, format!("{what} is disabled"))
@@ -857,6 +905,17 @@ impl Session {
     }
 
     async fn step(self: &Arc<Self>, s: &Step, quick: bool) -> Result<()> {
+        if s.name.is_some() && s.action != "click" {
+            return Err(Error::bad("name goes with click only; use ref"));
+        }
+        if s.name.is_some() && s.target.is_some() {
+            return Err(Error::bad("give ref or name, not both"));
+        }
+        if s.nth == Some(0) || s.nth.is_some() && s.name.is_none() && s.action != "select" {
+            return Err(Error::bad(
+                "nth counts from 1, and goes with select, or click with name",
+            ));
+        }
         // Navigation is how one recovers from a crashed or missing tab.
         if s.action == "navigate" {
             return self.navigate(s).await;
@@ -867,8 +926,12 @@ impl Session {
         let mut acted: Option<String> = None;
         match s.action.as_str() {
             "click" => {
-                let r = self.need_ref(tab, s).await?;
-                self.click(tab, s, &r).await?;
+                let mut s = s.clone();
+                if let Some(name) = &s.name {
+                    s.target = Some(self.find_named(tab, name, s.nth).await?);
+                }
+                let r = self.need_ref(tab, &s).await?;
+                self.click(tab, &s, &r).await?;
                 acted = Some(r.frame);
             }
             "hover" => {
@@ -891,13 +954,17 @@ impl Session {
                     (_, Some(t)) => vec![t.clone()],
                     _ => return Err(Error::bad("select needs values")),
                 };
-                self.on_element(
-                    tab,
-                    s,
-                    &r,
-                    &format!("selectOption({}, {})", r.n, json!(wanted)),
-                )
-                .await?;
+                if s.nth.is_some() && wanted.len() > 1 {
+                    return Err(Error::bad("nth goes with one value only"));
+                }
+                let facts = format!("factsOf({})", r.n);
+                if self.on_element(tab, s, &r, &facts).await?["facts"]["tag"] != "select" {
+                    // Settles by itself, since what it chooses often fills the next list.
+                    return self.choose(tab, s, &wanted).await;
+                }
+                let nth = json!(s.nth);
+                let call = format!("selectOption({}, {}, {nth})", r.n, json!(wanted));
+                self.on_element(tab, s, &r, &call).await?;
                 acted = Some(r.frame);
             }
             "upload" => {
@@ -1051,7 +1118,7 @@ impl Session {
     }
 
     /// Settles the tab that was acted on, then any tab it opened.
-    async fn after_action(&self, tab: u32, frame: Option<&str>) {
+    pub(crate) async fn after_action(&self, tab: u32, frame: Option<&str>) {
         let settled = self.settle(tab, frame, ACTION_CAP).await;
         // A navigation deserves more patience than an in-page update.
         let navigating = self.with_tab(tab, |t| !t.dom_ready).unwrap_or(false);
@@ -1240,7 +1307,13 @@ impl Session {
         self.resolve_ref(tab, r).await
     }
 
-    async fn on_element(&self, tab: u32, s: &Step, r: &FrameRef, call: &str) -> Result<Value> {
+    pub(crate) async fn on_element(
+        &self,
+        tab: u32,
+        s: &Step,
+        r: &FrameRef,
+        call: &str,
+    ) -> Result<Value> {
         let v = self.page_call(tab, &r.frame, call).await?;
         match page_error(&v, s.target.as_deref().unwrap_or_default()) {
             Some(e) => Err(e),
@@ -1333,7 +1406,7 @@ impl Session {
         Ok(())
     }
 
-    async fn click(self: &Arc<Self>, tab: u32, s: &Step, r: &FrameRef) -> Result<()> {
+    pub(crate) async fn click(self: &Arc<Self>, tab: u32, s: &Step, r: &FrameRef) -> Result<()> {
         let (mut x, mut y, facts) = self.locate(tab, s, r).await?;
         if let Some(kind) = self.sensitive(&facts, false) {
             let at = Some((x, y));

@@ -29,6 +29,10 @@ pub struct Question {
     pub account: Option<String>,
     /// The agent's own words about what the session is for.
     pub goal: String,
+    /// The agent's name for itself.
+    pub agent: Option<String>,
+    /// The task it works on, if that was given in the app.
+    pub task: Option<String>,
     pub kind: Option<Kind>,
     /// What the agent is doing, in our words.
     pub action: String,

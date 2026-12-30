@@ -175,7 +175,12 @@ pub fn digest(name: &str, about: &About, r: &Record) -> Digest {
             }
             Event::TookOver => d.took_over += 1,
             Event::SignedIn { error } => d.login = Some(error.is_none()),
-            Event::GaveBack | Event::Closed { .. } => {}
+            Event::GaveBack
+            | Event::Paused
+            | Event::WentOn
+            | Event::Told { .. }
+            | Event::Said { .. }
+            | Event::Closed { .. } => {}
         }
     }
     d.unanswered = open.len();
@@ -209,7 +214,12 @@ fn texts(e: &Event) -> Vec<&str> {
         Event::Passed { what, why, .. } | Event::Blocked { what, why } => vec![what, why],
         Event::SignedIn { error } => error.iter().map(|s| &**s).collect(),
         Event::Closed { why } => vec![why],
-        Event::Answered { .. } | Event::TookOver | Event::GaveBack => Vec::new(),
+        Event::Told { text } | Event::Said { text } => vec![text],
+        Event::Answered { .. }
+        | Event::TookOver
+        | Event::GaveBack
+        | Event::Paused
+        | Event::WentOn => Vec::new(),
     }
 }
 
@@ -246,6 +256,7 @@ pub fn find(name: &str, about: &About, r: &Record, words: &[String]) -> Option<F
     let known = [
         about.account.as_deref().unwrap_or_default(),
         &about.goal,
+        about.agent.as_deref().unwrap_or_default(),
         about.url.as_deref().unwrap_or_default(),
     ];
     let known = small(&known.join("\n"));
@@ -367,6 +378,10 @@ fn tell(e: &Event) -> String {
         Event::Blocked { what, why } => format!("STOPPED {what} ({why})"),
         Event::TookOver => "You took over".into(),
         Event::GaveBack => "You gave the page back".into(),
+        Event::Paused => "You paused the agent".into(),
+        Event::WentOn => "You let the agent go on".into(),
+        Event::Told { text } => format!("YOU WROTE:\n{text}"),
+        Event::Said { text } => format!("The agent wrote:\n{text}"),
         Event::SignedIn { error: None } => "Signed in with the stored login".into(),
         Event::SignedIn { error: Some(e) } => {
             format!("Signing in with the stored login did not work: {e}")
@@ -400,7 +415,14 @@ impl Record {
         };
         let _ = writeln!(out, "Account: {}", line(&account));
         if !a.goal.is_empty() {
-            let _ = writeln!(out, "The agent said it was for: {}", line(&a.goal));
+            let by = match a.task {
+                Some(_) => "Your task",
+                None => "The agent said it was for",
+            };
+            let _ = writeln!(out, "{by}: {}", line(&a.goal));
+        }
+        if let Some(n) = &a.agent {
+            let _ = writeln!(out, "Agent: {}", line(n));
         }
         let _ = writeln!(out, "Started: {} UTC", date(p.at));
         let health = match &self.health {

@@ -46,7 +46,10 @@ pub struct Session {
     max_tabs: usize,
     pub(crate) interactive: bool,
     pub(crate) approvals: Arc<Approvals>,
-    pub(crate) patience: Duration,
+    /// How long a call waits for the user.
+    pub(crate) patience: Mutex<Duration>,
+    /// How closely the agent is watched at least. Set once, before first use.
+    pub(crate) limit: OnceLock<airlock_vault::Guard>,
     /// The account this session is signed in with. Set once, before first use.
     pub(crate) account: OnceLock<Binding>,
     pub(crate) log: OnceLock<Log>,
@@ -59,6 +62,9 @@ pub struct Session {
 
 pub(crate) struct State {
     pub goal: String,
+    /// The name of the agent, and the task it is about if that was given in the app.
+    pub agent: Option<String>,
+    pub task: Option<String>,
     pub visual: bool,
     pub closed: bool,
     pub last_used: Instant,
@@ -720,10 +726,13 @@ impl Session {
             max_tabs: cfg.max_tabs,
             interactive: cfg.interactive,
             approvals: cfg.approvals.clone(),
-            patience: cfg.patience,
+            patience: Mutex::new(cfg.patience),
+            limit: OnceLock::new(),
             account: OnceLock::new(),
             log: OnceLock::new(),
             state: Mutex::new(State {
+                agent: None,
+                task: None,
                 goal: String::new(),
                 visual: cfg.interactive,
                 closed: false,
@@ -1012,7 +1021,7 @@ impl Session {
         if !self.state.lock().shows_images() {
             types.extend(["Image", "Media", "Font"]);
         }
-        if self.pinned().is_some() {
+        if self.guard().is_some() {
             // Everything that can change something on a server.
             types.extend(["Document", "XHR", "Fetch", "Ping", "Other"]);
         }
@@ -1029,11 +1038,28 @@ impl Session {
         }
     }
 
-    /// How closely the agent is watched. Sessions without an account have little to
-    /// lose; there only payments are asked about.
+    /// How closely the agent is watched: as the account says or as this session was opened
+    /// for, whichever is stricter. Sessions with neither have little to lose; there only
+    /// payments are asked about.
     pub(crate) fn guard(&self) -> Option<airlock_vault::Guard> {
-        self.pinned()?;
-        self.account.get().map(|b| b.guard())
+        if self.interactive {
+            return None;
+        }
+        let own = self.account.get().map(|b| b.guard());
+        own.into_iter().chain(self.limit.get().copied()).max()
+    }
+
+    /// Whether a host belongs to what the agent works on: the sites of the account, or
+    /// without one the site that the tab is on.
+    fn own_host(&self, st: &State, tab: u32, host: &str) -> bool {
+        match self.pinned() {
+            Some(a) => a.covers(host),
+            None => {
+                let page = st.tabs.get(&tab).and_then(|t| url::Url::parse(&t.url).ok());
+                let page = page.as_ref().and_then(|u| u.host_str());
+                page.is_some_and(|p| airlock_vault::site_of(p) == airlock_vault::site_of(host))
+            }
+        }
     }
 
     /// The account whose sites limit where this session may go.
@@ -1118,7 +1144,7 @@ impl Session {
             }
             "Document" => {
                 let Some(account) = self.pinned() else {
-                    return false;
+                    return self.guard_request(st, sid, p);
                 };
                 let url = str_of(&p["request"], "url");
                 let tab = st.sids.get(sid).copied();
@@ -1202,7 +1228,10 @@ impl Session {
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default();
-        let own = self.pinned().is_some_and(|a| a.covers(&host));
+        // A new page counts as part of the one it was opened from, wherever it leads.
+        let from = st.source(sid);
+        let own = self.own_host(&st, from, &host)
+            || self.pinned().is_none() && p["resourceType"] == "Document";
         // An answer is for exactly this request, whatever else goes to the address.
         let mut digest = Sha256::new();
         for part in [&*method, url, body.unwrap_or_default()] {
@@ -1267,7 +1296,7 @@ impl Session {
                     self.log(Event::Passed {
                         kind: Some(Kind::Change),
                         what,
-                        why: "an ordinary change, which this account does not ask about".into(),
+                        why: "an ordinary change, which is not asked about here".into(),
                     });
                 }
                 return false;
@@ -1275,13 +1304,12 @@ impl Session {
         };
         let id = p["requestId"].clone();
         let key = (sid.clone(), str_of(p, "networkId").to_string());
-        let from = st.source(sid);
         let Some(kind) = kind else {
             if own && agents {
                 push_notice(
                     &mut st,
                     from,
-                    "blocked a change: this account is read-only".into(),
+                    format!("blocked a change: {}", self.why_read_only()),
                     Some(asked()),
                 );
             }
@@ -1289,7 +1317,7 @@ impl Session {
             if own && agents {
                 self.log(Event::Blocked {
                     what,
-                    why: "the account is read-only".into(),
+                    why: self.why_read_only().into(),
                 });
             }
             self.fail_request(sid, &id);
@@ -1425,6 +1453,15 @@ impl Session {
         got
     }
 
+    /// Tells whoever waits that something about the session is different.
+    pub(crate) fn told(&self) {
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
     /// Returns once a page, frame or worker is gone, and with it whatever it was waiting for.
     async fn gone(&self, sid: &str) {
         loop {
@@ -1525,15 +1562,37 @@ impl Session {
         );
     }
 
+    fn why_read_only(&self) -> &'static str {
+        match self.limit.get() {
+            Some(airlock_vault::Guard::ReadOnly) => "this session is read-only",
+            _ => "this account is read-only",
+        }
+    }
+
+    pub(crate) fn read_only(&self, kind: Kind) -> Error {
+        let what = kind.describe();
+        Error::new(
+            Code::ReadOnlyAccount,
+            format!("{}, which rules out {what}", self.why_read_only()),
+        )
+        .hint("only the user can change that in the Airlock app")
+    }
+
     /// A question about this session, still without its point.
     pub(crate) fn question(&self, url: &str) -> Question {
         let host = url::Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string));
+        let (goal, agent, task) = {
+            let st = self.state.lock();
+            (st.goal.clone(), st.agent.clone(), st.task.clone())
+        };
         Question {
             session: self.id.clone(),
             account: self.account.get().map(|b| b.account().alias.clone()),
-            goal: self.state.lock().goal.clone(),
+            goal,
+            agent,
+            task,
             host: host.unwrap_or_default(),
             url: self.url(url, 500),
             ..Default::default()
@@ -1793,7 +1852,7 @@ impl Session {
                     (DialogAnswer::Accept(text), Some(k)) if kind != "beforeunload" => {
                         let message = self.clip(str_of(p, "message"), 500);
                         if self.guard() == Some(airlock_vault::Guard::ReadOnly) {
-                            st.consent.refused = Some(read_only(k));
+                            st.consent.refused = Some(self.read_only(k));
                             DialogAnswer::Dismiss
                         } else if !st.consent.asking.contains(&tab_id) {
                             return self.ask_about_dialog(st, sid, tab_id, k, message, text);
@@ -3032,15 +3091,6 @@ pub(crate) fn refusal(got: Outcome, kind: Kind) -> Option<Error> {
         )
         .hint("ask the user to open the Airlock app, then repeat the step"),
     })
-}
-
-pub(crate) fn read_only(kind: Kind) -> Error {
-    let what = kind.describe();
-    Error::new(
-        Code::ReadOnlyAccount,
-        format!("this account is read-only, which rules out {what}"),
-    )
-    .hint("the user can change that in the Airlock app")
 }
 
 fn lost(msg: &str) -> CdpError {

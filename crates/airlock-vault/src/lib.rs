@@ -129,7 +129,8 @@ impl KeyStore for OsKeyStore {
 }
 
 /// How much an agent may do with an account on its own.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Later ones are stricter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Guard {
     /// The user is asked before anything sensitive.

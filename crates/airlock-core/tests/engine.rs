@@ -2,8 +2,10 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use airlock_core::{Engine, Toolbox};
 use serde_json::json;
 use support::*;
 
@@ -1132,5 +1134,31 @@ fn a_hung_tab_that_is_named_is_replaced_without_moving_others() {
         assert!(t.contains("Page /c") && t.contains("keys 1"), "{t}");
         assert!(a.page().await.contains("Page /a"), "{}", a.last);
         a.close().await;
+    });
+}
+
+#[test]
+fn a_client_is_known_by_its_name_while_it_is_there() {
+    run(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let engine = Engine::new(test_config());
+        let (mine, theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(theirs);
+        let tools = Arc::new(Toolbox::new(engine.clone()));
+        let served = tokio::spawn(airlock_core::mcp::serve(tools, r, w));
+        let (r, mut w) = tokio::io::split(mine);
+        assert!(engine.clients().is_empty());
+        let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "clientInfo": { "name": "claude-code", "version": "2" }
+        }});
+        w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+        let mut answers = BufReader::new(r).lines();
+        answers.next_line().await.unwrap().unwrap();
+        assert_eq!(engine.clients()[0].name, "Claude Code");
+        w.write_all(airlock_core::link::END.as_bytes())
+            .await
+            .unwrap();
+        served.await.unwrap().unwrap();
+        assert!(engine.clients().is_empty());
     });
 }

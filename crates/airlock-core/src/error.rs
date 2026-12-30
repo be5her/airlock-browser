@@ -45,10 +45,12 @@ pub enum Code {
     AwaitingUser,
     /// Nobody is there to answer.
     ApprovalUnavailable,
-    /// The account's settings rule it out.
+    /// The settings of the account or the session rule it out.
     ReadOnlyAccount,
     /// The user is working in the page right now.
     UserInControl,
+    /// The user has told the agent to wait.
+    Paused,
     VaultLocked,
     VaultUnavailable,
     Internal,

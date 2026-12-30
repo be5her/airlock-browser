@@ -89,6 +89,17 @@ pub enum Event {
     },
     TookOver,
     GaveBack,
+    /// The user told the agent to wait, and to go on.
+    Paused,
+    WentOn,
+    /// What the user wrote to an agent in the app.
+    Told {
+        text: String,
+    },
+    /// What that agent answered.
+    Said {
+        text: String,
+    },
     /// The stored login was used.
     SignedIn {
         error: Option<String>,
@@ -117,6 +128,10 @@ pub struct About {
     pub goal: String,
     /// Where it was to go first.
     pub url: Option<String>,
+    /// The agent's name for itself.
+    pub agent: Option<String>,
+    /// The task it was for, if that was given in the app.
+    pub task: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -369,6 +384,21 @@ impl Session {
         }
     }
 
+    /// Notes what the user writes to the agent, and returns it as the agent may read it:
+    /// without what is stored for signing in, should they have pasted that.
+    pub fn user_wrote(&self, text: &str) -> String {
+        let text = self.scrub_all(text.into());
+        // From here on the agent knows these words, so a page may show them too.
+        self.heard(&text);
+        self.log(Event::Told { text: text.clone() });
+        text
+    }
+
+    /// Notes what the agent writes to the user.
+    pub fn agent_wrote(&self, text: &str) {
+        self.log(Event::Said { text: text.into() });
+    }
+
     pub(crate) fn log_steps(&self, tab: Option<&str>, steps: &[Step]) {
         if let Some(log) = self.log.get() {
             let place = in_tab(tab);
@@ -436,7 +466,8 @@ impl Session {
         patience: Option<Duration>,
     ) -> Outcome {
         let a = &self.approvals;
-        let patience = patience.unwrap_or(HELD);
+        // Whoever calls may have more time than that.
+        let patience = patience.unwrap_or_else(|| HELD.max(*self.patience.lock()));
         if self.log.get().is_none() {
             return a.ask(q, key, picture, patience).await;
         }
@@ -558,6 +589,15 @@ impl Engine {
                 day * cfg.history_days
             })
         };
+        // Conversations go with the records of what was done in them.
+        if let Some(k) = keep {
+            let vault = vault.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = vault.remove_talks(Some(k)) {
+                    tracing::warn!("old conversations could not be deleted: {e}");
+                }
+            });
+        }
         let _ = s.log.set(Log::start(move || vault.journal(), &about, keep));
     }
 
@@ -626,12 +666,18 @@ impl Engine {
         .await
     }
 
-    /// Deletes the records of all sessions that are closed.
+    /// Deletes the records of all sessions that are closed, and all conversations. One that
+    /// goes on is written again.
     pub async fn clear_history(self: &Arc<Self>) -> Result<()> {
-        match self.journal().await? {
-            Some(j) => blocking(move || j.delete(None)).await,
-            None => Ok(()),
-        }
+        let Some(j) = self.journal().await? else {
+            return Ok(());
+        };
+        let vault = self.vault().await?;
+        blocking(move || {
+            vault.remove_talks(None)?;
+            j.delete(None)
+        })
+        .await
     }
 }
 

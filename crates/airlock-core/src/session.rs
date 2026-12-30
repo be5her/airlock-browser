@@ -55,8 +55,6 @@ pub struct Session {
     pub(crate) op: tokio::sync::Mutex<HashMap<u32, PageView>>,
     /// Told when the browser reported something about a tab.
     changed: Notify,
-    /// Whoever holds it asks about an ordinary change; the others wait for the answer.
-    changes: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct State {
@@ -65,18 +63,29 @@ pub(crate) struct State {
     pub closed: bool,
     pub last_used: Instant,
     pub tabs: BTreeMap<u32, Tab>,
+    /// The tab in use: that of the running call, or what the user looks at.
     pub active: u32,
+    /// The tab that the running call named.
+    pub named: Option<u32>,
+    /// Where calls that name no tab go on, if one that did has left another in use.
+    home: Option<u32>,
+    /// The tab in which the current step began, or the call before its first. 0 between calls.
+    pub at: u32,
     next_tab: u32,
     /// Document tag (the letters of a ref) to frame id.
     docs: HashMap<Arc<str>, String>,
     tags: Tags,
     /// A step is running, so what happens now is probably its doing.
     pub acting: bool,
+    /// An `act` is running, also while it waits for the user.
+    pub calling: bool,
     /// CDP session to tab, for pages and the frames and workers beneath them.
     sids: HashMap<Arc<str>, u32>,
-    /// Shared workers belong to no tab. This is the one whose page started them, for
-    /// waiting only.
-    shared: HashMap<Arc<str>, u32>,
+    /// Shared workers belong to no tab. This is the one that has started them, and whether its
+    /// page did so itself, not a frame in it from elsewhere.
+    shared: HashMap<Arc<str>, (u32, bool)>,
+    /// All workers that belong to no tab, and where they are from.
+    workers: HashMap<Arc<str>, Option<String>>,
     pub notices: VecDeque<Notice>,
     /// JSON bodies being fetched; readers wait for them briefly.
     pub bodies_pending: u32,
@@ -85,7 +94,8 @@ pub(crate) struct State {
     pub net: NetLog,
     /// How to answer the next confirm/prompt dialog.
     pub dialog: DialogAnswer,
-    downloads: HashMap<String, String>,
+    /// Name of each, and the tab it was started in.
+    downloads: HashMap<String, (String, u32)>,
     /// Pages whose every request is answered with an empty document.
     blank: HashSet<Arc<str>>,
     /// Host outside the account's sites that a page last tried to open.
@@ -94,9 +104,9 @@ pub(crate) struct State {
     helper: Option<(String, oneshot::Sender<Arc<str>>)>,
     pub consent: Consent,
     pub control: Control,
-    /// Files for the next file chooser, and their copies for as long as pages may
+    /// Files for the next file chooser of a tab, and their copies for as long as pages may
     /// read them.
-    pub chooser: Option<Vec<PathBuf>>,
+    pub chooser: Option<(u32, Vec<PathBuf>)>,
     pub uploads: Vec<tempfile::TempDir>,
 }
 
@@ -104,6 +114,151 @@ impl State {
     /// Whether the session or the person steering it needs to see pictures.
     fn shows_images(&self) -> bool {
         self.visual || self.control.user
+    }
+
+    /// The active tab as far as agents are concerned: where a call goes that names none.
+    pub fn home(&self) -> u32 {
+        let last = || self.tabs.keys().next_back().copied().unwrap_or(0);
+        match self.home {
+            Some(t) if self.tabs.contains_key(&t) => t,
+            Some(_) => last(),
+            None => self.active,
+        }
+    }
+
+    /// Turns to the tab that the running call is about, which leaves that of all others as it
+    /// is. The user's view is not touched while they are steering. Says whether it was done.
+    pub fn turn_to_named(&mut self) -> bool {
+        if self.control.user {
+            return false;
+        }
+        let home = self.home();
+        self.home = self.named.map(|_| home);
+        self.active = match self.named {
+            Some(t) if self.tabs.contains_key(&t) => t,
+            Some(_) => 0,
+            None => home,
+        };
+        true
+    }
+
+    /// The user gave the page back. A running call goes on where it was, whichever tab they have
+    /// looked at meanwhile. Only if it has asked them to do something and named no tab, it goes on
+    /// where they have ended up, since that may be what it asked for.
+    pub fn resume(&mut self) {
+        let left = self.control.left.take();
+        let asked = self.control.asked.take();
+        // The same if it could not wait for them any longer.
+        if asked.is_some() && self.control.asked_home && (!self.calling || self.named.is_some()) {
+            self.home = self.calling.then_some(self.active);
+        }
+        if !self.calling {
+            return;
+        }
+        self.turn_to_named();
+        if (self.named.is_some() || self.acting)
+            && let Some(t) = left.filter(|t| self.tabs.contains_key(t))
+        {
+            self.active = t;
+        }
+    }
+
+    /// The tab that the running call is about, also while the user looks at another.
+    pub fn in_use(&self) -> u32 {
+        if !self.control.user {
+            return self.active;
+        }
+        let own = self.control.left.or(self.named);
+        own.unwrap_or_else(|| self.home())
+    }
+
+    /// Whether two tabs belong together: one is the other, or has opened it. Pages work with the
+    /// windows they open, and so does whoever works in them.
+    fn related(&self, a: u32, b: u32) -> bool {
+        let opener = |t: u32| self.tabs.get(&t).and_then(|t| t.opener);
+        a == b || opener(a) == Some(b) || opener(b) == Some(a)
+    }
+
+    /// Whether what a tab does can be the doing of the running call. Of 0 it is not known.
+    pub fn its(&self, tab: u32) -> bool {
+        tab == 0 || self.related(tab, self.at) || self.related(tab, self.in_use())
+    }
+
+    /// The tab that a page, frame or worker works for. 0 if it is not known.
+    ///
+    /// Several tabs can use one shared worker, and nothing tells for which it does something. So
+    /// it is taken to work for the running call if that is in a tab that can use it.
+    fn source(&self, sid: &str) -> u32 {
+        if let Some(t) = self.sids.get(sid) {
+            return *t;
+        }
+        let Some((starter, own)) = self.shared.get(sid) else {
+            return 0;
+        };
+        let mut can = [self.at, *starter]
+            .into_iter()
+            .chain(self.tabs.keys().copied());
+        // One that a frame of another site has started is used by no other tab.
+        let found = can.find(|t| *own && self.shows(*t, sid));
+        let starter = Some(*starter).filter(|t| self.tabs.contains_key(t));
+        found.or(starter).unwrap_or(0)
+    }
+
+    /// Whether a tab shows a page from where a worker is. Only such pages can use it.
+    fn shows(&self, tab: u32, worker: &str) -> bool {
+        let page = self.tabs.get(&tab).and_then(|t| origin(&t.url));
+        page.is_some() && self.workers.get(worker) == Some(&page)
+    }
+
+    /// Whether what the user has allowed for the running call is for this page, frame or worker.
+    /// Of a worker without a tab that takes a page it can work for.
+    fn allows(&self, sid: &str) -> bool {
+        match self.source(sid) {
+            0 => {
+                let mut tabs = self.tabs.keys();
+                tabs.any(|t| self.its(*t) && self.shows(*t, sid))
+            }
+            t => self.its(t),
+        }
+    }
+
+    /// Whether a dialog that belongs to the running call waits for the user.
+    pub fn dialog_waits(&self) -> bool {
+        self.consent.asking.iter().any(|t| self.its(*t))
+    }
+
+    /// What waits for the user in the tabs of the running call, if anything: the last of it.
+    pub fn held(&self) -> Option<&str> {
+        let held = self.consent.held.iter().rev();
+        let mut own = held.filter(|(t, _)| self.its(*t));
+        own.next().map(|(_, what)| what.as_str())
+    }
+
+    /// Whether something that a tab has started waits for the user.
+    fn waits(&self, tab: u32) -> bool {
+        let mut held = self.consent.held.iter();
+        held.any(|(t, _)| *t == 0 || self.related(*t, tab))
+    }
+
+    /// The call is over. What it had in use stays in view until the next one.
+    pub fn leave_named(&mut self) {
+        self.calling = false;
+        self.at = 0;
+        self.control.left = None;
+        self.named = None;
+        if self.active == 0 {
+            self.active = self.home();
+        }
+    }
+
+    /// Puts the tab in view that the user is asked to do something in.
+    pub fn show_asked(&mut self) {
+        if let Some(t) = self.control.asked.filter(|t| self.tabs.contains_key(t))
+            && t != self.active
+        {
+            self.home = Some(self.home());
+            self.active = t;
+        }
     }
 }
 
@@ -117,18 +272,19 @@ pub(crate) struct Consent {
     late: Option<(Kind, u32, Instant)>,
     /// Counts steps.
     serial: u64,
-    /// Requests and dialogs stopped until the user answers.
-    pub held: u32,
+    /// Requests and dialogs stopped until the user answers: the tab of each, and what it is.
+    held: Vec<(u32, String)>,
     /// How many of them the user has answered.
     pub answers: u64,
-    /// The last of these requests.
-    pub waiting: String,
     /// Digests of requests the user did not agree to.
     denied: HashSet<[u8; 32]>,
     /// Tab in which the stored login is being entered right now.
     pub signing_in: Option<u32>,
-    /// Tab with a dialog that is open for as long as the user is being asked.
-    pub asking: Option<u32>,
+    /// Tabs with a dialog that is open for as long as the user is being asked.
+    pub asking: Vec<u32>,
+    /// Ordinary changes are asked about one after the other, but only those of one tab, or
+    /// those that the steps of a call in it have led to.
+    turns: HashMap<u32, Arc<tokio::sync::Mutex<()>>>,
     /// Why a dialog was turned down.
     pub refused: Option<Error>,
     /// The user did not agree to an ordinary change in this step.
@@ -142,7 +298,7 @@ pub(crate) struct Consent {
 impl Consent {
     const LATE: Duration = Duration::from_secs(60);
     /// Requests one session can have waiting for the user.
-    const MOST: u32 = 16;
+    const MOST: usize = 16;
 
     /// Starts a step. `acts` is false for those that only look.
     pub fn begin(&mut self, acts: bool) {
@@ -186,7 +342,7 @@ impl Consent {
     fn covers(&mut self, kind: Kind, tab: u32, acting: bool) -> bool {
         let late = self
             .late
-            .is_some_and(|(k, t, at)| k == kind && t == tab && at.elapsed() < Self::LATE);
+            .is_some_and(|(k, t, at)| k == kind && t == tab && t != 0 && at.elapsed() < Self::LATE);
         if late {
             self.late = None;
         }
@@ -197,6 +353,8 @@ impl Consent {
 /// Something that happened between two looks at the page.
 #[derive(Debug, Clone)]
 pub(crate) struct Notice {
+    /// Where it happened. 0 if that is no matter.
+    tab: u32,
     pub text: String,
     /// The page's own words, shown only inside the untrusted block.
     pub page: Option<Said>,
@@ -235,6 +393,10 @@ pub(crate) struct Tab {
     pub target_id: String,
     pub main_frame: String,
     pub url: String,
+    /// The tab whose page opened it.
+    opener: Option<u32>,
+    /// Calls have named it, so somebody works in it who is told what happens there.
+    pub by_name: bool,
     pub ready: bool,
     pub crashed: bool,
     pub frames: HashMap<String, Frame>,
@@ -477,6 +639,16 @@ pub(crate) struct Settled {
     pub timed_out: bool,
 }
 
+/// That tab is not there, but others are.
+pub(crate) fn no_tab(st: &State, tab: u32) -> Error {
+    let all: Vec<_> = st.tabs.keys().map(|t| format!("t{t}")).collect();
+    let what = match tab {
+        0 => "the tab of this call is closed".into(),
+        _ => format!("no tab t{tab}"),
+    };
+    Error::new(Code::TabNotFound, what).hint(format!("open tabs: {}", all.join(", ")))
+}
+
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
@@ -497,28 +669,35 @@ impl State {
             let asked = |t: &Tab| t.watch.open.iter().any(|(k, p)| k.1 == key.1 && p.program);
             let tab = self.tabs.iter().find(|(_, t)| asked(t));
             if let Some(tab) = tab.map(|(id, _)| *id) {
-                self.shared.insert(sid.clone(), tab);
+                let own = self.shows(tab, sid);
+                self.shared.insert(sid.clone(), (tab, own));
             }
         }
-        let Some(tab) = self.shared.get(sid).and_then(|t| self.tabs.get_mut(t)) else {
-            return;
-        };
-        match method {
-            "Network.requestWillBeSent" => {
+        if method == "Network.requestWillBeSent" {
+            let source = self.source(sid);
+            if let Some(tab) = self.tabs.get_mut(&source) {
                 let (kind, req) = (str_of(p, "type"), &p["request"]);
                 let (method, url) = (str_of(req, "method"), str_of(req, "url"));
                 tab.watch.started(key, false, kind == "Other", method, url);
             }
-            "Network.responseReceived" => {
-                tab.watch.answered(&key);
-                tab.watch.fed(&key);
+            return;
+        }
+        let starter = self.shared.get(sid).map(|(t, _)| *t);
+        if method == "Network.responseReceived"
+            && let Some(tab) = starter.and_then(|t| self.tabs.get_mut(&t))
+        {
+            tab.watch.answered(&key);
+        }
+        // Whichever tab it was for.
+        for tab in self.tabs.values_mut() {
+            match method {
+                "Network.responseReceived" | "Network.dataReceived" => tab.watch.fed(&key),
+                "Network.loadingFinished" | "Network.loadingFailed" => tab.watch.ended(&key),
+                _ => {}
             }
-            "Network.dataReceived" => tab.watch.fed(&key),
-            "Network.loadingFinished" | "Network.loadingFailed" => {
-                tab.watch.ended(&key);
-                timing::over(&key.1);
-            }
-            _ => {}
+        }
+        if matches!(method, "Network.loadingFinished" | "Network.loadingFailed") {
+            timing::over(&key.1);
         }
     }
 }
@@ -551,12 +730,17 @@ impl Session {
                 last_used: Instant::now(),
                 tabs: BTreeMap::new(),
                 active: 0,
+                named: None,
+                home: None,
+                at: 0,
                 next_tab: 0,
                 docs: HashMap::new(),
                 tags: Tags::new(),
                 acting: false,
+                calling: false,
                 sids: HashMap::new(),
                 shared: HashMap::new(),
+                workers: HashMap::new(),
                 notices: VecDeque::new(),
                 bodies_pending: 0,
                 download_quota: 0,
@@ -573,16 +757,32 @@ impl Session {
             }),
             op: tokio::sync::Mutex::new(HashMap::new()),
             changed: Notify::new(),
-            changes: tokio::sync::Mutex::new(()),
         })
     }
 
     pub(crate) fn notice(&self, msg: impl Into<String>) {
-        push_notice(&mut self.state.lock(), msg.into(), None);
+        push_notice(&mut self.state.lock(), 0, msg.into(), None);
     }
 
-    pub(crate) fn take_notices(&self) -> Vec<Notice> {
-        self.state.lock().notices.drain(..).collect()
+    /// What is to be told in a call that shows a tab. What happened in the tabs of others is left
+    /// for them.
+    pub(crate) fn take_notices(&self, tab: u32, named: Option<u32>) -> Vec<Notice> {
+        let st = &mut *self.state.lock();
+        let (mut told, mut left) = (Vec::new(), VecDeque::new());
+        for mut n in std::mem::take(&mut st.notices) {
+            let there = st.tabs.get(&n.tab);
+            let near = n.tab == 0 || st.related(n.tab, tab) || named == Some(n.tab);
+            if near || named.is_none() && there.is_none_or(|t| !t.by_name) {
+                if !near {
+                    n.text = format!("in t{}: {}", n.tab, n.text);
+                }
+                told.push(n);
+            } else {
+                left.push_back(n);
+            }
+        }
+        st.notices = left;
+        told
     }
 
     // ---- target lifecycle (called from the event router, in event order) ----
@@ -602,6 +802,7 @@ impl Session {
             if st.closed || st.tabs.len() >= self.max_tabs {
                 push_notice(
                     &mut st,
+                    0,
                     "a new tab was closed: tab limit reached".into(),
                     None,
                 );
@@ -609,6 +810,12 @@ impl Session {
             } else {
                 st.next_tab += 1;
                 let id = st.next_tab;
+                let opener = info["openerId"].as_str().and_then(|o| {
+                    let mut tabs = st.tabs.iter();
+                    tabs.find(|(_, t)| t.target_id == o)
+                });
+                let by_name = opener.is_some_and(|(_, t)| t.by_name);
+                let opener = opener.map(|(id, _)| *id);
                 st.sids.insert(sid.clone(), id);
                 st.tabs.insert(
                     id,
@@ -617,6 +824,8 @@ impl Session {
                         target_id: target.clone(),
                         main_frame: target.clone(),
                         url: str_of(info, "url").to_string(),
+                        opener,
+                        by_name,
                         ready: false,
                         crashed: false,
                         frames: HashMap::from([(
@@ -640,22 +849,37 @@ impl Session {
                         endless: HashSet::new(),
                     },
                 );
-                // A popup nobody asked for must not hijack what the agent is doing.
-                if st.acting || st.active == 0 {
+                // A popup nobody asked for must not hijack what the agent is doing, and neither
+                // must one of a tab that somebody else works in.
+                let own = opener.is_none_or(|o| o == st.active || o == st.at);
+                // Without a tab any will do, but not for a call that has named one.
+                let lost = st.active == 0;
+                // The user may be looking at another tab. They are left there.
+                let apart = st.control.user && st.in_use() != st.active;
+                let what = if apart && st.acting && opener == Some(st.in_use()) {
+                    st.control.left = Some(id);
+                    "this call goes on in it"
+                } else if apart && opener.is_some_and(|o| o != st.active) {
+                    "use switch_tab to see it, or name it with tab"
+                } else if (st.acting || lost) && own || lost && st.named.is_none() {
                     st.active = id;
-                    if id > 1 {
-                        push_notice(
-                            &mut st,
-                            format!("a new tab opened: t{id} (now active)"),
-                            None,
-                        );
+                    if st.control.user && st.acting && !apart {
+                        st.control.left = Some(id);
+                    }
+                    match st.named {
+                        _ if apart => "the user looks at it",
+                        Some(_) if st.acting || !st.control.user => {
+                            "this call goes on in it; after that, name it with tab"
+                        }
+                        Some(_) => "the user looks at it",
+                        None => "now active",
                     }
                 } else {
-                    push_notice(
-                        &mut st,
-                        format!("a new tab opened: t{id} (use switch_tab to see it)"),
-                        None,
-                    );
+                    "use switch_tab to see it, or name it with tab"
+                };
+                if id > 1 {
+                    let text = format!("a new tab opened: t{id} ({what})");
+                    push_notice(&mut st, id, text, None);
                 }
                 false
             }
@@ -721,7 +945,9 @@ impl Session {
     }
 
     /// Service and shared workers belong to the session but to no tab.
-    pub(crate) fn attach_worker(self: &Arc<Self>, sid: Arc<str>) {
+    pub(crate) fn attach_worker(self: &Arc<Self>, sid: Arc<str>, info: &Value) {
+        let from = origin(str_of(info, "url"));
+        self.state.lock().workers.insert(sid.clone(), from);
         self.setup_target(sid, false);
     }
 
@@ -908,6 +1134,7 @@ impl Session {
                 st.blocked_host = Some(host.to_string());
                 push_notice(
                     &mut st,
+                    tab.unwrap_or_default(),
                     format!(
                         "blocked: a page tried to leave the sites of account {:?}; to read it, open a session without an account",
                         account.alias
@@ -1004,6 +1231,7 @@ impl Session {
                 let what = format!("{method} {}", self.url(url, 200));
                 push_notice(
                     &mut st,
+                    tab,
                     "blocked: the page tried to send the stored login to another site".into(),
                     Some(asked()),
                 );
@@ -1047,10 +1275,12 @@ impl Session {
         };
         let id = p["requestId"].clone();
         let key = (sid.clone(), str_of(p, "networkId").to_string());
+        let from = st.source(sid);
         let Some(kind) = kind else {
             if own && agents {
                 push_notice(
                     &mut st,
+                    from,
                     "blocked a change: this account is read-only".into(),
                     Some(asked()),
                 );
@@ -1065,7 +1295,12 @@ impl Session {
             self.fail_request(sid, &id);
             return true;
         };
-        let acting = st.acting;
+        // What the user allowed is for the page the step is in. Those of other tabs, where
+        // somebody else may be at work, have to ask for themselves.
+        let its = st.allows(sid);
+        let acting = st.acting && its;
+        // What comes later has to be from the tab itself. Which tab a shared worker works for is
+        // only a guess then.
         let covered = st.consent.covers(kind, tab, acting);
         if covered || self.approvals.stands(&self.id, kind, &host) {
             drop(st);
@@ -1080,9 +1315,10 @@ impl Session {
             });
             return false;
         }
-        if st.consent.held >= Consent::MOST {
+        if st.consent.held.len() >= Consent::MOST {
             push_notice(
                 &mut st,
+                from,
                 "blocked a request: too many are waiting for the user".into(),
                 None,
             );
@@ -1094,9 +1330,14 @@ impl Session {
             self.fail_request(sid, &id);
             return true;
         }
-        st.consent.held += 1;
-        st.consent.waiting = what.clone();
+        st.consent.held.push((from, what.clone()));
         let serial = st.consent.serial;
+        let turn = match its {
+            true if st.at != 0 => st.at,
+            true => st.in_use(),
+            false => from,
+        };
+        let turn = st.consent.turns.entry(turn).or_default().clone();
         drop(st);
         let fields = body.map(|b| body_fields(b, |t| self.scrub_all(t)));
         let fields = fields.unwrap_or_default();
@@ -1106,13 +1347,16 @@ impl Session {
         tokio::spawn(async move {
             // Ordinary changes come in bunches, and one answer is enough for a bunch.
             let _turn = match kind {
-                Kind::Change => Some(this.changes.lock().await),
+                Kind::Change => tokio::select! {
+                    t = turn.lock() => Some(t),
+                    () = this.gone(&sid) => return this.answered(from, &(from, what), None),
+                },
                 _ => None,
             };
             let settled = {
                 let st = this.state.lock();
                 let same = st.consent.serial == serial;
-                (kind == Kind::Change && same)
+                (kind == Kind::Change && same && its)
                     .then(|| match st.consent.granted(kind) {
                         true => Some(Outcome::Allowed),
                         false => st.consent.declined.then_some(Outcome::Denied),
@@ -1132,13 +1376,16 @@ impl Session {
             // The request itself waits, so there is no hurry.
             let got = match settled {
                 Some(o) => o,
-                None => this.ask(q, asks, None, None).await,
+                None => match this.ask_for(&sid, q, asks).await {
+                    Some(got) => got,
+                    None => return this.answered(from, &(from, what), None),
+                },
             };
             {
                 let mut st = this.state.lock();
-                if kind == Kind::Change && st.consent.serial == serial {
+                if kind == Kind::Change && its && st.consent.serial == serial {
                     match got {
-                        Outcome::Allowed => st.consent.give(kind, tab),
+                        Outcome::Allowed => st.consent.give(kind, from),
                         _ => st.consent.declined = true,
                     }
                 }
@@ -1146,11 +1393,12 @@ impl Session {
                     if st.consent.denied.len() < 1000 {
                         st.consent.denied.insert(digest);
                     }
-                    push_notice(&mut st, format!("blocked: {}", e.message), Some(asked));
+                    let text = format!("blocked: {}", e.message);
+                    push_notice(&mut st, from, text, Some(asked));
                 }
             }
             // First, so that nobody finds the page idle in between.
-            this.answered(tab, Some(key));
+            this.answered(from, &(from, what), Some(key));
             if got == Outcome::Allowed {
                 this.cdp.send(
                     Some(&sid),
@@ -1164,12 +1412,43 @@ impl Session {
         true
     }
 
+    /// Asks for a page, frame or worker. `None` if it is gone before there is an answer.
+    async fn ask_for(self: &Arc<Self>, sid: &str, q: Question, key: String) -> Option<Outcome> {
+        let got = tokio::select! {
+            got = self.ask(q, key.clone(), None, None) => Some(got),
+            () = self.gone(sid) => None,
+        };
+        // Or an answer that comes now would be for the next one who asks the same.
+        if got.is_none() {
+            self.approvals.withdraw(&self.id, &key);
+        }
+        got
+    }
+
+    /// Returns once a page, frame or worker is gone, and with it whatever it was waiting for.
+    async fn gone(&self, sid: &str) {
+        loop {
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            {
+                let st = self.state.lock();
+                let tab = st.sids.get(sid).and_then(|t| st.tabs.get(t));
+                if tab.is_none_or(|t| t.crashed) && !st.workers.contains_key(sid) {
+                    return;
+                }
+            }
+            changed.await;
+        }
+    }
+
     /// One thing less that waits for the user. What it stopped starts only now, be it a
     /// request or what a dialog held up.
-    fn answered(&self, tab: u32, request: Option<RequestKey>) {
+    fn answered(&self, tab: u32, held: &(u32, String), request: Option<RequestKey>) {
         let mut guard = self.state.lock();
         let st = &mut *guard;
-        st.consent.held -= 1;
+        if let Some(i) = st.consent.held.iter().position(|h| h == held) {
+            st.consent.held.remove(i);
+        }
         st.consent.answers += 1;
         let request = request.filter(|k| st.net.is_open(k));
         if let Some(t) = st.tabs.get_mut(&tab) {
@@ -1192,8 +1471,9 @@ impl Session {
         message: String,
         text: Option<String>,
     ) {
-        st.consent.held += 1;
-        st.consent.asking = Some(tab);
+        let held = (tab, format!("dialog {message}"));
+        st.consent.held.push(held.clone());
+        st.consent.asking.push(tab);
         let page = st.tabs.get(&tab).map(|t| t.url.clone()).unwrap_or_default();
         let (this, sid) = (self.clone(), sid.clone());
         tokio::spawn(async move {
@@ -1206,16 +1486,26 @@ impl Session {
                 },
                 ..this.question(&page)
             };
-            let key = format!("dialog {message}");
-            let got = this.ask(q, key, None, None).await;
+            // Others can bring up the same words, about something else.
+            let key = format!("dialog in t{tab} on {page}: {message}");
+            let Some(got) = this.ask_for(&sid, q, key).await else {
+                this.state.lock().consent.asking.retain(|t| *t != tab);
+                return this.answered(tab, &held, None);
+            };
             let mut reply = json!({ "accept": got == Outcome::Allowed });
             if let Some(t) = text {
                 reply["promptText"] = t.into();
             }
             {
                 let mut st = this.state.lock();
-                st.consent.asking = None;
+                st.consent.asking.retain(|t| *t != tab);
                 match refusal(got, kind) {
+                    // A call in another tab has not waited for it.
+                    Some(e) if !st.its(tab) => {
+                        let text = format!("blocked: {}", e.message);
+                        push_notice(&mut st, tab, text, None);
+                    }
+                    None if !st.its(tab) => {}
                     Some(e) => st.consent.refused = Some(e),
                     // Agent steps wait for the dialog, so this is still its step.
                     None => st.consent.give(kind, tab),
@@ -1223,7 +1513,7 @@ impl Session {
             }
             this.cdp
                 .send(Some(&sid), "Page.handleJavaScriptDialog", reply);
-            this.answered(tab, None);
+            this.answered(tab, &held, None);
         });
     }
 
@@ -1285,33 +1575,53 @@ impl Session {
     fn forget_target(&self, sid: &str) {
         let mut st = self.state.lock();
         st.blank.remove(sid);
-        if let Some(tab) = st.shared.remove(sid)
-            && let Some(t) = st.tabs.get_mut(&tab)
-        {
-            t.watch.open.retain(|(s, _), _| &**s != sid);
+        st.workers.remove(sid);
+        if st.shared.remove(sid).is_some() {
+            for t in st.tabs.values_mut() {
+                t.watch.open.retain(|(s, _), _| &**s != sid);
+            }
         }
         let Some(tab) = st.sids.remove(sid) else {
             return;
         };
         let is_page = st.tabs.get(&tab).is_some_and(|t| &*t.sid == sid);
         if is_page {
-            st.tabs.remove(&tab);
+            let gone = st.tabs.remove(&tab);
             st.sids.retain(|_, t| *t != tab);
+            // Nobody answers for it any more.
+            st.consent.held.retain(|(t, _)| *t != tab);
+            st.consent.asking.retain(|t| *t != tab);
+            st.consent.turns.remove(&tab);
+            // What happened in it is told to whoever works in the one that opened it.
+            let opener = gone.and_then(|t| t.opener);
+            if let Some(o) = opener.filter(|o| st.tabs.contains_key(o)) {
+                for n in st.notices.iter_mut().filter(|n| n.tab == tab) {
+                    n.tab = o;
+                }
+                for (_, t) in st.downloads.values_mut().filter(|(_, t)| *t == tab) {
+                    *t = o;
+                }
+            }
             prune_docs(&mut st);
             if st.active == tab {
-                st.active = st.tabs.keys().next_back().copied().unwrap_or(0);
+                st.active = match st.named {
+                    // Never on to one that the call did not name.
+                    Some(t) if st.tabs.contains_key(&t) => t,
+                    Some(_) => 0,
+                    None if st.home.is_some() => st.home(),
+                    None => st.tabs.keys().next_back().copied().unwrap_or(0),
+                };
             }
             if !st.closed {
-                let active = st.active;
-                push_notice(
-                    &mut st,
-                    if active == 0 {
-                        format!("tab t{tab} closed; no tabs remain")
-                    } else {
-                        format!("tab t{tab} closed; active tab is now t{active}")
-                    },
-                    None,
-                );
+                let home = st.home();
+                let now = if st.tabs.is_empty() {
+                    "; no tabs remain".into()
+                } else if home == 0 {
+                    String::new()
+                } else {
+                    format!("; active tab is now t{home}")
+                };
+                push_notice(&mut st, 0, format!("tab t{tab} closed{now}"), None);
             }
         } else if let Some(t) = st.tabs.get_mut(&tab) {
             t.watch.open.retain(|(s, _), _| &**s != sid);
@@ -1468,9 +1778,12 @@ impl Session {
             }
             "Page.javascriptDialogOpening" if !self.interactive => {
                 let kind = str_of(p, "type").to_string();
+                let own = st.its(tab_id);
                 let answer = match kind.as_str() {
                     "alert" | "beforeunload" => DialogAnswer::Accept(None),
-                    _ => std::mem::take(&mut st.dialog),
+                    // The step's answer is for what the step brought up.
+                    _ if own => std::mem::take(&mut st.dialog),
+                    _ => DialogAnswer::Dismiss,
                 };
                 let sensitive = (self.guard().is_some() && kind != "alert")
                     .then(|| guard::dialog(str_of(p, "message")))
@@ -1482,7 +1795,7 @@ impl Session {
                         if self.guard() == Some(airlock_vault::Guard::ReadOnly) {
                             st.consent.refused = Some(read_only(k));
                             DialogAnswer::Dismiss
-                        } else if st.consent.asking.is_none() {
+                        } else if !st.consent.asking.contains(&tab_id) {
                             return self.ask_about_dialog(st, sid, tab_id, k, message, text);
                         } else {
                             DialogAnswer::Dismiss
@@ -1498,11 +1811,11 @@ impl Session {
                     "{kind} dialog {}",
                     if accept { "accepted" } else { "dismissed" }
                 );
-                if !accept && st.consent.refused.is_none() {
+                if !accept && own && st.consent.refused.is_none() {
                     msg.push_str(" (repeat the step with dialog=\"accept\" to accept it)");
                 }
                 let said = Said::Dialog(kind, str_of(p, "message").into());
-                push_notice(st, msg, Some(said));
+                push_notice(st, tab_id, msg, Some(said));
                 let mut reply = json!({ "accept": accept });
                 if let Some(t) = text {
                     reply["promptText"] = t.into();
@@ -1514,7 +1827,7 @@ impl Session {
                 let node = p["backendNodeId"].clone();
                 if st.control.user {
                     st.control.chooser = Some((sid.clone(), node));
-                } else if let Some(files) = st.chooser.take() {
+                } else if let Some((_, files)) = st.chooser.take_if(|(t, _)| *t == tab_id) {
                     self.cdp.send(
                         Some(sid),
                         "DOM.setFileInputFiles",
@@ -1523,6 +1836,7 @@ impl Session {
                 } else {
                     push_notice(
                         st,
+                        tab_id,
                         "the page asked for a file; repeat the step as action=upload with files"
                             .into(),
                         None,
@@ -1531,7 +1845,7 @@ impl Session {
             }
             "Inspector.targetCrashed" => {
                 tab.crashed = true;
-                push_notice(st, format!("tab t{tab_id} crashed"), None);
+                push_notice(st, tab_id, format!("tab t{tab_id} crashed"), None);
             }
             "Network.requestWillBeSent" => {
                 // What a worker imports is not called a script.
@@ -1678,13 +1992,17 @@ impl Session {
             .await;
     }
 
-    pub(crate) fn download_started(&self, guid: &str, name: &str) {
+    pub(crate) fn download_started(&self, guid: &str, name: &str, frame: &str) {
         let name = safe_filename(&self.scrub(name.into()));
         let mut st = self.state.lock();
+        let mut tabs = st.tabs.iter();
+        let tab = tabs.find(|(_, t)| t.frames.contains_key(frame));
+        let tab = tab.map_or(0, |(id, _)| *id);
         let said = Some(Said::File(name.clone()));
         if st.download_quota == 0 {
             push_notice(
                 &mut st,
+                tab,
                 "a download was blocked; if you want the file, repeat the step with download=true"
                     .into(),
                 said,
@@ -1692,8 +2010,8 @@ impl Session {
             return;
         }
         st.download_quota -= 1;
-        push_notice(&mut st, "download started".into(), said);
-        st.downloads.insert(guid.to_string(), name);
+        push_notice(&mut st, tab, "download started".into(), said);
+        st.downloads.insert(guid.to_string(), (name, tab));
     }
 
     pub(crate) fn downloading(&self) -> bool {
@@ -1704,23 +2022,28 @@ impl Session {
     pub(crate) fn download_progress(&self, guid: &str, state: &str, received: u64) -> bool {
         let mut st = self.state.lock();
         if state == "inProgress" {
-            let ours = st.downloads.contains_key(guid);
-            if ours && received > MAX_DOWNLOAD_BYTES {
+            let ours = st.downloads.get(guid).map(|(_, tab)| *tab);
+            if let Some(tab) = ours.filter(|_| received > MAX_DOWNLOAD_BYTES) {
                 st.downloads.remove(guid);
-                push_notice(&mut st, "a download was cancelled: too large".into(), None);
+                push_notice(
+                    &mut st,
+                    tab,
+                    "a download was cancelled: too large".into(),
+                    None,
+                );
                 self.cdp.send(
                     None,
                     "Browser.cancelDownload",
                     json!({ "guid": guid, "browserContextId": self.context_id }),
                 );
             }
-            return ours;
+            return ours.is_some();
         }
-        let Some(name) = st.downloads.remove(guid) else {
+        let Some((name, tab)) = st.downloads.remove(guid) else {
             return false;
         };
         if state != "completed" {
-            push_notice(&mut st, "the download failed".into(), None);
+            push_notice(&mut st, tab, "the download failed".into(), None);
             return true;
         }
         let to = unique_path(&self.downloads, &name);
@@ -1728,7 +2051,7 @@ impl Session {
             Ok(()) => format!("download finished: {}", to.display()),
             Err(e) => format!("download finished but could not be saved: {e}"),
         };
-        push_notice(&mut st, msg, None);
+        push_notice(&mut st, tab, msg, None);
         true
     }
 
@@ -1738,6 +2061,7 @@ impl Session {
         if st.tabs.len() < 2 {
             return String::new();
         }
+        let home = st.home();
         let tabs: Vec<_> = st
             .tabs
             .iter()
@@ -1746,7 +2070,7 @@ impl Session {
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_string))
                     .unwrap_or_else(|| "blank".into());
-                format!("t{id}{} {host}", if *id == st.active { "*" } else { "" })
+                format!("t{id}{} {host}", if *id == home { "*" } else { "" })
             })
             .collect();
         format!("tabs: {}\n", tabs.join(", "))
@@ -1770,6 +2094,12 @@ impl Session {
     }
 
     pub(crate) fn active_tab(&self) -> Result<u32> {
+        let active = self.state.lock().active;
+        self.usable_tab(active)
+    }
+
+    /// Fails unless there is a page in it to work with.
+    pub(crate) fn usable_tab(&self, id: u32) -> Result<u32> {
         let mut st = self.state.lock();
         st.last_used = Instant::now();
         if st.closed {
@@ -1779,8 +2109,8 @@ impl Session {
             return Err(Error::new(Code::BrowserGone, "the browser exited")
                 .hint("open a new session; the browser restarts automatically"));
         }
-        let id = st.active;
         match st.tabs.get(&id) {
+            None if !st.tabs.is_empty() => Err(no_tab(&st, id)),
             None => Err(Error::new(Code::TabNotFound, "the session has no open tab")
                 .hint("use the navigate action to open one")),
             Some(t) if t.crashed => Err(Error::new(Code::PageCrashed, "the page crashed")
@@ -1984,7 +2314,11 @@ impl Session {
     /// Returns once a dialog of the page waits for the user. Until it is answered the
     /// page does nothing at all.
     pub(crate) async fn dialog_asks(&self, tab: u32) {
-        while self.state.lock().consent.asking != Some(tab) {
+        let asks = || {
+            let st = self.state.lock();
+            st.consent.asking.iter().any(|t| st.related(*t, tab))
+        };
+        while !asks() {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
@@ -2076,7 +2410,18 @@ impl Session {
                 .get(&tab)
                 .ok_or_else(|| Error::new(Code::TabNotFound, "tab is gone"))?;
             if !t.frames.contains_key(&frame) {
-                return Err(stale());
+                let has = |t: &Tab| {
+                    let f = t.frames.get(&frame).and_then(|f| f.doc.as_ref());
+                    f.is_some_and(|(tag, _)| **tag == *doc)
+                };
+                let Some((other, _)) = st.tabs.iter().find(|(_, t)| has(t)) else {
+                    return Err(stale());
+                };
+                return Err(Error::new(
+                    Code::WrongTab,
+                    format!("{r} is in tab t{other}, and this works in t{tab}"),
+                )
+                .hint(format!("give tab \"t{other}\" beside session")));
             }
             frame
         };
@@ -2364,8 +2709,13 @@ impl Session {
         let mut guard = self.state.lock();
         let st = &mut *guard;
         // The user decides now how it goes on, and that can take a while.
-        let waiting = st.consent.held > 0;
-        let (sids, tabs) = (st.sids.iter().chain(&st.shared), &mut st.tabs);
+        let waiting = st.waits(tab);
+        let of = |(s, on): (&Arc<str>, &u32)| (*on == tab).then(|| s.clone());
+        let mut workers: Vec<_> = st.sids.iter().filter_map(of).collect();
+        let shared = st.shared.iter();
+        let shared = shared.filter(|(s, (t, own))| *t == tab || *own && st.shows(tab, s));
+        workers.extend(shared.map(|(s, _)| s.clone()));
+        let tabs = &mut st.tabs;
         let Some(t) = tabs.get_mut(&tab).filter(|t| !t.crashed && !waiting) else {
             return Work::Gone;
         };
@@ -2400,8 +2750,7 @@ impl Session {
             last_end: t.watch.last_end.map(|(at, _)| at),
         };
         let worker = |s: &Arc<str>| !t.frames.values().any(|f| f.sid == *s);
-        let workers = sids.filter(|(s, on)| **on == tab && worker(s));
-        let workers: Vec<_> = workers.map(|(s, _)| s.clone()).collect();
+        workers.retain(worker);
         Work::Quiet {
             frames,
             workers: workers
@@ -2468,7 +2817,7 @@ impl Session {
     /// Waits until the page has handled the input and everything it started then has
     /// been reported. On a busy computer that takes longer than any fixed window.
     async fn input_done(&self, tab: u32, frame: Option<&str>) {
-        if self.state.lock().consent.held > 0 {
+        if self.state.lock().waits(tab) {
             return;
         }
         let Ok(Some((frame, navigations))) = self.with_tab(tab, |t| {
@@ -2524,10 +2873,24 @@ impl Session {
 
     /// Closes a crashed or stuck tab and returns a new one in its place.
     pub(crate) async fn replace_tab(&self, tab: u32) -> Result<u32> {
-        let target = self.with_tab(tab, |t| t.target_id.clone())?;
+        let (target, by_name) = self.with_tab(tab, |t| (t.target_id.clone(), t.by_name))?;
         self.state.lock().active = 0;
         self.close_target(tab, &target).await?;
-        self.new_tab().await
+        let new = self.new_tab().await?;
+        let st = &mut *self.state.lock();
+        for t in [&mut st.named, &mut st.home] {
+            *t = t.map(|t| if t == tab { new } else { t });
+        }
+        if st.at == tab {
+            st.at = new;
+        }
+        for n in st.notices.iter_mut().filter(|n| n.tab == tab) {
+            n.tab = new;
+        }
+        if let Some(t) = st.tabs.get_mut(&new) {
+            t.by_name = by_name;
+        }
+        Ok(new)
     }
 
     pub(crate) async fn close_target(&self, tab: u32, target: &str) -> Result<()> {
@@ -2631,11 +2994,16 @@ fn body_fields(body: &str, hide: impl Fn(String) -> String) -> Vec<(String, Stri
     vec![("body".into(), clip(body, 1000))]
 }
 
-pub(crate) fn push_notice(st: &mut State, text: String, page: Option<Said>) {
+fn origin(url: &str) -> Option<String> {
+    let origin = url::Url::parse(url).ok()?.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+pub(crate) fn push_notice(st: &mut State, tab: u32, text: String, page: Option<Said>) {
     if st.notices.len() >= 30 {
         st.notices.pop_front();
     }
-    st.notices.push_back(Notice { text, page });
+    st.notices.push_back(Notice { tab, text, page });
 }
 
 pub(crate) fn dialog_is_up() -> Error {

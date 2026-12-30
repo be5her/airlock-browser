@@ -17,8 +17,9 @@ use crate::timing::timed;
 
 /// How long something may take to appear after the page has settled.
 const LATE: Duration = Duration::from_secs(2);
-/// How long a list is looked through that shows or loads only a part at a time.
-const LOOK: Duration = Duration::from_secs(10);
+/// How long a list is looked through that shows or loads only a part at a time. A slow computer
+/// takes about 15 s for 300 options of which it draws eight.
+const LOOK: Duration = Duration::from_secs(20);
 /// How long a disabled option at the end of a list may be a sign that more is coming.
 const TAIL: Duration = Duration::from_millis(600);
 /// How long after a move a page may wait before it asks for more.
@@ -60,7 +61,8 @@ fn still_open(e: Error) -> Error {
 impl Session {
     /// The refs that elements have now which later steps of a call name.
     pub(crate) async fn named_already(&self, names: &[&str]) -> HashSet<String> {
-        let Ok(tab) = self.active_tab() else {
+        let tab = self.state.lock().in_use();
+        let Ok(tab) = self.usable_tab(tab) else {
             return HashSet::new();
         };
         let call = format!("namedAny({})", json!(names));
@@ -128,8 +130,8 @@ impl Session {
     /// had given before it.
     async fn click_done(&self, tab: u32, frame: Option<&str>, answers: u64) -> Result<()> {
         let stopped = {
-            let c = &self.state.lock().consent;
-            c.held > 0 || c.answers != answers
+            let st = self.state.lock();
+            st.held().is_some() || st.consent.answers != answers
         };
         if stopped {
             self.answers_in().await.map_err(|e| match e.code {

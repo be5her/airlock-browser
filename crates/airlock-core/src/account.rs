@@ -593,7 +593,7 @@ impl Session {
         let expr = format!("({STORAGE}).dump(true)");
         let own = {
             let st = self.state.lock();
-            let t = st.tabs.get(&st.active);
+            let t = st.tabs.get(&st.home());
             t.filter(|t| !t.crashed && !t.hung && !self.interactive)
                 .map(|t| t.sid.clone())
         };

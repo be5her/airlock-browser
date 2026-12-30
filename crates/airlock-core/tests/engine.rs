@@ -929,3 +929,208 @@ fn refs_name_one_element_however_many_frames_there_are() {
         a.close().await;
     });
 }
+
+/// Two agents that share a session, each in a tab of its own. Counts the keys that arrive.
+async fn shared() -> (Site, Agent, Agent) {
+    let s = site(|r| match r.path.as_str() {
+        "/data" => typed("application/json", format!(r#"{{"of":"{}"}}"#, r.host)),
+        p => html(&format!(
+            r#"<h1>Page {p}</h1><p id=k>keys 0</p><p id=c>-</p><input aria-label=Field>
+            <button onclick="c.textContent = 'clicked'">Go</button>
+            <button onclick="window.open('/popup')">Open</button>
+            <button onclick="setTimeout(() => window.open('/late'), 4000)">Later</button>
+            <button onclick="setTimeout(() => c.textContent = 'said ' + confirm('Sure?'), 4000)">Ask</button>
+            <script>let n = 0; onkeydown = () => k.textContent = 'keys ' + ++n; fetch('/data')</script>"#
+        )),
+    })
+    .await;
+    let mut a = Agent::open(&s.url("app", "/a")).await;
+    let go = json!([{ "action": "navigate", "url": s.url("other", "/b"), "new_tab": true }]);
+    let t = a.act_in("t1", go).await;
+    assert!(t.contains("now on t2") && t.contains("Page /b"), "{t}");
+    assert!(t.contains("the active tab is still t1"), "{t}");
+    let b = Agent {
+        tools: a.tools.clone(),
+        session: a.session.clone(),
+        last: t,
+    };
+    a.page().await;
+    (s, a, b)
+}
+
+#[test]
+fn a_call_works_in_the_tab_it_names() {
+    run(async {
+        let (s, mut a, mut b) = shared().await;
+        assert!(a.last.contains("Page /a"), "{}", a.last);
+        let key = json!([{ "action": "press", "key": "x" }]);
+        let t = b.act_in("t2", key.clone()).await;
+        assert!(t.contains("this is t2") && t.contains("keys 1"), "{t}");
+        // Without a tab, everything is as if the other call had never been.
+        let t = a.act(key.clone()).await;
+        assert!(t.contains("keys 1") && !t.contains("this is"), "{t}");
+        assert!(t.contains("tabs: t1* app.localhost, t2 other"), "{t}");
+
+        // Neither gets in the way of the other, however their calls fall.
+        for _ in 0..5 {
+            tokio::join!(a.act(key.clone()), b.act_in("t2", key.clone()));
+        }
+        let t = b.observe(json!({ "tab": "t2" })).await;
+        assert!(t.contains("Page /b") && t.contains("keys 6"), "{t}");
+        let t = a.page().await;
+        assert!(t.contains("Page /a") && t.contains("keys 6"), "{t}");
+        let t = b.observe(json!({ "tab": "t2", "mode": "network" })).await;
+        assert!(t.contains("other.localhost") && !t.contains("app."), "{t}");
+        let t = b.observe(json!({ "mode": "network" })).await;
+        assert!(t.contains("other.localhost") && t.contains("app."), "{t}");
+
+        // A step that says where it belongs must not be done elsewhere.
+        a.try_act(json!([{ "action": "press", "key": "x" }, { "action": "press", "key": "x", "tab": "t2" }]))
+            .await;
+        assert!(a.last.contains("BAD_REQUEST"), "{}", a.last);
+        let t = a.page().await;
+        assert!(t.contains("keys 6"), "nothing was done: {t}");
+        // Nor in a tab that is not there.
+        b.try_act_in("t9", key.clone()).await;
+        assert!(
+            b.last.contains("TAB_NOT_FOUND") && b.last.contains("t1, t2"),
+            "{}",
+            b.last
+        );
+        // A ref tells which tab it is from.
+        let go = b.observe(json!({ "tab": "t2" })).await;
+        let click = json!([{ "action": "click", "ref": find_ref(&go, "button \"Go\"").unwrap() }]);
+        a.try_act(click.clone()).await;
+        assert!(
+            a.last.contains("WRONG_TAB") && a.last.contains("give tab \"t2\""),
+            "{}",
+            a.last
+        );
+        assert!(b.act_in("t2", click).await.contains("clicked"));
+
+        let to = json!([{ "action": "navigate", "url": s.url("other", "/c") }]);
+        assert!(b.act_in("t2", to).await.contains("Page /c"));
+        assert!(a.page().await.contains("Page /a"));
+        a.close().await;
+    });
+}
+
+#[test]
+fn a_call_that_names_a_tab_never_goes_on_in_another() {
+    run(async {
+        let (_s, mut a, mut b) = shared().await;
+        // Its popup belongs to the call that opened it.
+        let open = json!([
+            { "action": "click", "name": "Open" },
+            { "action": "press", "key": "x" }
+        ]);
+        let t = b.act_in("t2", open).await;
+        assert!(t.contains("Page /popup") && t.contains("keys 1"), "{t}");
+        assert!(t.contains("this is t3; the active tab is still t1"), "{t}");
+        // With its tab closed, it has none, and does not take that of somebody else.
+        let t = b
+            .try_act_in(
+                "t3",
+                json!([{ "action": "close_tab" }, { "action": "press", "key": "x" }]),
+            )
+            .await;
+        assert!(t.is_error && b.last.contains("TAB_NOT_FOUND"), "{}", b.last);
+        assert!(a.page().await.contains("keys 0"), "{}", a.last);
+
+        // What another tab does by itself is not taken for the doing of a step.
+        let ask =
+            json!([{ "action": "click", "name": "Ask" }, { "action": "click", "name": "Later" }]);
+        b.act_in("t2", ask).await;
+        let wait = json!([
+            { "action": "wait", "ms": 5500, "dialog": "accept" },
+            { "action": "press", "key": "x" }
+        ]);
+        let t = a.act(wait).await;
+        assert!(t.contains("keys 1"), "{t}");
+        // It is told to whoever works there, and only to them.
+        let told = |t: &str| t.contains("dialog") || t.contains("opened: t4");
+        assert!(!told(&t), "{t}");
+        let t = b.observe(json!({ "tab": "t2" })).await;
+        assert!(t.contains("said false"), "{t}");
+        assert!(t.contains("confirm dialog dismissed\n"), "{t}");
+        assert!(t.contains("a new tab opened: t4 (use switch_tab"), "{t}");
+        assert!(!told(&b.observe(json!({ "tab": "t2" })).await));
+        let t = b.observe(json!({ "tab": "t4" })).await;
+        assert!(t.contains("Page /late") && t.contains("keys 0"), "{t}");
+
+        // The active tab can go away as well.
+        let t = b
+            .act_in(
+                "t2",
+                json!([{ "action": "close_tab", "tab": "t1" }, { "action": "press", "key": "x" }]),
+            )
+            .await;
+        assert!(t.contains("keys 1"), "{t}");
+        assert!(a.page().await.contains("Page /late"), "{}", a.last);
+        a.close().await;
+    });
+}
+
+#[test]
+fn what_an_earlier_call_left_behind_does_not_move_the_next() {
+    run(async {
+        let s = site(|r| {
+            html(&format!(
+                "<h1>Page {}</h1><p id=k>keys 0</p>
+                <button onclick=\"other.postMessage(1); setTimeout(() => window.open('/late'), 700)\">Soon</button>
+                <button>Here</button><script>
+                let n = 0;
+                addEventListener('keydown', () => k.textContent = 'keys ' + ++n);
+                const other = new BroadcastChannel('other');
+                // Keeps the next call waiting before its first step.
+                other.onmessage = () => {{ const end = Date.now() + 1500; while (Date.now() < end); }};
+                </script>",
+                r.path
+            ))
+        })
+        .await;
+        let mut a = Agent::open(&s.url("app", "/a")).await;
+        let go = json!([{ "action": "navigate", "url": s.url("app", "/b"), "new_tab": true }]);
+        a.act_in("t1", go).await;
+        a.act_in("t2", json!([{ "action": "click", "name": "Soon" }]))
+            .await;
+        let steps = json!([
+            { "action": "press", "key": "x" },
+            { "action": "click", "name": "Here" }
+        ]);
+        let t = a.act(steps).await;
+        // On a slow computer it can open while the earlier call is still at it.
+        assert!(t.contains("t1* ") && t.contains("t3 app."), "{t}");
+        assert!(t.contains("Page /a") && t.contains("keys 1"), "{t}");
+        a.close().await;
+    });
+}
+
+#[test]
+fn a_hung_tab_that_is_named_is_replaced_without_moving_others() {
+    run(async {
+        let (s, mut a, mut b) = shared().await;
+        let hang = "<button onclick='setTimeout(() => { for (;;); }, 30)'>Hang</button>";
+        let h = pages(&[("/", hang)]).await;
+        let go = json!([{ "action": "navigate", "url": h.url("third", "/") }]);
+        b.act_in("t2", go).await;
+        b.try_act_in("t2", json!([{ "action": "click", "name": "Hang" }]))
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        b.try_act_in("t2", json!([{ "action": "press", "key": "a" }]))
+            .await;
+        assert!(b.last.contains("PAGE_UNRESPONSIVE"), "{}", b.last);
+        let steps = json!([
+            { "action": "navigate", "url": s.url("other", "/c") },
+            // A popup that is closed again leads back to the new tab.
+            { "action": "click", "name": "Open" },
+            { "action": "close_tab" },
+            { "action": "press", "key": "x" }
+        ]);
+        let t = b.act_in("t2", steps).await;
+        assert!(t.contains("this is t3; the active tab is still t1"), "{t}");
+        assert!(t.contains("Page /c") && t.contains("keys 1"), "{t}");
+        assert!(a.page().await.contains("Page /a"), "{}", a.last);
+        a.close().await;
+    });
+}

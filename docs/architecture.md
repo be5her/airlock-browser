@@ -17,6 +17,29 @@ Each session is an in-memory browser context with its own cookie jar, storage an
 egress proxy. Nothing it stores is written to disk except downloads. A small pool of
 contexts is prepared ahead of time, so opening one is instant.
 
+**Several agents in one session.** A session does one call at a time, and its steps go
+to the active tab. Agents that share a session would type into each other's pages that
+way, so `act` and `observe` can name a `tab`. The call then works there, and the active
+tab stays the same for calls that name none. A popup belongs to the call whose step
+opened it, and that call ends rather than going on in a tab it did not name. What a page
+in another tab does meanwhile, such as opening a window or a dialog, is not taken for
+the doing of the step, and is told to whoever works in that tab. A ref of another tab is
+refused with the name of the tab it is from.
+
+An approval is for the tab the step is in as well, together with the page that opened it
+and the windows it has opened, since those work with one another. A call does not wait
+for what the user is asked about other tabs, and neither does another question. When a
+tab is closed, nothing waits for the answers it needed, and what happened in it is told
+in the one that opened it. Tabs that show pages of the same origin can use one shared
+worker, and nothing tells for which of them it does something: it is taken to work for
+the running call if that is in such a tab, and otherwise for the one that started it. A
+service worker belongs to no tab, so every call waits for it, but what was allowed for a
+step covers it only if the step is in a page of its origin. The user sees the tab that
+was worked in last, or the one in which they were asked to do something. When they give
+the page back, a running call goes on in its own tab, whichever they have looked at. Only
+a call that has asked them for something and names no tab goes on where they are, as that
+may be what it asked for.
+
 ## Reading a page
 
 `inject.js` runs in an isolated world of every frame. It walks the DOM once and emits
@@ -38,7 +61,7 @@ clicks that. Each of these clicks is judged by itself: what the user allows for 
 opening the list or the first of several values, does not cover the next. Names have to
 match as a whole, apart from case. If several things have the name, nothing is chosen: the
 answer lists them, and `nth` says which one is meant. So a list is read to its end, also
-one that loads or draws its options only when scrolled, for up to ten seconds; if that is
+one that loads or draws its options only when scrolled, for up to 20 seconds; if that is
 not enough, the agent is told so. Its end is believed only when no request is open and
 nothing has come for 300 ms after a move, which is why a list that was read whole is
 remembered for as long as the document lives. A list counts as that of a control when the

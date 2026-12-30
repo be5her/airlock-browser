@@ -105,6 +105,17 @@ impl Site {
             .cloned()
             .collect()
     }
+
+    /// Waits until a path was asked for this many times.
+    pub async fn has(&self, path: &str, times: usize) {
+        for _ in 0..100 {
+            if self.hits(path).len() >= times {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(self.hits(path).len(), times, "{path}");
+    }
 }
 
 pub async fn site(handler: impl Fn(&Request) -> Response + Send + Sync + 'static) -> Site {
@@ -333,17 +344,28 @@ impl Agent {
     }
 
     pub async fn try_act(&mut self, steps: Value) -> ToolOutput {
-        let r = self
-            .tools
-            .call("act", json!({ "session": self.session, "steps": steps }))
-            .await
-            .unwrap();
+        self.try_with(json!({ "steps": steps })).await
+    }
+
+    pub async fn try_act_in(&mut self, tab: &str, steps: Value) -> ToolOutput {
+        self.try_with(json!({ "tab": tab, "steps": steps })).await
+    }
+
+    async fn try_with(&mut self, mut args: Value) -> ToolOutput {
+        args["session"] = self.session.clone().into();
+        let r = self.tools.call("act", args).await.unwrap();
         self.last = r.as_text();
         r
     }
 
     pub async fn act(&mut self, steps: Value) -> String {
         let r = self.try_act(steps).await;
+        assert!(!r.is_error, "act failed: {}", self.last);
+        self.last.clone()
+    }
+
+    pub async fn act_in(&mut self, tab: &str, steps: Value) -> String {
+        let r = self.try_act_in(tab, steps).await;
         assert!(!r.is_error, "act failed: {}", self.last);
         self.last.clone()
     }

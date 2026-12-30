@@ -18,7 +18,7 @@ use crate::keys::Chord;
 use crate::network::select;
 use crate::redact;
 use crate::secrets::each_text;
-use crate::session::{DialogAnswer, FrameRef, Session};
+use crate::session::{DialogAnswer, FrameRef, Session, no_tab};
 use crate::snapshot::{DEFAULT_MAX_CHARS, clip};
 use crate::timing::timed;
 
@@ -93,6 +93,8 @@ pub enum ObserveMode {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObserveOptions {
+    /// Instead of the active one, which stays the active one.
+    pub tab: Option<String>,
     #[serde(default)]
     pub mode: ObserveMode,
     pub find: Option<String>,
@@ -256,21 +258,51 @@ impl Session {
         steps: &[Step],
         max_chars: Option<usize>,
     ) -> Result<ActOutcome> {
+        self.act_in(None, steps, max_chars).await
+    }
+
+    /// The same in the tab that is named, whichever is the active one. That one stays it, so
+    /// several agents can work in a session without getting in each other's way.
+    pub async fn act_in(
+        self: &Arc<Self>,
+        tab: Option<&str>,
+        steps: &[Step],
+        max_chars: Option<usize>,
+    ) -> Result<ActOutcome> {
         if steps.is_empty() || steps.len() > MAX_STEPS {
             return Err(Error::bad(format!("give between 1 and {MAX_STEPS} steps")));
         }
+        for s in steps {
+            // Or it would happen in another tab than the one that was meant.
+            if s.tab.is_some() && !matches!(s.action.as_str(), "switch_tab" | "close_tab") {
+                return Err(
+                    Error::bad(format!("{} takes no tab; nothing was done", s.action))
+                        .hint("give tab beside session, for all steps of the call"),
+                );
+            }
+        }
+        let named = tab.map(tab_id).transpose()?;
         let mut seen = self.op.lock().await;
+        let mut turned;
         let before = {
             let mut st = self.state.lock();
+            if let Some(t) = named.filter(|t| !st.tabs.contains_key(t)) {
+                return Err(no_tab(&st, t));
+            }
+            st.named = named;
+            if let Some(t) = named.and_then(|t| st.tabs.get_mut(&t)) {
+                t.by_name = true;
+            }
+            st.calling = true;
+            turned = st.turn_to_named();
             let now = std::time::Instant::now();
             st.last_used = now;
             st.consent.until = Some(now + self.patience);
-            (
-                st.active,
-                st.tabs
-                    .get(&st.active)
-                    .map(|t| (t.navigations, t.url.clone())),
-            )
+            // From here on, what happens in the tab of an earlier call is not this one's doing.
+            let tab = st.in_use();
+            st.at = tab;
+            let page = st.tabs.get(&tab);
+            (tab, page.map(|t| (t.navigations, t.url.clone())))
         };
 
         // Runs even if the caller cancels us halfway.
@@ -281,6 +313,7 @@ impl Session {
                 st.dialog = DialogAnswer::Dismiss;
                 st.last_used = std::time::Instant::now();
                 st.acting = false;
+                st.leave_named();
                 if st.download_quota > 0 {
                     st.download_quota = 0;
                     drop(st);
@@ -324,14 +357,31 @@ impl Session {
                 error = Some(e);
                 break;
             }
-            if self.state.lock().consent.asking.is_some()
-                && let Err(e) = self.answers_in().await
-            {
-                error = Some(e);
-                break;
+            let asking = {
+                let st = self.state.lock();
+                st.dialog_waits()
+            };
+            if asking {
+                let answered = self.answers_in().await;
+                // The user can have taken over meanwhile.
+                let free = || match step.action.as_str() {
+                    "ask_user" => Ok(()),
+                    _ => self.agents_turn(),
+                };
+                if let Err(e) = answered.and_then(|()| free()) {
+                    error = Some(e);
+                    break;
+                }
+            }
+            if !turned {
+                turned = self.state.lock().turn_to_named();
             }
             let acts = !matches!(step.action.as_str(), "wait" | "scroll" | "ask_user");
-            self.state.lock().consent.begin(acts);
+            {
+                let st = &mut *self.state.lock();
+                st.at = st.in_use();
+                st.consent.begin(acts);
+            }
             self.set_dialog(step);
             // Later steps that only fill fields don't need a full settle between them.
             let quick = steps.get(done + 1).is_some_and(|next| {
@@ -409,12 +459,13 @@ impl Session {
         // What the user allows meanwhile starts only then, whether they still think now or
         // have just answered.
         let stopped = {
-            let c = &self.state.lock().consent;
-            c.held > 0 || c.answers != answers
+            let st = self.state.lock();
+            st.held().is_some() || st.consent.answers != answers
         };
         if stopped {
             self.answers_in().await?;
-            if let Ok(tab) = self.active_tab() {
+            let tab = self.state.lock().in_use();
+            if let Ok(tab) = self.usable_tab(tab) {
                 self.after_action(tab, None).await;
             }
         }
@@ -428,14 +479,14 @@ impl Session {
     /// call can.
     pub(crate) async fn answers_in(&self) -> Result<()> {
         loop {
-            let (held, dialog, left, what) = {
-                let c = &self.state.lock().consent;
-                let what = c.waiting.clone();
-                (c.held > 0, c.asking.is_some(), c.patience(), what)
+            let (dialog, left, what) = {
+                let st = self.state.lock();
+                let Some(what) = st.held() else {
+                    return Ok(());
+                };
+                let dialog = st.dialog_waits();
+                (dialog, st.consent.patience(), what.to_string())
             };
-            if !held {
-                return Ok(());
-            }
             if left.is_zero() {
                 return Err(if dialog {
                     crate::session::dialog_is_up()
@@ -713,7 +764,7 @@ impl Session {
         }
         self.agents_turn()?;
         // A button that opens a file chooser.
-        self.state.lock().chooser = Some(copies);
+        self.state.lock().chooser = Some((tab, copies));
         let clicked = async {
             let (x, y, _) = self.locate(tab, s, r).await?;
             self.mouse(tab, x, y, 1).await?;
@@ -743,10 +794,30 @@ impl Session {
             ..self.question(&self.with_tab(tab, |t| t.url.clone())?)
         };
         // What happens meanwhile is the user's doing.
-        self.state.lock().acting = false;
-        let done = self.consent(tab, Kind::Handoff, q, format!("handoff {text}"), None);
+        let key = {
+            let mut st = self.state.lock();
+            st.acting = false;
+            st.control.asked = Some(tab);
+            st.control.asked_home = st.named.is_none();
+            // Others can ask the same in their tabs. The active one can have become another
+            // until the step is repeated.
+            match st.named {
+                Some(_) => format!("handoff in t{tab}: {text}"),
+                None => format!("handoff {text}"),
+            }
+        };
+        let done = self.consent(tab, Kind::Handoff, q, key, None);
         let done = done.await;
-        self.state.lock().acting = true;
+        let mut st = self.state.lock();
+        st.acting = true;
+        // They can still come to it later.
+        if !matches!(&done, Err(e) if e.code == Code::AwaitingUser) {
+            st.control.asked = None;
+        }
+        // They may have looked at others meanwhile.
+        if st.turn_to_named() && st.named.is_some() && st.tabs.contains_key(&tab) {
+            st.active = tab;
+        }
         done
     }
 
@@ -758,18 +829,25 @@ impl Session {
         error: Option<&Error>,
     ) -> Result<String> {
         let max = max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(200, 200_000);
-        if self.state.lock().active == 0 {
+        let (tab, named) = {
+            let st = self.state.lock();
+            (st.in_use(), st.named)
+        };
+        if tab == 0 {
             let mut out = String::new();
-            for n in self.take_notices() {
+            for n in self.take_notices(tab, named) {
                 let _ = writeln!(out, "notice: {}", n.text);
             }
-            return Ok(out + "no tab is open; use navigate to open one\n");
+            if self.is_empty() {
+                return Ok(out + "no tab is open; use navigate to open one\n");
+            }
+            return Ok(out + &self.tab_line());
         }
-        let tab = self.active_tab()?;
+        let tab = self.usable_tab(tab)?;
         let view = self.read_page(tab).await?;
         let (navs, status) = self.with_tab(tab, |t| (t.navigations, t.status))?;
         let moved = tab != before.0 || before.1.as_ref().is_none_or(|(n, _)| *n != navs);
-        let mut head = String::new();
+        let mut head = self.elsewhere(tab);
         if moved {
             let _ = write!(head, "now on t{tab}");
             if let Some(s) = status {
@@ -778,7 +856,7 @@ impl Session {
             head.push('\n');
         }
         let mut body = String::new();
-        self.preamble(&view, &mut head, &mut body);
+        self.preamble(&view, (tab, named), &mut head, &mut body);
         if let Some(d) = error
             .and_then(|e| e.page_detail.as_deref())
             .filter(|d| !d.is_empty())
@@ -807,8 +885,14 @@ impl Session {
 
     /// Everything that precedes page content. What we know goes to `head`; what
     /// the page said goes to `body`.
-    fn preamble(&self, view: &crate::snapshot::PageView, head: &mut String, body: &mut String) {
-        for n in self.take_notices() {
+    fn preamble(
+        &self,
+        view: &crate::snapshot::PageView,
+        (tab, named): (u32, Option<u32>),
+        head: &mut String,
+        body: &mut String,
+    ) {
+        for n in self.take_notices(tab, named) {
             let _ = writeln!(head, "notice: {}", n.text);
             if let Some(p) = n.page {
                 let _ = writeln!(body, "{}", p.told(self));
@@ -819,16 +903,30 @@ impl Session {
         let _ = writeln!(body, "title: {}", view.title);
     }
 
+    /// Says so if this is not about the active tab.
+    fn elsewhere(&self, tab: u32) -> String {
+        match self.state.lock().home() {
+            0 => String::new(),
+            home if home == tab => String::new(),
+            home => format!("this is t{tab}; the active tab is still t{home}\n"),
+        }
+    }
+
     pub async fn observe(self: &Arc<Self>, o: &ObserveOptions) -> Result<Observation> {
+        let named = o.tab.as_deref().map(tab_id).transpose()?;
         let max = o.max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(200, 200_000);
         let mut seen = self.op.lock().await;
         self.agents_turn()?;
-        let tab = self.active_tab()?;
+        let home = self.state.lock().home();
+        let tab = self.usable_tab(named.unwrap_or(home))?;
+        if named.is_some() {
+            self.with_tab(tab, |t| t.by_name = true)?;
+        }
         match o.mode {
             ObserveMode::Network => {
                 self.bodies_ready().await;
                 self.refresh_secrets().await;
-                self.observe_network(o, max).map(Observation::Text)
+                self.observe_network(o, named, max).map(Observation::Text)
             }
             ObserveMode::Screenshot => Ok(Observation::Image {
                 data: self.capture(tab).await?,
@@ -841,8 +939,8 @@ impl Session {
             }
             ObserveMode::Page | ObserveMode::Diff => {
                 let view = self.read_page(tab).await?;
-                let (mut head, mut body) = (String::new(), String::new());
-                self.preamble(&view, &mut head, &mut body);
+                let (mut head, mut body) = (self.elsewhere(tab), String::new());
+                self.preamble(&view, (tab, named), &mut head, &mut body);
                 let diff = (o.mode == ObserveMode::Diff)
                     .then(|| seen.get(&tab).and_then(|old| view.diff_from(old, max)))
                     .flatten();
@@ -857,7 +955,7 @@ impl Session {
         }
     }
 
-    fn observe_network(&self, o: &ObserveOptions, max: usize) -> Result<String> {
+    fn observe_network(&self, o: &ObserveOptions, tab: Option<u32>, max: usize) -> Result<String> {
         let st = self.state.lock();
         let Some(id) = o.id else {
             let find = o.find.as_deref().unwrap_or_default().to_lowercase();
@@ -865,6 +963,7 @@ impl Session {
                 .net
                 .list()
                 .rev()
+                .filter(|e| tab.is_none_or(|t| t == e.tab))
                 .map(|e| (e, self.scrub(redact::whole_url(&e.url))))
                 .filter(|(_, url)| url.to_lowercase().contains(&find))
                 .map(|(e, url)| {
@@ -905,6 +1004,10 @@ impl Session {
             .net
             .get(id)
             .ok_or_else(|| Error::bad(format!("no captured response with id {id}")))?;
+        if let Some(t) = tab.filter(|t| *t != e.tab) {
+            let told = format!("response {id} is from tab t{}, not t{t}", e.tab);
+            return Err(Error::new(Code::WrongTab, told).hint("leave out tab, or name that one"));
+        }
         let body = e
             .body
             .clone()
@@ -954,7 +1057,9 @@ impl Session {
         if s.action == "navigate" {
             return self.navigate(s).await;
         }
-        let tab = self.active_tab()?;
+        // The user may be steering already, and looking at another.
+        let tab = self.state.lock().in_use();
+        let tab = self.usable_tab(tab)?;
         self.watch(tab, true);
         // The frame that was acted on is the one whose reaction matters.
         let mut acted: Option<String> = None;
@@ -1128,7 +1233,7 @@ impl Session {
                 let id = parse_tab(s)?;
                 let mut st = self.state.lock();
                 if !st.tabs.contains_key(&id) {
-                    return Err(Error::new(Code::TabNotFound, format!("no tab t{id}")));
+                    return Err(no_tab(&st, id));
                 }
                 st.active = id;
                 return Ok(());
@@ -1161,7 +1266,7 @@ impl Session {
         if settled.timed_out && navigating {
             self.wait_for_page(tab).await;
         }
-        let active = self.state.lock().active;
+        let active = self.state.lock().in_use();
         if active != tab && active != 0 {
             self.wait_for_page(active).await;
         }
@@ -1234,20 +1339,26 @@ impl Session {
                     },
                     ..self.question(url.as_str())
                 };
-                let tab = self.state.lock().active;
-                self.consent(tab, kind, q, format!("open {url}"), None)
-                    .await?;
+                let (tab, key) = {
+                    let st = self.state.lock();
+                    let tab = st.in_use();
+                    let key = match st.named {
+                        Some(_) => format!("open in t{tab}: {url}"),
+                        None => format!("open {url}"),
+                    };
+                    (tab, key)
+                };
+                self.consent(tab, kind, q, key, None).await?;
+                self.agents_turn()?;
             }
         }
         self.set_visual(s.visual);
-        let tab = match self.active_tab() {
+        let tab = self.state.lock().in_use();
+        let tab = match self.usable_tab(tab) {
             Ok(_) if s.new_tab => self.new_tab().await?,
             Ok(t) if self.with_tab(t, |t| t.hung)? => self.replace_tab(t).await?,
             Ok(t) => t,
-            Err(e) if e.code == Code::PageCrashed => {
-                let dead = self.state.lock().active;
-                self.replace_tab(dead).await?
-            }
+            Err(e) if e.code == Code::PageCrashed => self.replace_tab(tab).await?,
             Err(e) if e.code == Code::TabNotFound => self.new_tab().await?,
             Err(e) => return Err(e),
         };
@@ -1727,7 +1838,7 @@ impl Session {
             let _ = write!(s, " goal={:?}", clip(&st.goal, 80));
         }
         for (id, t) in &st.tabs {
-            let mark = if *id == st.active { "*" } else { "" };
+            let mark = if *id == st.home() { "*" } else { "" };
             let _ = write!(s, "\n  t{id}{mark} {}", self.url(&t.url, 200));
         }
         s
@@ -1735,10 +1846,14 @@ impl Session {
 }
 
 fn parse_tab(s: &Step) -> Result<u32> {
-    s.tab
-        .as_deref()
-        .and_then(|t| t.trim().trim_start_matches('t').parse().ok())
-        .ok_or_else(|| Error::bad(format!("{} needs tab, like \"t2\"", s.action)))
+    let needed = || Error::bad(format!("{} needs tab, like \"t2\"", s.action));
+    tab_id(s.tab.as_deref().ok_or_else(needed)?)
+}
+
+pub(crate) fn tab_id(t: &str) -> Result<u32> {
+    let id = t.trim().trim_start_matches('t').parse().ok();
+    id.filter(|id| *id > 0)
+        .ok_or_else(|| Error::bad("tab is not one like \"t2\""))
 }
 
 #[cfg(test)]

@@ -784,7 +784,7 @@ fn route(b: &Arc<Browser>, ev: Event) {
             match (owner, from, kind) {
                 (Some(s), None, "page") => s.attach_page(sid, info),
                 (Some(s), Some(parent), _) => s.attach_child(parent, sid, info),
-                (Some(s), None, _) => s.attach_worker(sid),
+                (Some(s), None, _) => s.attach_worker(sid, info),
                 (None, _, _) => {
                     // Nothing of ours: the default context, or a closing session.
                     b.cdp
@@ -819,6 +819,7 @@ fn route(b: &Arc<Browser>, ev: Event) {
                 s.download_started(
                     p["guid"].as_str().unwrap_or_default(),
                     p["suggestedFilename"].as_str().unwrap_or_default(),
+                    frame,
                 );
             }
         }

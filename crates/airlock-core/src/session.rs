@@ -81,11 +81,11 @@ pub(crate) struct State {
     pub calling: bool,
     /// CDP session to tab, for pages and the frames and workers beneath them.
     sids: HashMap<Arc<str>, u32>,
-    /// Shared workers belong to no tab. This is the one whose page started them, for
-    /// waiting only.
-    shared: HashMap<Arc<str>, u32>,
-    /// All workers that belong to no tab.
-    workers: HashSet<Arc<str>>,
+    /// Shared workers belong to no tab. This is the one that has started them, and whether its
+    /// page did so itself, not a frame in it from elsewhere.
+    shared: HashMap<Arc<str>, (u32, bool)>,
+    /// All workers that belong to no tab, and where they are from.
+    workers: HashMap<Arc<str>, Option<String>>,
     pub notices: VecDeque<Notice>,
     /// JSON bodies being fetched; readers wait for them briefly.
     pub bodies_pending: u32,
@@ -148,11 +148,11 @@ impl State {
     pub fn resume(&mut self) {
         let left = self.control.left.take();
         let asked = self.control.asked.take();
+        // The same if it could not wait for them any longer.
+        if asked.is_some() && self.control.asked_home && (!self.calling || self.named.is_some()) {
+            self.home = self.calling.then_some(self.active);
+        }
         if !self.calling {
-            // The same if it could not wait for them any longer.
-            if asked.is_some() && self.control.asked_home {
-                self.home = None;
-            }
             return;
         }
         self.turn_to_named();
@@ -187,22 +187,39 @@ impl State {
     /// The tab that a page, frame or worker works for. 0 if it is not known.
     ///
     /// Several tabs can use one shared worker, and nothing tells for which it does something. So
-    /// it is taken to work for the running call if that is in a tab of the same site.
+    /// it is taken to work for the running call if that is in a tab that can use it.
     fn source(&self, sid: &str) -> u32 {
         if let Some(t) = self.sids.get(sid) {
             return *t;
         }
-        match self.shared.get(sid) {
-            Some(t) if *t != self.at && self.same_site(*t, self.at) => self.at,
-            Some(t) => *t,
-            None => 0,
-        }
+        let Some((starter, own)) = self.shared.get(sid) else {
+            return 0;
+        };
+        let mut can = [self.at, *starter]
+            .into_iter()
+            .chain(self.tabs.keys().copied());
+        // One that a frame of another site has started is used by no other tab.
+        let found = can.find(|t| *own && self.shows(*t, sid));
+        let starter = Some(*starter).filter(|t| self.tabs.contains_key(t));
+        found.or(starter).unwrap_or(0)
     }
 
-    /// Whether two tabs show the same site, more or less: only those can share a worker.
-    fn same_site(&self, a: u32, b: u32) -> bool {
-        let site = |t| self.tabs.get(&t).and_then(|t| site(&t.url));
-        site(a).is_some_and(|s| site(b) == Some(s))
+    /// Whether a tab shows a page from where a worker is. Only such pages can use it.
+    fn shows(&self, tab: u32, worker: &str) -> bool {
+        let page = self.tabs.get(&tab).and_then(|t| origin(&t.url));
+        page.is_some() && self.workers.get(worker) == Some(&page)
+    }
+
+    /// Whether what the user has allowed for the running call is for this page, frame or worker.
+    /// Of a worker without a tab that takes a page it can work for.
+    fn allows(&self, sid: &str) -> bool {
+        match self.source(sid) {
+            0 => {
+                let mut tabs = self.tabs.keys();
+                tabs.any(|t| self.its(*t) && self.shows(*t, sid))
+            }
+            t => self.its(t),
+        }
     }
 
     /// Whether a dialog that belongs to the running call waits for the user.
@@ -652,7 +669,8 @@ impl State {
             let asked = |t: &Tab| t.watch.open.iter().any(|(k, p)| k.1 == key.1 && p.program);
             let tab = self.tabs.iter().find(|(_, t)| asked(t));
             if let Some(tab) = tab.map(|(id, _)| *id) {
-                self.shared.insert(sid.clone(), tab);
+                let own = self.shows(tab, sid);
+                self.shared.insert(sid.clone(), (tab, own));
             }
         }
         if method == "Network.requestWillBeSent" {
@@ -664,7 +682,7 @@ impl State {
             }
             return;
         }
-        let starter = self.shared.get(sid).copied();
+        let starter = self.shared.get(sid).map(|(t, _)| *t);
         if method == "Network.responseReceived"
             && let Some(tab) = starter.and_then(|t| self.tabs.get_mut(&t))
         {
@@ -722,7 +740,7 @@ impl Session {
                 calling: false,
                 sids: HashMap::new(),
                 shared: HashMap::new(),
-                workers: HashSet::new(),
+                workers: HashMap::new(),
                 notices: VecDeque::new(),
                 bodies_pending: 0,
                 download_quota: 0,
@@ -845,10 +863,11 @@ impl Session {
                     "use switch_tab to see it, or name it with tab"
                 } else if (st.acting || lost) && own || lost && st.named.is_none() {
                     st.active = id;
-                    if st.control.user && st.acting {
+                    if st.control.user && st.acting && !apart {
                         st.control.left = Some(id);
                     }
                     match st.named {
+                        _ if apart => "the user looks at it",
                         Some(_) if st.acting || !st.control.user => {
                             "this call goes on in it; after that, name it with tab"
                         }
@@ -926,8 +945,9 @@ impl Session {
     }
 
     /// Service and shared workers belong to the session but to no tab.
-    pub(crate) fn attach_worker(self: &Arc<Self>, sid: Arc<str>) {
-        self.state.lock().workers.insert(sid.clone());
+    pub(crate) fn attach_worker(self: &Arc<Self>, sid: Arc<str>, info: &Value) {
+        let from = origin(str_of(info, "url"));
+        self.state.lock().workers.insert(sid.clone(), from);
         self.setup_target(sid, false);
     }
 
@@ -1277,7 +1297,7 @@ impl Session {
         };
         // What the user allowed is for the page the step is in. Those of other tabs, where
         // somebody else may be at work, have to ask for themselves.
-        let its = st.its(from);
+        let its = st.allows(sid);
         let acting = st.acting && its;
         let covered = st.consent.covers(kind, from, acting);
         if covered || self.approvals.stands(&self.id, kind, &host) {
@@ -1353,9 +1373,9 @@ impl Session {
             // The request itself waits, so there is no hurry.
             let got = match settled {
                 Some(o) => o,
-                None => tokio::select! {
-                    got = this.ask(q, asks, None, None) => got,
-                    () = this.gone(&sid) => return this.answered(from, &(from, what), None),
+                None => match this.ask_for(&sid, q, asks).await {
+                    Some(got) => got,
+                    None => return this.answered(from, &(from, what), None),
                 },
             };
             {
@@ -1389,6 +1409,19 @@ impl Session {
         true
     }
 
+    /// Asks for a page, frame or worker. `None` if it is gone before there is an answer.
+    async fn ask_for(self: &Arc<Self>, sid: &str, q: Question, key: String) -> Option<Outcome> {
+        let got = tokio::select! {
+            got = self.ask(q, key.clone(), None, None) => Some(got),
+            () = self.gone(sid) => None,
+        };
+        // Or an answer that comes now would be for the next one who asks the same.
+        if got.is_none() {
+            self.approvals.withdraw(&self.id, &key);
+        }
+        got
+    }
+
     /// Returns once a page, frame or worker is gone, and with it whatever it was waiting for.
     async fn gone(&self, sid: &str) {
         loop {
@@ -1396,7 +1429,8 @@ impl Session {
             changed.as_mut().enable();
             {
                 let st = self.state.lock();
-                if !st.sids.contains_key(sid) && !st.workers.contains(sid) {
+                let tab = st.sids.get(sid).and_then(|t| st.tabs.get(t));
+                if tab.is_none_or(|t| t.crashed) && !st.workers.contains_key(sid) {
                     return;
                 }
             }
@@ -1449,12 +1483,11 @@ impl Session {
                 },
                 ..this.question(&page)
             };
-            let got = tokio::select! {
-                got = this.ask(q, held.1.clone(), None, None) => got,
-                () = this.gone(&sid) => {
-                    this.state.lock().consent.asking.retain(|t| *t != tab);
-                    return this.answered(tab, &held, None);
-                }
+            // Others can bring up the same words, about something else.
+            let key = format!("dialog in t{tab} on {page}: {message}");
+            let Some(got) = this.ask_for(&sid, q, key).await else {
+                this.state.lock().consent.asking.retain(|t| *t != tab);
+                return this.answered(tab, &held, None);
             };
             let mut reply = json!({ "accept": got == Outcome::Allowed });
             if let Some(t) = text {
@@ -1550,15 +1583,6 @@ impl Session {
         };
         let is_page = st.tabs.get(&tab).is_some_and(|t| &*t.sid == sid);
         if is_page {
-            // A shared worker goes on for the other tabs that use it.
-            let mut others = st.tabs.keys().copied();
-            let next = others.find(|t| *t != tab && st.same_site(*t, tab));
-            st.shared.retain(|_, t| {
-                if *t == tab {
-                    *t = next.unwrap_or(0);
-                }
-                *t != 0
-            });
             let gone = st.tabs.remove(&tab);
             st.sids.retain(|_, t| *t != tab);
             // Nobody answers for it any more.
@@ -2683,7 +2707,12 @@ impl Session {
         let st = &mut *guard;
         // The user decides now how it goes on, and that can take a while.
         let waiting = st.waits(tab);
-        let (sids, tabs) = (st.sids.iter().chain(&st.shared), &mut st.tabs);
+        let of = |(s, on): (&Arc<str>, &u32)| (*on == tab).then(|| s.clone());
+        let mut workers: Vec<_> = st.sids.iter().filter_map(of).collect();
+        let shared = st.shared.iter();
+        let shared = shared.filter(|(s, (t, own))| *t == tab || *own && st.shows(tab, s));
+        workers.extend(shared.map(|(s, _)| s.clone()));
+        let tabs = &mut st.tabs;
         let Some(t) = tabs.get_mut(&tab).filter(|t| !t.crashed && !waiting) else {
             return Work::Gone;
         };
@@ -2718,8 +2747,7 @@ impl Session {
             last_end: t.watch.last_end.map(|(at, _)| at),
         };
         let worker = |s: &Arc<str>| !t.frames.values().any(|f| f.sid == *s);
-        let workers = sids.filter(|(s, on)| **on == tab && worker(s));
-        let workers: Vec<_> = workers.map(|(s, _)| s.clone()).collect();
+        workers.retain(worker);
         Work::Quiet {
             frames,
             workers: workers
@@ -2850,6 +2878,9 @@ impl Session {
         for t in [&mut st.named, &mut st.home] {
             *t = t.map(|t| if t == tab { new } else { t });
         }
+        if st.at == tab {
+            st.at = new;
+        }
         if let Some(t) = st.tabs.get_mut(&new) {
             t.by_name = by_name;
         }
@@ -2957,12 +2988,9 @@ fn body_fields(body: &str, hide: impl Fn(String) -> String) -> Vec<(String, Stri
     vec![("body".into(), clip(body, 1000))]
 }
 
-/// The last two parts of the host of an address.
-fn site(url: &str) -> Option<String> {
-    let url = url::Url::parse(url).ok()?;
-    let mut parts: Vec<_> = url.host_str()?.rsplit('.').take(2).collect();
-    parts.reverse();
-    Some(parts.join("."))
+fn origin(url: &str) -> Option<String> {
+    let origin = url::Url::parse(url).ok()?.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
 pub(crate) fn push_notice(st: &mut State, tab: u32, text: String, page: Option<Said>) {

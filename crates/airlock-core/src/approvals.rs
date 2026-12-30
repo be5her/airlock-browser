@@ -342,6 +342,15 @@ impl Approvals {
         }
     }
 
+    /// Withdraws a question that nobody waits for any more, and an answer to it.
+    pub(crate) fn withdraw(&self, session: &str, key: &str) {
+        let mut st = self.inner.lock();
+        st.entries
+            .retain(|_, e| e.waiting > 0 || e.key != key || e.question.session != session);
+        drop(st);
+        self.touch();
+    }
+
     /// Withdraws what a session asked and forgets what it was allowed.
     pub(crate) fn session_closed(&self, session: &str) {
         let mut st = self.inner.lock();

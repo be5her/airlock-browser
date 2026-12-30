@@ -401,10 +401,11 @@ impl Session {
         self.log(Event::Look { what });
     }
 
-    /// Notes what the agent is told. Secrets are hidden in it already.
+    /// Notes what the agent is told. Secrets are hidden in it already, but for those that the
+    /// agent has said itself.
     pub(crate) fn log_output(&self, out: &ToolOutput) {
         let Some(log) = self.log.get() else { return };
-        let text = out.as_text();
+        let text = self.scrub_all(out.as_text());
         log.show(&text);
         let image = out.content.iter().find_map(|c| c["data"].as_str());
         log.add(Event::Saw {

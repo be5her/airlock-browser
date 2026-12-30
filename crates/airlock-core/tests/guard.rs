@@ -1727,6 +1727,23 @@ fn a_window_can_ask_in_the_page_that_opened_it() {
     });
 }
 
+/// What was allowed in one tab and has sent nothing yet is not for a worker that another tab uses.
+#[test]
+fn a_late_request_of_a_shared_worker_is_asked_about() {
+    run(async {
+        let s = mail().await;
+        let (u, mut a) = two_beside("late", &s, 6000).await;
+        let later = json!([{ "action": "click", "name": "Shared later" }]);
+        a.act_in("t2", later).await;
+        let ask = json!([{ "action": "click", "name": "Ask", "dialog": "accept" }]);
+        tokio::join!(a.act_in("t1", ask), u.answer("delete 1", Answer::AllowOnce));
+        assert!(a.last.contains("yes"), "{}", a.last);
+        u.answer("/items/2/", Answer::Deny).await;
+        assert_eq!(s.hits("/api/items/2/delete").len(), 0);
+        u.end(a).await;
+    });
+}
+
 /// What is allowed in one tab is not for the worker of another from elsewhere on the same site.
 #[test]
 fn an_answer_is_not_for_workers_of_other_origins() {

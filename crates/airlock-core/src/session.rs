@@ -1299,7 +1299,9 @@ impl Session {
         // somebody else may be at work, have to ask for themselves.
         let its = st.allows(sid);
         let acting = st.acting && its;
-        let covered = st.consent.covers(kind, from, acting);
+        // What comes later has to be from the tab itself. Which tab a shared worker works for is
+        // only a guess then.
+        let covered = st.consent.covers(kind, tab, acting);
         if covered || self.approvals.stands(&self.id, kind, &host) {
             drop(st);
             self.log(Event::Passed {
@@ -1331,6 +1333,7 @@ impl Session {
         st.consent.held.push((from, what.clone()));
         let serial = st.consent.serial;
         let turn = match its {
+            true if st.at != 0 => st.at,
             true => st.in_use(),
             false => from,
         };
@@ -2880,6 +2883,9 @@ impl Session {
         }
         if st.at == tab {
             st.at = new;
+        }
+        for n in st.notices.iter_mut().filter(|n| n.tab == tab) {
+            n.tab = new;
         }
         if let Some(t) = st.tabs.get_mut(&new) {
             t.by_name = by_name;

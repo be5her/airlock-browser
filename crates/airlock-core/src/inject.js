@@ -56,7 +56,8 @@
 
   // Pages with a database wait for it without the thread knowing.
   let stores = false;
-  globalThis.indexedDB?.databases?.().then((d) => { stores = d.length > 0; }, () => {});
+  const findStores = () => globalThis.indexedDB?.databases?.().then((d) => { stores = d.length > 0; }, () => {});
+  findStores();
 
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META', 'HEAD', 'TITLE', 'BR', 'WBR', 'SOURCE', 'TRACK', 'PARAM', 'DATALIST', 'OBJECT', 'EMBED']);
   const ROLES = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'slider', 'spinbutton', 'treeitem', 'gridcell']);
@@ -234,12 +235,14 @@
   // Styles that hide content from people but not from a DOM walk: a favourite
   // spot for injected instructions.
   // Every style that is looked up costs, so nothing is that has no effect on the element.
+  const REPLACED = /^(img|svg|iframe|frame|canvas|video|audio|object|embed)$/i;
   const concealed = (el, cs, display, native) => {
     if (native) return false;
     if (parseFloat(cs.opacity) < 0.05) return true;
     if (!el.childElementCount && parseFloat(cs.fontSize) < 1) return true;
     if (cs.clipPath.startsWith('inset(') && /inset\((100|[5-9]\d)%/.test(cs.clipPath)) return true;
-    const inline = display === 'inline';
+    // Not the box of a picture or a frame, which can be scaled and cut like any other.
+    const inline = display === 'inline' && !REPLACED.test(el.tagName);
     if (!inline) {
       const transform = cs.transform;
       if (transform !== 'none' && /^matrix\(0, 0, 0, 0,/.test(transform)) return true;
@@ -851,35 +854,53 @@
   //
   // What has just been done may lead to something SOON ms later without a trace until then,
   // and things like encryption take a MOMENT outside of the thread.
+  //
+  // Two things are not to be believed. Shortly after a frame, the idle time is only what is left
+  // until the next FRAME, whatever timers there are. And when a wait takes much longer than asked
+  // for, the computer was busy, and the page did not get to do anything either.
   const STILL = 60;
   const FREE = 47;
   const SOON = 30;
   const MOMENT = 10;
+  const FRAME = 17;
   const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
   const idleTime = (timeout) => new Promise((r) => { requestIdleCallback((d) => r(d.didTimeout ? 0 : d.timeRemaining()), { timeout }); });
   const rest = async (request, blind, frame, limit) => {
     const start = performance.now();
+    let late = -1e9;
+    const within = async (ms, wait) => {
+      const from = performance.now();
+      const r = await wait;
+      const now = performance.now();
+      if (now - from > ms + FRAME) late = now;
+      return r;
+    };
+    // The step may have made the first one. The answer comes while this waits.
+    if (!stores) findStores();
     // Whatever waits for the next frame.
-    if (frame) await tick();
-    if (performance.now() - start < MOMENT) await pause(Math.ceil(start + MOMENT - performance.now()));
+    if (frame) await within(FRAME, tick());
+    const early = Math.ceil(start + MOMENT - performance.now());
+    if (early > 0) await within(early, pause(early));
     for (;;) {
-      let now = performance.now();
-      const until = () => Math.max(lastMutation + STILL, start - request + STILL, start + SOON);
-      if (now >= until()) return true;
+      const now = performance.now();
+      const until = () => Math.max(lastMutation + STILL, start - request + STILL, start + SOON, late + SOON);
+      let left = until() - now;
+      if (left <= 0) return true;
       if (now - start > limit) return false;
-      let free = 0;
       if (!blind() && !stores) {
         // Sooner it could not say enough, and asking again gets only what is left of the 50.
-        if (until() - now > FREE) {
-          await pause(Math.ceil(until() - now - FREE));
+        if (left > FREE) {
+          const ms = Math.ceil(left - FREE);
+          await within(ms, pause(ms));
           continue;
         }
-        free = await idleTime(until() - now + 1);
-        now = performance.now();
-        if (now + free >= until()) return true;
+        const free = await within(left + 1, idleTime(left + 1));
+        left = until() - performance.now();
+        if (free > FRAME && free >= left) return true;
+        // There is something to do then.
+        if (free > FRAME) left = Math.min(left, free + 1);
       }
-      const left = until() - now;
-      await pause(free ? Math.min(left, free + 1) : left);
+      if (left > 0) await within(left, pause(left));
     }
   };
   const factsOf = (n) => { const el = resolve(n); return el ? { facts: facts(el) } : { err: 'STALE_REF' }; };

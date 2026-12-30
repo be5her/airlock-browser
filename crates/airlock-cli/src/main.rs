@@ -112,7 +112,10 @@ async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
-            EnvFilter::try_from_env("AIRLOCK_LOG").unwrap_or_else(|_| EnvFilter::new("warn")),
+            EnvFilter::try_from_env("AIRLOCK_LOG")
+                .unwrap_or_else(|_| EnvFilter::new("warn"))
+                // It reads the page all the time, and is only for measuring.
+                .add_directive("airlock::probe=off".parse().expect("a directive")),
         )
         .init();
     match Cli::parse().command {

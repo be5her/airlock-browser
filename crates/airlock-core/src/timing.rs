@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::redact;
+
 pub(crate) const TARGET: &str = "airlock::timing";
 
 /// Reports how long it lived.
@@ -28,9 +30,9 @@ pub(crate) fn took(what: &'static str, time: Duration) {
 
 /// A request of a tab was sent. `waited` says whether the step waits for it.
 pub(crate) fn sent(tab: u32, id: &str, kind: &str, waited: bool, r: &Value) {
-    let (method, url) = (r["method"].as_str(), r["url"].as_str());
+    let method = r["method"].as_str();
     let priority = r["initialPriority"].as_str();
-    tracing::trace!(target: TARGET, what = "sent", tab, id, kind, waited, method, url, priority);
+    tracing::trace!(target: TARGET, what = "sent", tab, id, kind, waited, method, url = r["url"].as_str().map(redact::url), priority);
 }
 
 /// The answer to a request began.

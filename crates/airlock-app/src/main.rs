@@ -365,7 +365,9 @@ fn main() {
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("AIRLOCK_LOG")
-                .unwrap_or_else(|_| "warn".into()),
+                .unwrap_or_else(|_| "warn".into())
+                // It reads the page all the time, and is only for measuring.
+                .add_directive("airlock::probe=off".parse().expect("a directive")),
         )
         .init();
     let is_background = |args: &[String]| args.iter().any(|a| a == "--background");

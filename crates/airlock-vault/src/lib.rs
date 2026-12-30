@@ -1,4 +1,5 @@
-//! Encrypted store for signed-in browser state.
+//! Encrypted store for signed-in browser state, the keys of AI providers and what was
+//! said and done.
 //!
 //! Layout of the vault directory:
 //! - `vault.json`: format version and a random vault id. Nothing secret.
@@ -7,6 +8,10 @@
 //! - `accounts/<id>.prev`: the same from before the last session that changed it.
 //! - `accounts/<id>.login`: sealed name and password, if the user stored them.
 //! - `accounts/<id>.lock`: held by whichever process has the account open.
+//! - `providers`: sealed list of the AI providers, without their keys.
+//! - `keys/<id>`: sealed key of one provider, and the address it was entered for.
+//! - `talks/<id>` and `talks/<id>.head`: sealed conversation of one task given in the
+//!   app, and what lists show of it.
 //! - `history/`: what agents did, see `journal`.
 //!
 //! Everything sealed uses XChaCha20-Poly1305 with a fresh random nonce. The vault id
@@ -17,7 +22,9 @@
 //! passphrase that other key is derived from both, so neither is enough alone.
 
 pub mod journal;
+pub mod providers;
 mod site;
+mod talks;
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -323,9 +330,9 @@ impl Vault {
                 (h.id, key)
             }
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
-                // Accounts without a header were sealed with a key we cannot name. An
+                // Files without a header were sealed with a key we cannot name. An
                 // index alone is left by a crash further down.
-                if has_accounts(&dir)? || dir.join("history").exists() {
+                if has_content(&dir)? || dir.join("history").exists() {
                     return Err(Error::Damaged(dir.display().to_string()));
                 }
                 let id = random_id();
@@ -775,7 +782,10 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn has_accounts(dir: &Path) -> io::Result<bool> {
+fn has_content(dir: &Path) -> io::Result<bool> {
+    if dir.join("providers").exists() || dir.join("talks").exists() {
+        return Ok(true);
+    }
     let mut files = fs::read_dir(dir.join("accounts"))?.flatten();
     Ok(files.any(|f| !f.file_name().to_string_lossy().ends_with(".lock")))
 }

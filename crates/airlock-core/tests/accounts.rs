@@ -1254,3 +1254,89 @@ fn no_text_is_cut_through_a_secret() {
         assert!(whole, "something is gone that is no secret");
     });
 }
+
+#[test]
+fn nothing_beside_a_cut_shows_a_part_of_a_secret() {
+    use airlock_core::vault::Login;
+    const PASSWORD: &str = "correct horse=battery?staple&co";
+    run(async {
+        let places = [
+            // Not shown, but right behind what is.
+            (
+                "behind",
+                format!(
+                    r#"<input aria-label=Field value="{} yyyyyyyyyyyyyyyy {PASSWORD}">"#,
+                    "x".repeat(118)
+                ),
+            ),
+            // A label is not read to its end. Here most of it are blanks.
+            (
+                "label",
+                format!(
+                    "<label>{}<b>correct</b>{}<input></label>",
+                    " ".repeat(435),
+                    &PASSWORD[7..]
+                ),
+            ),
+            // Addresses are cut where their parameters begin.
+            ("hash", format!(r##"<a href="#k/{PASSWORD}">Hash</a>"##)),
+            ("query", format!(r#"<a href="/k/{PASSWORD}">Query</a>"#)),
+            // So many nodes that the page is not read to its end, which is in a password.
+            (
+                "nodes",
+                format!(
+                    "<p id=p>Before it </p><script>
+                    const add = (t) => p.append(document.createTextNode(t));
+                    for (let i = 0; i < 59900; i++) add('');
+                    for (let i = 0; i < 9; i++) for (const c of '{PASSWORD}, ') add(c);
+                    </script>"
+                ),
+            ),
+        ];
+        let pages = places.clone();
+        let s = site(move |r| {
+            let page = pages.iter().find(|(name, _)| r.path[1..] == **name);
+            html(page.map_or("signed in", |(_, page)| page))
+        })
+        .await;
+        sign_in("beside", &s.url("app", "/login"), &["app.localhost"]).await;
+        let login = Login {
+            url: s.url("app", "/login"),
+            user: "ada".into(),
+            password: PASSWORD.into(),
+            totp: None,
+        };
+        let engine = tools().await.engine().clone();
+        engine.set_login("beside", Some(login)).await.unwrap();
+
+        let mut found = Vec::new();
+        for (place, _) in &places {
+            let open = json!({ "account": "beside", "url": s.url("app", &format!("/{place}")) });
+            let mut a = Agent::open_with(open).await;
+            let t = a.observe(json!({ "max_chars": 100_000 })).await;
+            let there = match *place {
+                "behind" => "xxx …",
+                "label" => "(hidden)",
+                "hash" => "#k/(hidden)",
+                "query" => "/k/(hidden)?…",
+                _ => "Before it (hidden), (hidden)",
+            };
+            if !t.contains(there) {
+                found.push(format!("{place}: no {there}"));
+            }
+            for part in ["corre", "horse", "batte", "stapl"] {
+                if t.contains(part) {
+                    found.push(format!("{place}: shows {part}"));
+                }
+            }
+            for guess in ["corr", "correct horse", "yyy"] {
+                let step = json!([{ "action": "wait", "text": guess, "ms": 200 }]);
+                if !a.try_act(step).await.is_error {
+                    found.push(format!("{place}: finds {guess}"));
+                }
+            }
+            a.close().await;
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    });
+}

@@ -67,7 +67,8 @@
 
   // Page text must stay on one line and must not be able to imitate an element
   // token, even when split across text nodes.
-  const clean = (s) => s.replace(/[\p{Cf}\u034f\u115f\u1160\u3164\ufdd0\ufdd1]+/gu, '').replace(/\s+/g, ' ')
+  const bare = (s) => s.replace(/[\p{Cf}\u034f\u115f\u1160\u3164\ufdd0\ufdd1]+/gu, '').replace(/\s+/g, ' ');
+  const clean = (s) => bare(s)
     .replace(/\[(?=\s*[a-z]{0,4}\d*\s*$|\s*[a-z]{3,4}\d)/g, '\\[').replace(/<(?=\/?page)/gi, '&lt;');
   // Nor may a whole line imitate our structural markers.
   const MARKERS = { '=': '\uff1d', '-': '\u2013', '#': '\uff03', '(': '\uff08', '<': '\uff1c' };
@@ -83,10 +84,11 @@
   };
   // Not between the two halves of one character.
   const between = (s, i) => ((s.charCodeAt(i) & 0xfc00) === 0xdc00 ? i - 1 : i);
+  const following = (s, at) => (spare && at < s.length ? `\ufdd0${s.slice(at, between(s, at + spare + 1))}\ufdd1` : '');
   const clip = (s, n) => {
     if (s.length <= n) return s;
     const at = between(s, n - 1);
-    return s.slice(0, at) + (spare ? `\ufdd0${s.slice(at, between(s, at + spare + 1))}\ufdd1` : '') + '\u2026';
+    return s.slice(0, at) + following(s, at) + '\u2026';
   };
   const quote = (s, n = 100) => JSON.stringify(clip(clean(s).trim(), n));
 
@@ -106,9 +108,16 @@
   let most = 400;
   const labelText = (el, without) => {
     let out = '';
+    let full = false;
     const visit = (n) => {
-      // Never within a word, which could be half a secret.
-      if (out.length > most + spare && /\s/.test(out.at(-1))) return;
+      if (full) return;
+      // Never within a word, which could be half a secret. Secrets of several words need all of
+      // `spare` behind the place where the label is cut, not counting what `clean` takes out.
+      if (out.length > most + spare + 1 && /\s/.test(out.at(-1))) {
+        out = bare(out);
+        full = out.length > most + spare + 1;
+        if (full) return;
+      }
       if (n.nodeType === 3) { out += n.data; return; }
       if (n.nodeType !== 1 || SKIP.has(n.tagName) || without && n.matches(without)) return;
       if (n.tagName === 'SELECT' || n.tagName === 'TEXTAREA') return;
@@ -204,10 +213,14 @@
       const u = new URL(href, document.baseURI);
       if (u.protocol === 'javascript:') return '';
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return u.protocol;
-      const p = (u.origin === location.origin ? '' : u.host) + u.pathname.replace(/[[\]\s]/g, encodeURIComponent) + (u.search ? '?\u2026' : '');
-      const hash = u.hash.length > 1 ? u.hash.split(/[=&?[\]\s]/)[0] : '';
-      // Cut once, at the first of both limits.
-      return p.length + Math.min(hash.length, 24) > 90 ? clip(p + hash, 90) : p + clip(hash, 24);
+      const path = (u.origin === location.origin ? '' : u.host) + u.pathname.replace(/[[\]\s]/g, encodeURIComponent);
+      const rest = u.search + u.hash;
+      if (path.length + (rest ? 1 : 0) > 90) return clip(path + rest, 90);
+      const p = path + (u.search ? following(rest, 0) + '?\u2026' : '');
+      // What is left out here is cut off like anything else: secrets can have such characters.
+      const end = u.hash.search(/[=&?[\]\s]/);
+      const room = Math.max(1, Math.min(24, 90 - path.length - (u.search ? 2 : 0)));
+      return p + (end >= 0 && end <= room ? u.hash.slice(0, end) + following(u.hash, end) : clip(u.hash, room));
     } catch { return ''; }
   };
 
@@ -297,9 +310,13 @@
     let budget = NODE_BUDGET;
     let truncated = false;
     let focused = null;
+    // Where in `buf` the text begins that follows the last element token.
+    let loose = 0;
+    const put = (s) => { buf += s; loose = buf.length; };
     const flush = (prefix = '') => {
       const t = buf.replace(/ {2,}/g, ' ').trim();
       buf = '';
+      loose = 0;
       if (t) lines.push(prefix + defang(t));
     };
 
@@ -317,8 +334,13 @@
     // st: { vis(): text here is visible, ptr: an ancestor already is a pointer target }
     const walk = (node, st) => {
       if (budget-- <= 0) {
-        // The word it ends in may be half a secret.
-        if (!truncated) buf = buf.replace(/\S+$/, '');
+        // The text it ends in may be half a secret, and what follows is not known. So the cut is
+        // made before that.
+        if (!truncated && spare) {
+          const text = buf.slice(loose).replace(/ {2,}/g, ' ');
+          const at = between(text, Math.max(0, text.length - spare));
+          buf = buf.slice(0, loose) + (at ? text.slice(0, at) + following(text, at) + '\u2026' : '');
+        }
         truncated = true;
         return;
       }
@@ -383,18 +405,18 @@
         if (sized || native || tag === 'A') {
           if (!leaf || name || role !== 'clickable') found?.push([el, role]);
           if (!leaf) {
-            buf += ' ' + token(el, role, el.getAttribute('aria-label') || '') + ' ';
+            put(' ' + token(el, role, el.getAttribute('aria-label') || '') + ' ');
             walkChildren(el, { vis, ptr: true });
-          } else if (name || role !== 'clickable') buf += ' ' + token(el, role, name) + ' ';
+          } else if (name || role !== 'clickable') put(' ' + token(el, role, name) + ' ');
           else walkChildren(el, { vis, ptr: true });
         } else walkChildren(el, { vis, ptr: true });
       } else if (tag === 'IMG') {
-        if (el.alt && vis()) buf += ` (img ${quote(el.alt, 80)}) `;
+        if (el.alt && vis()) put(` (img ${quote(el.alt, 80)}) `);
       } else if (tag === 'svg' || tag === 'SVG') {
         const t = el.getAttribute('aria-label') || el.querySelector('title')?.textContent;
-        if (t && vis()) buf += ` (img ${quote(t, 80)}) `;
+        if (t && vis()) put(` (img ${quote(t, 80)}) `);
       } else if (tag === 'CANVAS' || tag === 'VIDEO' || tag === 'AUDIO') {
-        buf += ` [${tagOfDoc}${idOf(el)} ${tag.toLowerCase()}] `;
+        put(` [${tagOfDoc}${idOf(el)} ${tag.toLowerCase()}] `);
       } else if (tag === 'IFRAME' || tag === 'FRAME') {
         if (vis()) { flush(); lines.push(`(iframe ${quote(el.title || el.name || '', 60)} ${shortUrl(el.src)})`); }
       } else {
@@ -1239,24 +1261,38 @@
     return snap().lines.join(' ').toLowerCase().includes(want);
   };
 
-  // The same search, answering with every hit and enough of the text around it for the
-  // caller to tell whether a credential is what matched.
+  // The same search, answering with every hit and enough of the text before and after it for the
+  // caller to tell whether a credential is what matched. Only what is shown is searched. What
+  // follows a cut goes along with the text around a hit, in its marks.
   const textAround = (t) => {
     const lower = (s) => [...s].map((c) => { const l = c.toLowerCase(); return l.length === c.length ? l : c; }).join('');
     const want = lower(clean(t).trim());
     const hits = [];
-    for (const src of [clean(document.body?.innerText || ''), snap().lines.join(' ').replace(/[\ufdd0\ufdd1]/g, '')]) {
+    for (const text of [clean(document.body?.innerText || ''), snap().lines.join(' ')]) {
+      let src = '';
+      const cuts = [];
+      text.split(/[\ufdd0\ufdd1]/).forEach((s, i) => { if (i % 2) cuts.push([src.length, s]); else src += s; });
+      const piece = (a, b, last) => {
+        let out = '';
+        for (const [at, s] of cuts) {
+          if (at < a || at > b || at === b && !last) continue;
+          out += `${src.slice(a, at)}\ufdd0${s}\ufdd1`;
+          a = at;
+        }
+        return out + src.slice(a, b);
+      };
       const low = lower(src);
       for (let i = low.indexOf(want); i >= 0 && hits.length < 100; i = low.indexOf(want, i + 1)) {
         let a = Math.max(0, i - spare);
         let b = Math.min(src.length, i + want.length + spare);
         while (a > 0 && i - a < 20000 && src[a - 1] !== ' ') a--;
         while (b < src.length && b - i < 20000 && src[b] !== ' ') b++;
-        hits.push(src.slice(a, b));
+        const end = i + want.length;
+        hits.push([piece(a, i), piece(i, end), piece(end, b, true)]);
         if (!want) break;
       }
     }
-    return { want, hits };
+    return hits;
   };
 
   // Scripts that have not run yet. Some never do, so none counts for long.

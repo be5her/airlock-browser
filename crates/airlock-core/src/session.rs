@@ -1926,7 +1926,7 @@ impl Session {
 
     /// The same for callers that `scrub` all of the answer. Until then nothing may be done to
     /// its texts.
-    async fn page_call_raw(&self, tab: u32, frame: &str, call: &str) -> Result<Value> {
+    pub(crate) async fn page_call_raw(&self, tab: u32, frame: &str, call: &str) -> Result<Value> {
         self.page_eval(tab, frame, &format!("{}.{call}", self.library()))
             .await
     }

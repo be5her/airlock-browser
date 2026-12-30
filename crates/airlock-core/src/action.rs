@@ -1657,7 +1657,8 @@ impl Session {
             let frames: Vec<String> = self.with_tab(tab, |t| t.frames.keys().cloned().collect())?;
             let mut found = false;
             for f in frames {
-                let ask = self.page_call(tab, &f, &call);
+                // The marks of cuts are still needed to tell what is hidden.
+                let ask = self.page_call_raw(tab, &f, &call);
                 let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(2), ask).await else {
                     continue;
                 };
@@ -1687,19 +1688,13 @@ impl Session {
 
     /// Whether text the page was searched for is there for the agent to see.
     async fn shows(&self, found: &Value) -> bool {
-        let want = found["want"].as_str().unwrap_or_default();
-        let hits: Vec<_> = found["hits"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        if hits.is_empty() {
+        let hits = found.as_array().map(Vec::as_slice).unwrap_or_default();
+        let Some(b) = self.account.get().filter(|_| !hits.is_empty()) else {
             return false;
-        }
+        };
         self.refresh_secrets().await;
         hits.iter()
-            .any(|h| self.scrub(h.to_string()).to_lowercase().contains(want))
+            .any(|h| b.shows([0, 1, 2].map(|i| h[i].as_str().unwrap_or_default())))
     }
 
     /// Signing in is the user's part: an agent that types a password could swap the

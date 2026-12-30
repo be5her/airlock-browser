@@ -82,8 +82,24 @@ impl Secrets {
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('"', "&quot;");
+        // The way it stands in the path and behind the `#` of an address.
+        let [mut path, mut hash] = [String::new(), String::new()];
+        if let Ok(mut u) = url::Url::parse("http://x/") {
+            u.set_path(v);
+            u.set_fragment(Some(v));
+            path = u.path()[1..].into();
+            hash = u.fragment().unwrap_or_default().into();
+        }
+        // Some are taken for more than a name, like `../home`.
+        for s in [&mut path, &mut hash] {
+            if percent_decode(s) != v {
+                s.clear();
+            }
+        }
         for s in [
             v,
+            &path,
+            &hash,
             &encoded,
             &encoded.replace('+', "%20"),
             &quoted[1..quoted.len() - 1],
@@ -211,9 +227,67 @@ impl Secrets {
         self.hidden(self.cut(text, hide), hide)
     }
 
-    /// For what is kept.
+    /// For what is kept. A stored secret that the agent has said is not hidden from it, so its
+    /// first half can be left at a cut. That is taken out here too.
     pub fn scrub_all(&self, text: String) -> String {
-        self.hidden(self.cut(text, |_| true), |_| true)
+        let text = self.hidden(self.cut(text, |_| true), |_| true);
+        let mut out = String::new();
+        let mut parts = text.split('…').peekable();
+        while let Some(p) = parts.next() {
+            let cut = parts.peek().is_some();
+            let half = if cut { self.half_at_the_end(p) } else { 0 };
+            out.push_str(&p[..p.len() - half]);
+            if half > 0 {
+                out.push_str(HIDDEN);
+            }
+            if cut {
+                out.push('…');
+            }
+        }
+        out
+    }
+
+    /// How much of the end of a text is the beginning of a stored secret. Two letters are not
+    /// enough to tell.
+    fn half_at_the_end(&self, text: &str) -> usize {
+        let half = |e: &str| {
+            let ends = e.char_indices().map(|(i, _)| i).skip(3);
+            ends.filter(|i| text.ends_with(&e[..*i])).last()
+        };
+        let all = self.exact.iter().filter_map(|(e, _)| half(e));
+        all.max().unwrap_or(0)
+    }
+
+    /// Whether the agent gets to see a hit of a search in a page. It comes with the text before
+    /// and after it, in which cuts are not finished.
+    pub fn shows(&self, [before, hit, after]: [&str; 3]) -> bool {
+        let hide = |n| !self.said.contains(&n);
+        let mut text = String::new();
+        let mut cuts = Vec::new();
+        let mut ends = [0; 2];
+        for (i, part) in [before, hit, after].into_iter().enumerate() {
+            for (n, s) in part.split(CUT).enumerate() {
+                if n % 2 == 0 {
+                    text.push_str(s);
+                } else {
+                    cuts.push((text.len(), s));
+                }
+            }
+            if let Some(end) = ends.get_mut(i) {
+                *end = text.len();
+            }
+        }
+        let mut hidden = self.spans(&text, hide);
+        for (at, following) in cuts {
+            let whole = [&text[..at], following].concat();
+            let through = self.spans(&whole, hide).into_iter();
+            hidden.extend(
+                through
+                    .filter(|(a, b)| *a < at && at < *b)
+                    .map(|s| (s.0, at)),
+            );
+        }
+        !hidden.iter().any(|(a, b)| *a < ends[1] && ends[0] < *b)
     }
 
     /// Finishes the cuts that inject.js made: leaves nothing of what follows them, nor of a
@@ -578,6 +652,93 @@ mod tests {
             assert_eq!(s.scrub(t), want);
         }
         assert_eq!(Secrets::default().scrub(format!("x{a}y{b}…")), "x…");
+    }
+
+    #[test]
+    fn what_the_agent_has_said_is_not_kept_in_half() {
+        let mut s = Secrets::default();
+        s.hide("correct horse battery");
+        assert!(s.heard("correct horse battery"));
+        let [a, b] = CUT;
+        let shown = s.finish_cuts(format!("it is correct ho{a}rse battery{b}…, so…"));
+        // Hiding it would tell the agent that it was right.
+        assert_eq!(shown, "it is correct ho…, so…");
+        assert_eq!(s.scrub(shown.clone()), shown);
+        assert_eq!(s.scrub_all(shown), format!("it is {HIDDEN}…, so…"));
+        // Neither are words that only begin alike.
+        for t in ["a co…", "correct", "correct, …", "…", "", "cor… is"] {
+            let want = t.replace("cor…", &format!("{HIDDEN}…"));
+            assert_eq!(s.scrub_all(t.into()), want);
+        }
+    }
+
+    #[test]
+    fn a_search_finds_only_what_is_shown() {
+        const TOKEN: &str = "ghs_16C7e42F292c6912E7710c838347Ae178B4a";
+        let mut s = knowing(&[(TOKEN, true)], &[]);
+        s.hide("correct horse battery");
+        let [a, b] = CUT;
+        for (before, hit, after, shown) in [
+            ("it is ", "corr", "ect horse battery", false),
+            ("it is ", "corr", "ect answer", true),
+            // Another one near it says nothing about this one.
+            ("battery correct horse battery, ", "horse", " riding", true),
+            ("horse battery ", "corr", "ect horse battery", false),
+            // The cut goes through the secret, after the hit, in it or before it.
+            (
+                "it is ",
+                "corr",
+                &format!("ect{a} horse battery{b}…"),
+                false,
+            ),
+            (
+                "it is ",
+                &format!("corr{a}ect horse battery{b}…"),
+                "",
+                false,
+            ),
+            ("", "is", &format!(" corr{a}ect horse battery{b}…"), true),
+            (
+                &format!("it is corr{a}ect horse battery{b}"),
+                "…",
+                " so",
+                true,
+            ),
+            (&format!("x{a}{TOKEN}{b}… "), "it", " is", true),
+            ("key ", "ghs_16C7", &TOKEN[8..], false),
+            (
+                "key ",
+                "ghs_16C7",
+                &format!("{a}{}{b}…", &TOKEN[8..]),
+                false,
+            ),
+            ("", "", "", true),
+        ] {
+            assert_eq!(
+                s.shows([before, hit, after]),
+                shown,
+                "{before}|{hit}|{after}"
+            );
+        }
+        s.heard("correct horse battery");
+        assert!(s.shows(["it is ", "corr", "ect horse battery"]));
+    }
+
+    #[test]
+    fn a_stored_password_is_hidden_in_addresses() {
+        let mut s = Secrets::default();
+        s.hide("p@ss (new) \"wörd\"?");
+        let mut u = url::Url::parse("http://x.test/").unwrap();
+        u.set_path("/a/p@ss (new) \"wörd\"?/b");
+        assert_eq!(
+            s.scrub(u.to_string()),
+            format!("http://x.test/a/{HIDDEN}/b")
+        );
+        u.set_path("");
+        u.set_fragment(Some("a=p@ss (new) \"wörd\"?"));
+        assert_eq!(s.scrub(u.to_string()), format!("http://x.test/#a={HIDDEN}"));
+        s.hide("../home");
+        assert_eq!(s.scrub("go home".into()), "go home");
     }
 
     #[test]

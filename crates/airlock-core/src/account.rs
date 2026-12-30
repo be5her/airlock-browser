@@ -290,6 +290,10 @@ impl Binding {
         self.secrets.read().finish_cuts(text)
     }
 
+    pub fn shows(&self, hit: [&str; 3]) -> bool {
+        self.secrets.read().shows(hit)
+    }
+
     pub fn spare(&self) -> usize {
         self.secrets.read().spare()
     }

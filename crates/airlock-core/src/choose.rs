@@ -60,7 +60,8 @@ fn still_open(e: Error) -> Error {
 impl Session {
     /// The refs that elements have now which later steps of a call name.
     pub(crate) async fn named_already(&self, names: &[&str]) -> HashSet<String> {
-        let Ok(tab) = self.active_tab() else {
+        let tab = self.state.lock().in_use();
+        let Ok(tab) = self.usable_tab(tab) else {
             return HashSet::new();
         };
         let call = format!("namedAny({})", json!(names));

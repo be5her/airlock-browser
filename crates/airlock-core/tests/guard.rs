@@ -108,6 +108,7 @@ async fn mail() -> Site {
             const show = async i => o.textContent = (await Promise.all([...i.files].map(async f => f.name + '=' + await f.text()))).join();
             </script><label>Plain <input type=file onchange="show(this)" multiple></label>
             <button onclick="const i = document.createElement('input'); i.type = 'file'; i.onchange = () => show(i); i.click()">Attach</button>
+            <button onclick="const i = document.createElement('input'); i.type = 'file'; i.onchange = () => show(i); setTimeout(() => i.click(), 1500)">Soon</button>
             <button>Nothing</button>"#,
         ),
         "/code" => html(
@@ -1270,7 +1271,11 @@ fn the_user_is_taken_to_the_tab_they_are_asked_about() {
         let look = UserInput::SwitchTab { tab: 3 };
         session.user_input(look).await.unwrap();
         a.try_act_in("t2", ask.clone()).await;
-        assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        assert!(
+            a.last.contains("AWAITING_USER") && a.last.contains("this is t2"),
+            "{}",
+            a.last
+        );
         assert_eq!(shown(), 3);
         tokio::join!(a.try_act_in("t2", ask), async {
             let p = u.asked().await;
@@ -1352,11 +1357,50 @@ fn a_call_goes_on_in_its_own_tab_after_the_user() {
             let t = a.observe(json!({ "tab": tab })).await;
             assert!(t.contains(keys), "{tab}: {t}");
         }
+        // The same request in two tabs are two.
+        let before = u.approvals.pending().len();
+        let ask = json!([{ "action": "ask_user", "text": "Same" }]);
+        for tab in ["t1", "t2", "t2"] {
+            a.try_act_in(tab, ask.clone()).await;
+            assert!(a.last.contains("AWAITING_USER"), "{}", a.last);
+        }
+        assert_eq!(u.approvals.pending().len(), before + 2);
         u.end(a).await;
     });
 }
 
 /// One agent's step is allowed. What the page of another agent sends meanwhile is not.
+#[test]
+fn files_go_only_to_the_tab_they_are_for() {
+    run(async {
+        let s = mail().await;
+        let u = User::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("one.txt");
+        std::fs::write(&file, "first").unwrap();
+        let open = json!({ "url": s.url("app", "/upload") });
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        let go = json!([{ "action": "navigate", "url": s.url("app", "/upload"), "new_tab": true }]);
+        a.act_in("t1", go).await;
+        a.page().await;
+        let nothing = a.find("\"Nothing\"");
+        // It asks for a file while the first page is about to get one.
+        a.act_in("t2", json!([{ "action": "click", "name": "Soon" }]))
+            .await;
+        let steps = json!([{ "action": "upload", "ref": nothing, "files": [file] }]);
+        u.during(&mut a, steps, Answer::AllowOnce).await;
+        assert!(a.last.contains("did not ask for a file"), "{}", a.last);
+        assert!(
+            a.last.contains("the page asked for a file"),
+            "it did ask: {}",
+            a.last
+        );
+        let t = a.observe(json!({ "tab": "t2" })).await;
+        assert!(!t.contains("one.txt"), "{t}");
+        u.end(a).await;
+    });
+}
+
 #[test]
 fn an_answer_is_for_the_tab_of_the_step() {
     run(async {

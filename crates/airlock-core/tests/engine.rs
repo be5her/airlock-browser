@@ -1069,6 +1069,40 @@ fn a_call_that_names_a_tab_never_goes_on_in_another() {
 }
 
 #[test]
+fn what_an_earlier_call_left_behind_does_not_move_the_next() {
+    run(async {
+        let s = site(|r| {
+            html(&format!(
+                "<h1>Page {}</h1><p id=k>keys 0</p>
+                <button onclick=\"other.postMessage(1); setTimeout(() => window.open('/late'), 700)\">Soon</button>
+                <button>Here</button><script>
+                let n = 0;
+                addEventListener('keydown', () => k.textContent = 'keys ' + ++n);
+                const other = new BroadcastChannel('other');
+                // Keeps the next call waiting before its first step.
+                other.onmessage = () => {{ const end = Date.now() + 1500; while (Date.now() < end); }};
+                </script>",
+                r.path
+            ))
+        })
+        .await;
+        let mut a = Agent::open(&s.url("app", "/a")).await;
+        let go = json!([{ "action": "navigate", "url": s.url("app", "/b"), "new_tab": true }]);
+        a.act_in("t1", go).await;
+        a.act_in("t2", json!([{ "action": "click", "name": "Soon" }]))
+            .await;
+        let steps = json!([
+            { "action": "press", "key": "x" },
+            { "action": "click", "name": "Here" }
+        ]);
+        let t = a.act(steps).await;
+        assert!(t.contains("a new tab opened: t3 (use switch_tab"), "{t}");
+        assert!(t.contains("Page /a") && t.contains("keys 1"), "{t}");
+        a.close().await;
+    });
+}
+
+#[test]
 fn a_hung_tab_that_is_named_is_replaced_without_moving_others() {
     run(async {
         let (s, mut a, mut b) = shared().await;

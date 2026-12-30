@@ -295,12 +295,11 @@ impl Session {
             let now = std::time::Instant::now();
             st.last_used = now;
             st.consent.until = Some(now + self.patience);
-            (
-                st.active,
-                st.tabs
-                    .get(&st.active)
-                    .map(|t| (t.navigations, t.url.clone())),
-            )
+            // From here on, what happens in the tab of an earlier call is not this one's doing.
+            let tab = st.in_use();
+            st.at = tab;
+            let page = st.tabs.get(&tab);
+            (tab, page.map(|t| (t.navigations, t.url.clone())))
         };
 
         // Runs even if the caller cancels us halfway.
@@ -365,7 +364,11 @@ impl Session {
                 turned = self.state.lock().turn_to_named();
             }
             let acts = !matches!(step.action.as_str(), "wait" | "scroll" | "ask_user");
-            self.state.lock().consent.begin(acts);
+            {
+                let st = &mut *self.state.lock();
+                st.at = st.in_use();
+                st.consent.begin(acts);
+            }
             self.set_dialog(step);
             // Later steps that only fill fields don't need a full settle between them.
             let quick = steps.get(done + 1).is_some_and(|next| {
@@ -748,7 +751,7 @@ impl Session {
         }
         self.agents_turn()?;
         // A button that opens a file chooser.
-        self.state.lock().chooser = Some(copies);
+        self.state.lock().chooser = Some((tab, copies));
         let clicked = async {
             let (x, y, _) = self.locate(tab, s, r).await?;
             self.mouse(tab, x, y, 1).await?;
@@ -778,12 +781,18 @@ impl Session {
             ..self.question(&self.with_tab(tab, |t| t.url.clone())?)
         };
         // What happens meanwhile is the user's doing.
-        {
+        let key = {
             let mut st = self.state.lock();
             st.acting = false;
             st.control.asked = Some(tab);
-        }
-        let done = self.consent(tab, Kind::Handoff, q, format!("handoff {text}"), None);
+            // Others can ask the same in their tabs. The active one can have become another
+            // until the step is repeated.
+            match st.named {
+                Some(_) => format!("handoff in t{tab}: {text}"),
+                None => format!("handoff {text}"),
+            }
+        };
+        let done = self.consent(tab, Kind::Handoff, q, key, None);
         let done = done.await;
         let mut st = self.state.lock();
         st.acting = true;
@@ -1014,24 +1023,13 @@ impl Session {
                 "nth counts from 1, and goes with select, or click with name",
             ));
         }
-        {
-            let mut st = self.state.lock();
-            st.at = st.active;
-        }
         // Navigation is how one recovers from a crashed or missing tab.
         if s.action == "navigate" {
             return self.navigate(s).await;
         }
-        let mut tab = self.active_tab()?;
-        if s.action == "ask_user" {
-            let meant = {
-                let st = self.state.lock();
-                // The user may be steering already, and looking at another.
-                let own = st.named.unwrap_or_else(|| st.home());
-                if st.control.user { own } else { tab }
-            };
-            tab = self.usable_tab(meant)?;
-        }
+        // The user may be steering already, and looking at another.
+        let tab = self.state.lock().in_use();
+        let tab = self.usable_tab(tab)?;
         self.watch(tab, true);
         // The frame that was acted on is the one whose reaction matters.
         let mut acted: Option<String> = None;

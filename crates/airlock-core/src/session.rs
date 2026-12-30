@@ -71,7 +71,7 @@ pub(crate) struct State {
     pub named: Option<u32>,
     /// Where calls that name no tab go on, if one that did has left another in use.
     home: Option<u32>,
-    /// The tab in which the current step began.
+    /// The tab in which the current step began, or the call before its first. 0 between calls.
     pub at: u32,
     next_tab: u32,
     /// Document tag (the letters of a ref) to frame id.
@@ -103,9 +103,9 @@ pub(crate) struct State {
     helper: Option<(String, oneshot::Sender<Arc<str>>)>,
     pub consent: Consent,
     pub control: Control,
-    /// Files for the next file chooser, and their copies for as long as pages may
+    /// Files for the next file chooser of a tab, and their copies for as long as pages may
     /// read them.
-    pub chooser: Option<Vec<PathBuf>>,
+    pub chooser: Option<(u32, Vec<PathBuf>)>,
     pub uploads: Vec<tempfile::TempDir>,
 }
 
@@ -158,15 +158,17 @@ impl State {
 
     /// The tab that the running call is about, also while the user looks at another.
     pub fn in_use(&self) -> u32 {
-        match self.control.left.or(self.named) {
-            Some(t) if self.control.user => t,
-            _ => self.active,
+        if !self.control.user {
+            return self.active;
         }
+        let own = self.control.left.or(self.named);
+        own.unwrap_or_else(|| self.home())
     }
 
     /// The call is over. What it had in use stays in view until the next one.
     pub fn leave_named(&mut self) {
         self.calling = false;
+        self.at = 0;
         self.control.left = None;
         self.named = None;
         if self.active == 0 {
@@ -737,7 +739,9 @@ impl Session {
                 let opener = info["openerId"].as_str();
                 let opener = opener.and_then(|o| st.tabs.iter().find(|(_, t)| t.target_id == o));
                 let own = opener.is_none_or(|(o, _)| *o == st.active || *o == st.at);
-                let what = if st.acting && own || st.active == 0 {
+                // Without a tab any will do, but not for a call that has named one.
+                let lost = st.active == 0;
+                let what = if (st.acting || lost) && own || lost && st.named.is_none() {
                     st.active = id;
                     match st.named {
                         Some(_) => "this call goes on in it; after that, name it with tab",
@@ -1620,7 +1624,7 @@ impl Session {
                 let node = p["backendNodeId"].clone();
                 if st.control.user {
                     st.control.chooser = Some((sid.clone(), node));
-                } else if let Some(files) = st.chooser.take() {
+                } else if let Some((_, files)) = st.chooser.take_if(|(t, _)| *t == tab_id) {
                     self.cdp.send(
                         Some(sid),
                         "DOM.setFileInputFiles",

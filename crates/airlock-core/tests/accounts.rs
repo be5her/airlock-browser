@@ -2,6 +2,8 @@
 
 mod support;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use airlock_core::{Engine, EngineConfig, Finish};
@@ -80,11 +82,44 @@ async fn shop() -> Site {
     .await
 }
 
+/// Fails if a file in there has the token in the clear, and returns how many it read. Virus scanners look at every file when it
+/// is first opened, which takes much longer than reading it. So several are opened at a time, and
+/// only those of the browser that is asked about, not of all that other tests have open.
+async fn no_token_in(dir: PathBuf) -> usize {
+    let search = move || {
+        let (mut dirs, mut files) = (vec![dir], Vec::new());
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let dir = e.file_type().is_ok_and(|t| t.is_dir());
+                if dir { &mut dirs } else { &mut files }.push(e.path());
+            }
+        }
+        let token = aho_corasick::AhoCorasick::new([&TOKEN[..16]]).unwrap();
+        let (next, read) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    while let Some(f) = files.get(next.fetch_add(1, Relaxed)) {
+                        if let Ok(raw) = std::fs::read(f) {
+                            read.fetch_add(1, Relaxed);
+                            assert!(!token.is_match(&raw), "token in {f:?}");
+                        }
+                    }
+                });
+            }
+        });
+        read.into_inner()
+    };
+    tokio::task::spawn_blocking(search).await.unwrap()
+}
+
 #[test]
 fn a_stored_login_comes_back_whole_and_stays_hidden() {
     run(async {
         let s = shop().await;
-        sign_in("ada", &s.url("app", "/login?ada"), &["app.localhost"]).await;
+        let window = sign_in_window("ada", &s.url("app", "/login?ada"), &["app.localhost"]).await;
+        assert!(no_token_in(window.profile_for_test().await.unwrap()).await > 5);
+        window.shutdown().await;
         sign_in("bob", &s.url("app", "/login?bob"), &["app.localhost"]).await;
         let who = s.url("app", "/who");
 
@@ -121,27 +156,9 @@ fn a_stored_login_comes_back_whole_and_stays_hidden() {
 
         // Neither the vault nor Chrome's scratch profile has it in the clear.
         a.act(json!([{ "action": "navigate", "url": who }])).await;
-        let mut dirs = vec![test_vault().dir];
-        for e in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
-            let ours = format!("airlock-profile-{}-", std::process::id());
-            if e.file_name().to_string_lossy().starts_with(&ours) {
-                dirs.push(e.path());
-            }
-        }
-        assert!(dirs.len() > 1);
-        let token = aho_corasick::AhoCorasick::new([&TOKEN[..16]]).unwrap();
-        let mut files = 0;
-        while let Some(d) = dirs.pop() {
-            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-                if e.path().is_dir() {
-                    dirs.push(e.path());
-                } else if let Ok(raw) = std::fs::read(e.path()) {
-                    files += 1;
-                    assert!(!token.is_match(&raw), "token in {:?}", e.path());
-                }
-            }
-        }
-        assert!(files > 5);
+        assert!(no_token_in(test_vault().dir).await > 0);
+        let engine = a.tools.engine();
+        assert!(no_token_in(engine.profile_for_test().await.unwrap()).await > 5);
         for s in [a, b, c] {
             s.close().await;
         }

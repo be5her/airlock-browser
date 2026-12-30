@@ -48,6 +48,10 @@ impl BrowserProcess {
         self.child.lock().id()
     }
 
+    pub fn profile(&self) -> Option<&Path> {
+        self.profile.as_ref().map(TempDir::path)
+    }
+
     pub fn kill(&self) {
         let mut child = self.child.lock();
         // SAFETY: the child leads its own process group and has not been reaped,

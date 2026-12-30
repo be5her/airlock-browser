@@ -868,6 +868,7 @@
   const rest = async (request, blind, frame, limit) => {
     const start = performance.now();
     let late = -1e9;
+    let heard = null;
     const within = async (ms, wait) => {
       const from = performance.now();
       const r = await wait;
@@ -885,7 +886,13 @@
       const now = performance.now();
       const until = () => Math.max(lastMutation + STILL, start - request + STILL, start + SOON, late + SOON);
       let left = until() - now;
-      if (left <= 0) return true;
+      if (left <= 0) {
+        if (!stores || heard === lastMutation) return true;
+        // Whoever keeps the databases answers in turn. If that takes long, so does the rest.
+        heard = lastMutation;
+        await within(0, Promise.race([findStores(), pause(limit)]));
+        continue;
+      }
       if (now - start > limit) return false;
       if (!blind() && !stores) {
         // Sooner it could not say enough, and asking again gets only what is left of the 50.

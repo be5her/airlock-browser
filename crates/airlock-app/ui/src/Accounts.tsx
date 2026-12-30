@@ -416,7 +416,7 @@ function List({ o, past, task, go, view, setView }: {
       </div>
       <Outcome of={task} />
       {adding && <Add task={task} blocked={blocked} close={() => setAdding(false)} />}
-      {many && (
+      {(many || f.query || f.guard) && (
         <div className="filters" role="search">
           <Search label="Search names and sites" value={f.query} set={(query) => set({ query })} />
           <select aria-label="What agents may do" value={f.guard} onChange={(e) => set({ guard: e.target.value as Guard | "" })}>

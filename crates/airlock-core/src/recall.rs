@@ -131,10 +131,8 @@ pub fn digest(name: &str, about: &About, r: &Record) -> Digest {
                     if let Some(u) = line.strip_prefix("url: ") {
                         visit(host(u));
                     }
-                    let expired = line.starts_with("notice: the login has expired")
-                        || line.starts_with("hint: ")
-                            && line.contains("the login may have expired");
-                    if expired {
+                    // The hint that it may have is given for any link to another site.
+                    if line.starts_with("notice: the login has expired") {
                         d.login = Some(false);
                     }
                 }

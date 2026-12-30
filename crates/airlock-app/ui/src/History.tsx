@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Unlock } from "./Accounts";
-import { api, type Digest, type Found, type Health, type Overview, type PastSession, type Record } from "./api";
+import { api, type History, type Digest, type Found, type Health, type Overview, type PastSession, type Record } from "./api";
 import type { Go } from "./go";
 import { ALL_SESSIONS, allSites, byDay, facts, type HistoryFilters, listed, passes, sitesOf, type What } from "./past";
 import { KINDS } from "./Question";
@@ -366,14 +366,18 @@ const WHATS: [Exclude<What, "">, string][] = [
 const BATCH = 8;
 const PAGE = 100;
 
-/** Searches in everything that `names` have, a few at a time. */
-function useSearch(names: string[], query: string) {
+/** Searches in everything that `sessions` have, a few at a time. Those that are open go on, so
+ *  they are searched again whenever the history was read again. */
+function useSearch(sessions: PastSession[], query: string, history: History | null) {
+  const names = sessions.map((p) => p.name);
   const [state, set] = useState<{ query: string; found: ReadonlyMap<string, Found | null>; error: string | null }>({
     query: "", found: new Map(), error: null,
   });
   const done = useRef(state);
   done.current = state;
   const list = names.join();
+  const open = sessions.filter((p) => p.open).map((p) => p.name).join();
+  const again = open && history;
   useEffect(() => {
     if (!query) {
       // Open sessions go on, so the same words can be in more of them the next time.
@@ -383,14 +387,22 @@ function useSearch(names: string[], query: string) {
     let on = true;
     const run = async () => {
       const found = new Map(done.current.query === query ? done.current.found : []);
-      const left = list.split(",").filter((n) => n && !found.has(n));
+      const goOn = new Set(open.split(","));
+      const left = list.split(",").filter((n) => n && (!found.has(n) || goOn.has(n)));
       for (let i = 0; on && i < left.length; i += BATCH) {
         const some = left.slice(i, i + BATCH);
         let error: string | null = null;
-        const hits = await api.searchHistory(some, query).catch((e) => {
+        const failed = (e: unknown) => {
           error = `Some records could not be searched: ${e}`;
           return [];
-        });
+        };
+        // One that cannot be read must not hide the others.
+        const each = async () => {
+          const all: Found[] = [];
+          for (const n of some) if (on) all.push(...(await api.searchHistory([n], query).catch(failed)));
+          return all;
+        };
+        const hits = await api.searchHistory(some, query).catch(each);
         if (!on) return;
         for (const n of some) found.set(n, hits.find((h) => h.name === n) ?? null);
         set((old) => ({ query, found: new Map(found), error: error ?? (old.query === query ? old.error : null) }));
@@ -402,7 +414,7 @@ function useSearch(names: string[], query: string) {
       on = false;
       clearTimeout(t);
     };
-  }, [list, query]);
+  }, [list, open, again, query]);
   const current = query !== "" && state.query === query;
   const found = current ? state.found : new Map<string, Found | null>();
   return { found, error: current ? state.error : null, left: query ? names.filter((n) => !found.has(n)).length : 0 };
@@ -502,7 +514,7 @@ function useResult(past: Past, f: HistoryFilters) {
   const fits = (past.history?.sessions ?? []).map((p) => [p, passes(p, digests.get(p.name), f, now)] as const);
   const candidates = fits.filter(([, ok]) => ok).map(([p]) => p);
   const unsure = fits.filter(([p, ok]) => ok === null && !past.unread.has(p.name)).length;
-  const search = useSearch(candidates.map((p) => p.name), query);
+  const search = useSearch(candidates, query, past.history);
   const seen = query ? candidates.filter((p) => search.found.get(p.name) || listed(p, digests.get(p.name), query)) : candidates;
   return { now, query, seen, search, waits: search.left + unsure };
 }

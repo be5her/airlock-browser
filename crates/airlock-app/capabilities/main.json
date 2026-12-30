@@ -36,6 +36,11 @@
     "allow-lock",
     "allow-set-passphrase",
     "allow-save-settings",
-    "allow-apply-settings"
+    "allow-apply-settings",
+    "allow-check-updates",
+    "allow-download-update",
+    "allow-install-update",
+    "allow-open-release",
+    "allow-set-beta-builds"
   ]
 }

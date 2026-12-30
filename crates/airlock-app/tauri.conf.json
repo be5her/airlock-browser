@@ -14,6 +14,18 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "dmg", "deb"],
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.icns", "icons/icon.ico"]
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.icns", "icons/icon.ico"],
+    "publisher": "Besher Karam",
+    "homepage": "https://github.com/be5her/airlock-browser",
+    "shortDescription": "A browser built for agents",
+    "macOS": { "signingIdentity": "-" },
+    "windows": { "nsis": { "installerHooks": "nsis/hooks.nsh" } }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDgyMzM1NUMxNzg3OEU3MEIKUldRTDUzaDR3VlV6Z3NYTGdqNTdZK2RjYkZhNDc3bzZHY3R1WmlCUG1OY2FuUEVLblFpQkt4WjIK",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
   }
 }

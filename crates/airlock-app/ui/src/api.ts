@@ -89,12 +89,31 @@ export interface Session {
   wantsFile: boolean;
 }
 
+/** `betaBuilds` has its own command. */
 export interface Settings {
   chrome: string | null;
   privateHosts: string[];
   blockTrackers: boolean;
   /** 0 keeps no history. */
   historyDays: number;
+}
+
+export interface Update {
+  current: string;
+  /** Whether this copy looks for updates at all. */
+  supported: boolean;
+  /** Whether it can also install them. */
+  installable: boolean;
+  /** Why not. */
+  note: string | null;
+  betaSupported: boolean;
+  beta: boolean;
+  status: "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "installing";
+  version: string | null;
+  percent: number | null;
+  error: string | null;
+  /** When it last looked, in Unix seconds. */
+  checked: number | null;
 }
 
 export interface Overview {
@@ -108,6 +127,7 @@ export interface Overview {
   problems: string[];
   cli: string;
   cliFound: boolean;
+  update: Update;
 }
 
 export interface Frame {
@@ -158,6 +178,11 @@ export const api = {
     invoke<void>("set_passphrase", { current, new: next }),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   applySettings: () => invoke<void>("apply_settings"),
+  checkUpdates: () => invoke<void>("check_updates"),
+  downloadUpdate: () => invoke<void>("download_update"),
+  installUpdate: () => invoke<void>("install_update"),
+  openRelease: () => invoke<void>("open_release"),
+  setBetaBuilds: (on: boolean) => invoke<void>("set_beta_builds", { on }),
 };
 
 export function useEvent(name: string, run: () => void) {

@@ -7,6 +7,7 @@ import { Live } from "./Live";
 import { Question } from "./Question";
 import { SettingsPage } from "./SettingsPage";
 import { hostOf, plain } from "./text";
+import { UpdateItem } from "./Updates";
 import "./styles.css";
 
 type Page = "accounts" | "history" | "settings" | "questions" | { session: string };
@@ -69,6 +70,7 @@ function Home() {
             />
           ))}
         </ul>
+        <UpdateItem u={o.update} refresh={refresh} />
       </nav>
       <main className={session || wide ? "wide" : ""}>
         {o.problems.map((p) => <p key={p} className="error" role="alert">{p}</p>)}

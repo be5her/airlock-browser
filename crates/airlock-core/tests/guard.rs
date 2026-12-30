@@ -382,6 +382,18 @@ fn accounts_can_be_guarded_more_closely() {
     });
 }
 
+/// Waits for what a page writes a moment later, such as the contents of a file.
+async fn shows(a: &mut Agent, what: &str) {
+    for _ in 0..50 {
+        if a.last.contains(what) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        a.page().await;
+    }
+    panic!("no {what:?} in:\n{}", a.last);
+}
+
 #[test]
 fn uploads_send_what_the_user_agreed_to() {
     run(async {
@@ -412,15 +424,13 @@ fn uploads_send_what_the_user_agreed_to() {
             std::fs::write(&one, "secret").unwrap();
             u.approvals.answer(p.id, Answer::AllowOnce);
         });
-        assert!(
-            a.last.contains("one.txt=first,two.txt=second"),
-            "{}",
-            a.last
-        );
+        shows(&mut a, "one.txt=first,two.txt=second").await;
         a.page().await;
         let steps = up(&a.find("\"Attach\""), json!([two]));
         u.during(&mut a, steps, Answer::AllowOnce).await;
-        assert!(a.page().await.contains("two.txt=second"), "{}", a.last);
+        a.page().await;
+        // Alone on its line, unlike the text of the first upload.
+        shows(&mut a, "\ntwo.txt=second").await;
         let steps = up(&a.find("\"Nothing\""), json!([two]));
         u.during(&mut a, steps, Answer::AllowOnce).await;
         assert!(a.last.contains("did not ask for a file"), "{}", a.last);

@@ -69,6 +69,9 @@ textarea { resize: vertical; }
 .item span { min-width: 0; }
 .item span, .item small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item small { display: block; }
+.update { margin-top: 20px; display: grid; gap: 6px; }
+.update .confirm { margin-inline: 10px; }
+progress { width: 100%; accent-color: var(--accent); }
 .badge { margin-left: auto; background: var(--warn); color: var(--paper); border-radius: 9px; padding: 0 7px; font-size: 12px; }
 .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--soft); }
 .dot.busy { background: var(--accent); border-color: var(--accent); }

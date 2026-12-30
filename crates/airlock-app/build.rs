@@ -44,6 +44,11 @@ fn main() {
         "set_passphrase",
         "save_settings",
         "apply_settings",
+        "check_updates",
+        "download_update",
+        "install_update",
+        "open_release",
+        "set_beta_builds",
     ]);
     tauri_build::try_build(Attributes::new().app_manifest(commands)).expect("tauri configuration");
 }

@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::App;
 use crate::settings::Settings;
+use crate::updates;
 
 type Answered<T> = Result<T, String>;
 
@@ -46,6 +47,7 @@ pub struct Overview {
     /// Path of the command-line tool that agents start.
     cli: String,
     cli_found: bool,
+    update: updates::Shown,
 }
 
 #[tauri::command]
@@ -79,7 +81,8 @@ pub async fn overview(app: State<'_, App>) -> Answered<Overview> {
         accounts,
         sessions,
         signing_in: app.signing_in.lock().as_ref().map(|s| s.name.clone()),
-        stale: settings != app.running.lock().applied,
+        stale: !settings.same_engine(&app.running.lock().applied),
+        update: app.updates.shown(settings.beta_builds),
         settings,
         problems,
         cli_found: cli.is_file(),
@@ -389,11 +392,14 @@ pub async fn set_passphrase(
 
 #[tauri::command]
 pub fn save_settings(app: State<'_, App>, settings: Settings) -> Answered<()> {
-    let settings = settings.checked()?;
+    let mut settings = settings.checked()?;
+    let mut current = app.settings.lock();
+    // Has its own command.
+    settings.beta_builds = current.beta_builds;
     settings
         .save(&data_dir())
         .map_err(|e| format!("The settings could not be saved: {e}"))?;
-    *app.settings.lock() = settings;
+    *current = settings;
     app.problems.lock().settings = None;
     Ok(())
 }
@@ -402,4 +408,45 @@ pub fn save_settings(app: State<'_, App>, settings: Settings) -> Answered<()> {
 #[tauri::command]
 pub async fn apply_settings(handle: AppHandle) {
     crate::replace_engine(&handle).await;
+}
+
+#[tauri::command]
+pub async fn check_updates(handle: AppHandle) -> Answered<()> {
+    updates::check(&handle).await
+}
+
+#[tauri::command]
+pub async fn download_update(handle: AppHandle) -> Answered<()> {
+    updates::download(&handle).await
+}
+
+/// Ends the open sessions and the app. The installer starts it again.
+#[tauri::command]
+pub async fn install_update(handle: AppHandle) -> Answered<()> {
+    updates::install(&handle).await
+}
+
+/// Opens the page of the offered version, or of all versions, in the user's browser.
+#[tauri::command]
+pub fn open_release(app: State<'_, App>) -> Answered<()> {
+    tauri_plugin_opener::open_url(app.updates.page(), None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_beta_builds(handle: AppHandle, app: State<'_, App>, on: bool) -> Answered<()> {
+    {
+        let mut current = app.settings.lock();
+        let changed = Settings {
+            beta_builds: on,
+            ..current.clone()
+        };
+        changed
+            .save(&data_dir())
+            .map_err(|e| format!("The settings could not be saved: {e}"))?;
+        *current = changed;
+    }
+    if !on {
+        app.updates.drop_beta();
+    }
+    updates::check(&handle).await
 }

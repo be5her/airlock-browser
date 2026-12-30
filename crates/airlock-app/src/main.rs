@@ -5,6 +5,7 @@
 
 mod commands;
 mod settings;
+mod updates;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -58,6 +59,7 @@ struct App {
     shown: Mutex<Option<String>>,
     /// Whatever sends pictures to the main window, by the number of its channel.
     watching: Mutex<Option<(u32, AbortHandle)>>,
+    updates: updates::Updates,
 }
 
 impl App {
@@ -71,6 +73,18 @@ impl App {
         }
     }
 }
+
+struct Start {
+    /// The event loop runs. What is sent to it earlier can get lost.
+    running: bool,
+    /// The main window was asked for before that.
+    show_main: bool,
+}
+
+static START: Mutex<Start> = Mutex::new(Start {
+    running: false,
+    show_main: false,
+});
 
 const MAIN: &str = "main";
 const APPROVALS: &str = "approvals";
@@ -90,7 +104,24 @@ fn window(
     setup(b).build()
 }
 
+/// Shows the main window, soon. Not at once: callers may be inside a message from another
+/// program or from a page, where making a window hangs the app on Windows.
 fn show_main(app: &AppHandle) {
+    {
+        let mut start = START.lock();
+        if !start.running {
+            start.show_main = true;
+            return;
+        }
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || open_main(&handle));
+    });
+}
+
+fn open_main(app: &AppHandle) {
     let w = match app.get_webview_window(MAIN) {
         Some(w) => w,
         None => {
@@ -224,8 +255,7 @@ async fn ask(app: AppHandle) {
             told = tip;
         }
         if state.approvals.take_locked_out() {
-            let handle = app.clone();
-            let _ = app.run_on_main_thread(move || show_main(&handle));
+            show_main(&app);
         }
         let _ = app.emit("changed", ());
         // Many changes at once are one for the windows.
@@ -245,6 +275,7 @@ fn quit(app: &AppHandle) {
         let state = app.state::<App>();
         let _last = state.replacing.lock().await;
         state.engine().shutdown().await;
+        updates::install_on_quit(&app).await;
         app.exit(0);
     });
 }
@@ -307,6 +338,7 @@ fn setup(app: &AppHandle, background: bool) -> Result<(), Box<dyn std::error::Er
         signing_in: Mutex::default(),
         shown: Mutex::default(),
         watching: Mutex::default(),
+        updates: updates::Updates::new(app),
     });
     // Made in advance, so that a question appears at once.
     window(app, APPROVALS, "approvals.html", |b| {
@@ -321,6 +353,7 @@ fn setup(app: &AppHandle, background: bool) -> Result<(), Box<dyn std::error::Er
     let handle = app.clone();
     tauri::async_runtime::spawn(async move { update_lock_item(&handle).await });
     warm_up(app);
+    tauri::async_runtime::spawn(updates::watch(app.clone()));
     if !background {
         show_main(app);
     }
@@ -336,7 +369,9 @@ fn main() {
         )
         .init();
     let is_background = |args: &[String]| args.iter().any(|a| a == "--background");
-    let background = is_background(&std::env::args().collect::<Vec<_>>());
+    let args: Vec<_> = std::env::args().collect();
+    // After an update the user has just asked for, the window comes back.
+    let background = is_background(&args) && !args.iter().any(|a| a == updates::UPDATED);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(
             move |app, args, _dir| {
@@ -346,6 +381,7 @@ fn main() {
             },
         ))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| setup(app.handle(), background))
         .on_window_event(|w, e| match (w.label(), e) {
             // The questions stay open; the main window lists them too.
@@ -402,10 +438,25 @@ fn main() {
             commands::set_passphrase,
             commands::save_settings,
             commands::apply_settings,
+            commands::check_updates,
+            commands::download_update,
+            commands::install_update,
+            commands::open_release,
+            commands::set_beta_builds,
         ])
         .build(tauri::generate_context!())
         .expect("the app can start");
-    app.run(|_, e| {
+    app.run(|app, e| {
+        if let RunEvent::Ready = e {
+            let wanted = {
+                let mut start = START.lock();
+                start.running = true;
+                start.show_main
+            };
+            if wanted {
+                show_main(app);
+            }
+        }
         // Without windows it keeps running in the tray.
         if let RunEvent::ExitRequested {
             api, code: None, ..

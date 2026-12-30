@@ -67,6 +67,15 @@ impl Trouble {
         }
     }
 
+    /// Whether this is about the provider, and not about one model or one conversation.
+    pub fn of_provider(&self) -> bool {
+        use Kind::*;
+        matches!(
+            self.kind,
+            KeyRefused | NoCredit | Limit | Unreachable | Overloaded
+        )
+    }
+
     pub fn silent() -> Self {
         Self::passing(Kind::Unreachable, "There was no answer.")
     }

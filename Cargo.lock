@@ -67,7 +67,6 @@ dependencies = [
 name = "airlock-app"
 version = "0.1.0"
 dependencies = [
- "airlock-agent",
  "airlock-core",
  "parking_lot",
  "reqwest",

@@ -28,6 +28,12 @@ use crate::session::{HELD, Session};
 use crate::snapshot::clip;
 use crate::tools::ToolOutput;
 
+/// Milliseconds since 1970.
+pub(crate) fn now_ms() -> u64 {
+    let at = SystemTime::now().duration_since(UNIX_EPOCH);
+    at.map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Longer texts are cut. An agent sees at most a little less by default.
 const MAX_TEXT: usize = 20_000;
 /// What may wait for a slow disk, in bytes. Beyond that the record ends.
@@ -250,8 +256,7 @@ impl Log {
     }
 
     fn add(&self, event: Event) {
-        let at = SystemTime::now().duration_since(UNIX_EPOCH);
-        let at = at.map_or(0, |d| d.as_millis() as u64);
+        let at = now_ms();
         let mut slot = self.tx.lock();
         let entry = Entry { at, event };
         self.recent.send_if_modified(|all| {
@@ -434,6 +439,11 @@ impl Session {
         let all = self.log.get().map(|l| l.recent.borrow());
         all.and_then(|a| a.get(from..).map(<[_]>::to_vec))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn has_ended(&self) -> bool {
+        let last = |l: &Log| matches!(l.recent.borrow().last(), Some(e) if matches!(e.event, Event::Closed { .. }));
+        self.log.get().is_some_and(last)
     }
 
     /// Changes whenever there are more of them.

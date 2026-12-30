@@ -67,6 +67,8 @@ pub(crate) struct State {
     pub task: Option<String>,
     pub visual: bool,
     pub closed: bool,
+    /// When an agent got it, in milliseconds since 1970.
+    pub started: u64,
     pub last_used: Instant,
     pub tabs: BTreeMap<u32, Tab>,
     /// The tab in use: that of the running call, or what the user looks at.
@@ -736,6 +738,7 @@ impl Session {
                 goal: String::new(),
                 visual: cfg.interactive,
                 closed: false,
+                started: 0,
                 last_used: Instant::now(),
                 tabs: BTreeMap::new(),
                 active: 0,

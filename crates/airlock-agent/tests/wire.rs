@@ -2,6 +2,7 @@
 
 mod fake;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use airlock_agent::wire::{
@@ -76,12 +77,13 @@ async fn ask(
         description: "Do it".into(),
         schema: json!({ "type": "object" }),
     }];
+    let turns: Vec<_> = turns.iter().cloned().map(Arc::new).collect();
     let ask = Ask {
         provider: "p1",
         model: m,
         system: "SYSTEM",
         tools: &tools,
-        turns,
+        turns: &turns,
         about: "talk",
     };
     let mut said = String::new();

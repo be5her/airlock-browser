@@ -89,6 +89,8 @@ pub struct TabInfo {
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub id: String,
+    /// Milliseconds since 1970.
+    pub started: u64,
     pub account: Option<String>,
     pub goal: String,
     /// It works on a copy of the account that cannot change anything.
@@ -172,6 +174,7 @@ impl Session {
         let st = self.state.lock();
         SessionInfo {
             id: self.id.clone(),
+            started: st.started,
             account: self.account.get().map(|b| b.account().alias.clone()),
             goal: st.goal.clone(),
             copy: self.account.get().is_some_and(|b| b.snapshot),
@@ -198,6 +201,19 @@ impl Session {
                 .map(|d| (d.kind.clone(), d.message.clone(), d.default.clone())),
             wants_file: st.control.chooser.is_some(),
         }
+    }
+
+    /// The whole address of the page in use. Unlike all that agents are told, it may have
+    /// secrets in it: it is only for opening the page again.
+    pub fn place(&self) -> Option<String> {
+        let st = self.state.lock();
+        let t = st.tabs.get(&st.active)?;
+        t.url.starts_with("http").then(|| t.url.clone())
+    }
+
+    /// Whether it still has a browser.
+    pub fn is_open(&self) -> bool {
+        !self.state.lock().closed && !self.has_ended()
     }
 
     /// Lets the agent's next step wait, or go on.

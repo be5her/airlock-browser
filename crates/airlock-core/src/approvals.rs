@@ -80,6 +80,8 @@ pub struct Pending {
     pub asked: u64,
     /// Whether the agent is still waiting. If not, it has to repeat the step.
     pub waiting: bool,
+    /// If not, the seconds for which it can still be answered.
+    pub left: Option<u64>,
     #[serde(flatten)]
     pub question: Question,
 }
@@ -197,6 +199,7 @@ impl Approvals {
                 id: *id,
                 asked: e.asked,
                 waiting: e.waiting > 0,
+                left: (e.waiting == 0).then(|| KEPT.saturating_sub(e.made.elapsed()).as_secs()),
                 question: e.question.clone(),
             })
             .collect()

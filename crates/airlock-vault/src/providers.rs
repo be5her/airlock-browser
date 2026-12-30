@@ -86,9 +86,11 @@ impl Providers {
         self.list.iter().find(|p| p.id == id)
     }
 
-    pub fn has(&self, c: &Choice) -> bool {
-        self.get(&c.provider)
-            .is_some_and(|p| p.models.iter().any(|m| m.id == c.model))
+    pub fn model(&self, c: &Choice) -> Option<&Model> {
+        self.get(&c.provider)?
+            .models
+            .iter()
+            .find(|m| m.id == c.model)
     }
 
     /// Lets go of choices that no longer exist. New tasks always have a model as long

@@ -11,6 +11,7 @@ mod responses;
 mod sse;
 mod trouble;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use airlock_core::vault::providers::{Model, Wire};
@@ -204,7 +205,7 @@ pub struct Ask<'a> {
     pub model: &'a Model,
     pub system: &'a str,
     pub tools: &'a [Tool],
-    pub turns: &'a [Turn],
+    pub turns: &'a [Arc<Turn>],
     /// Names the conversation, so that a provider finds what it has kept of it.
     pub about: &'a str,
 }
@@ -311,10 +312,10 @@ fn with_own<'a>(
 ) -> impl Iterator<Item = (&'a Turn, bool)> + 'a {
     let mut last = false;
     ask.turns.iter().map(move |t| {
-        if let Turn::Answer(a) = t {
+        if let Turn::Answer(a) = &**t {
             last = a.provider == ask.provider && !a.raw.is_empty() && own(a);
         }
-        (t, last)
+        (&**t, last)
     })
 }
 

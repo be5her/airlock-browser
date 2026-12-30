@@ -459,6 +459,7 @@ impl Engine {
             st.agent = opts.agent;
             st.task = opts.task;
             st.visual |= opts.visual;
+            st.started = crate::history::now_ms();
             st.last_used = std::time::Instant::now();
             st.tabs.values().map(|t| t.sid.clone()).collect()
         };

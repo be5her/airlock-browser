@@ -1432,12 +1432,8 @@ fn files_go_only_to_the_tab_they_are_for() {
         let steps = json!([{ "action": "upload", "ref": nothing, "files": [file] }]);
         u.during(&mut a, steps, Answer::AllowOnce).await;
         assert!(a.last.contains("did not ask for a file"), "{}", a.last);
-        assert!(
-            a.last.contains("the page asked for a file"),
-            "it did ask: {}",
-            a.last
-        );
         let t = a.observe(json!({ "tab": "t2" })).await;
+        assert!(t.contains("the page asked for a file"), "it did: {t}");
         assert!(!t.contains("one.txt"), "{t}");
         u.end(a).await;
     });

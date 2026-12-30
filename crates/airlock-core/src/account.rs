@@ -18,9 +18,11 @@ use zeroize::Zeroizing;
 use crate::action::{ObserveOptions, Step};
 use crate::error::{Code, Error, Result};
 use crate::history::Event;
+use crate::redact;
 use crate::relogin::Attempts;
-use crate::secrets::Secrets;
+use crate::secrets::{CUT, Secrets, each_text};
 use crate::session::Session;
+use crate::snapshot::clip;
 
 const STORAGE: &str = include_str!("storage.js");
 /// Sites rotate tokens while in use; losing one to a crash can end the login.
@@ -282,6 +284,18 @@ impl Binding {
 
     pub fn scrub_all(&self, text: String) -> String {
         self.secrets.read().scrub_all(text)
+    }
+
+    pub fn finish_cuts(&self, text: String) -> String {
+        self.secrets.read().finish_cuts(text)
+    }
+
+    pub fn shows(&self, hit: [&str; 3]) -> bool {
+        self.secrets.read().shows(hit)
+    }
+
+    pub fn spare(&self) -> usize {
+        self.secrets.read().spare()
     }
 
     pub fn heard(&self, text: &str) -> bool {
@@ -654,6 +668,36 @@ impl Session {
         match self.account.get() {
             Some(b) => b.scrub_all(text),
             None => text,
+        }
+    }
+
+    /// Shortens a text after hiding the credentials in it: half of one could not be recognized
+    /// any more.
+    pub(crate) fn clip(&self, text: &str, max: usize) -> String {
+        clip(&self.scrub(text.into()), max)
+    }
+
+    /// An address for the agent.
+    pub(crate) fn url(&self, raw: &str, max: usize) -> String {
+        self.clip(&redact::whole_url(raw), max)
+    }
+
+    /// Finishes what inject.js has cut. It adds what follows a cut, so that a credential which
+    /// is cut in two can be told.
+    pub(crate) async fn finish_cuts(&self, v: &mut Value) {
+        fn any(v: &Value) -> bool {
+            match v {
+                Value::String(s) => s.contains(CUT),
+                Value::Array(a) => a.iter().any(any),
+                Value::Object(o) => o.values().any(any),
+                _ => false,
+            }
+        }
+        if let Some(b) = self.account.get()
+            && any(v)
+        {
+            self.refresh_secrets().await;
+            each_text(v, &|s| b.finish_cuts(s));
         }
     }
 

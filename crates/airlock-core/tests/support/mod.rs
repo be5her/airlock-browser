@@ -231,6 +231,11 @@ pub fn test_vault() -> VaultConfig {
 /// Signs in the way the user does: an interactive browser opens `url`, whose page
 /// sets whatever the site's login would and then says "signed in".
 pub async fn sign_in(alias: &str, url: &str, sites: &[&str]) {
+    sign_in_window(alias, url, sites).await.shutdown().await;
+}
+
+/// The same, but leaves the window open.
+pub async fn sign_in_window(alias: &str, url: &str, sites: &[&str]) -> Arc<Engine> {
     let engine = Engine::new(EngineConfig {
         interactive: true,
         warm_sessions: 0,
@@ -262,7 +267,7 @@ pub async fn sign_in(alias: &str, url: &str, sites: &[&str]) {
     };
     let r = s.act(&[go, ready], None).await.unwrap();
     assert!(r.error.is_none(), "{}", r.text);
-    engine.shutdown().await;
+    engine
 }
 
 pub fn test_config() -> EngineConfig {

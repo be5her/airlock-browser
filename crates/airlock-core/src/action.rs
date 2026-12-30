@@ -17,6 +17,7 @@ use crate::guard::{self, Kind};
 use crate::keys::Chord;
 use crate::network::select;
 use crate::redact;
+use crate::secrets::each_text;
 use crate::session::{DialogAnswer, FrameRef, Session};
 use crate::snapshot::{DEFAULT_MAX_CHARS, clip};
 use crate::timing::timed;
@@ -482,9 +483,11 @@ impl Session {
             };
             // In one go, so that all of it belongs together.
             let v = format!(
-                "(({{facts}}) => ({{facts, says: __airlock.summary({n}), at: [__airlock.doc, document.URL]}}))(__airlock.{facts})"
+                "(({{facts}}) => ({{facts, says: __airlock.summary({n}), at: [__airlock.doc, document.URL]}}))({}.{facts})",
+                self.library()
             );
-            let v = self.page_eval(tab, frame, &v).await?;
+            let mut v = self.page_eval(tab, frame, &v).await?;
+            self.finish_cuts(&mut v).await;
             let says = PageSays {
                 label: v["facts"]["name"].as_str().unwrap_or_default().to_string(),
                 fields: serde_json::from_value(v["says"]["fields"].clone()).unwrap_or_default(),
@@ -736,7 +739,7 @@ impl Session {
             text.ok_or_else(|| Error::bad("ask_user needs text: what the user should do"))?;
         let q = Question {
             action: "The agent asks you to do something in the page".into(),
-            message: Some(clip(text, 2000)),
+            message: Some(self.clip(text, 2000)),
             ..self.question(&self.with_tab(tab, |t| t.url.clone())?)
         };
         // What happens meanwhile is the user's doing.
@@ -808,7 +811,7 @@ impl Session {
         for n in self.take_notices() {
             let _ = writeln!(head, "notice: {}", n.text);
             if let Some(p) = n.page {
-                let _ = writeln!(body, "{p}");
+                let _ = writeln!(body, "{}", p.told(self));
             }
         }
         head.push_str(&self.tab_line());
@@ -862,7 +865,7 @@ impl Session {
                 .net
                 .list()
                 .rev()
-                .map(|e| (e, self.scrub(redact::url(&e.url))))
+                .map(|e| (e, self.scrub(redact::whole_url(&e.url))))
                 .filter(|(_, url)| url.to_lowercase().contains(&find))
                 .map(|(e, url)| {
                     format!(
@@ -873,7 +876,7 @@ impl Session {
                         e.status,
                         clip(&url, 200),
                         e.size,
-                        clip(&e.shape, 300)
+                        self.clip(&e.shape, 300)
                     )
                 })
                 .skip(o.offset)
@@ -1226,7 +1229,7 @@ impl Session {
                 let q = Question {
                     action: "Open an address".into(),
                     page: PageSays {
-                        label: redact::url(url.as_str()),
+                        label: self.url(url.as_str(), 500),
                         ..Default::default()
                     },
                     ..self.question(url.as_str())
@@ -1322,7 +1325,7 @@ impl Session {
         }
         let e = Error::new(
             Code::NavigationFailed,
-            format!("{}: {err}", redact::url(url)),
+            format!("{}: {err}", self.url(url, 500)),
         );
         match err {
             "net::ERR_TUNNEL_CONNECTION_FAILED" | "net::ERR_NAME_NOT_RESOLVED" => {
@@ -1361,18 +1364,10 @@ impl Session {
     /// What the page says went wrong. It is shortened there, and half a secret could not be
     /// told from other text any more, so they are taken out first.
     pub(crate) async fn page_error(&self, mut v: Value, r: &str) -> Option<Error> {
-        fn each(v: &mut Value, f: &impl Fn(String) -> String) {
-            match v {
-                Value::String(s) => *s = f(std::mem::take(s)),
-                Value::Array(a) => a.iter_mut().for_each(|v| each(v, f)),
-                Value::Object(o) => o.values_mut().for_each(|v| each(v, f)),
-                _ => {}
-            }
-        }
         v["err"].as_str()?;
         if self.account.get().is_some() {
             self.refresh_secrets().await;
-            each(&mut v, &|s| self.scrub(s));
+            each_text(&mut v, &|s| self.scrub(s));
         }
         page_error(&v, r)
     }
@@ -1399,9 +1394,12 @@ impl Session {
         let (mut x, mut y) = (c(&v, "x"), c(&v, "y"));
         // The element's own document cannot see what covers its frame, so check
         // at every level that the click would really go down into it.
-        const HOP: &str = "function (x, y) { return __airlock.hop(this, x, y); }";
+        let hop = format!(
+            "function (x, y) {{ return {}.hop(this, x, y); }}",
+            self.library()
+        );
         let mut frame = r.frame.clone();
-        while let Some((parent, mut v)) = self.on_frame_owner(tab, &frame, HOP, &[x, y]).await? {
+        while let Some((parent, mut v)) = self.on_frame_owner(tab, &frame, &hop, &[x, y]).await? {
             if v.get("err").is_some() {
                 v["facts"] = json!({ "role": "element" });
             }
@@ -1483,7 +1481,7 @@ impl Session {
             return Err(e);
         }
         if let Some(h) = v["href"].as_str() {
-            v["href"] = redact::url(h).into();
+            v["href"] = self.url(h, 500).into();
         }
         let mut out = String::new();
         for (k, v) in v
@@ -1659,7 +1657,8 @@ impl Session {
             let frames: Vec<String> = self.with_tab(tab, |t| t.frames.keys().cloned().collect())?;
             let mut found = false;
             for f in frames {
-                let ask = self.page_call(tab, &f, &call);
+                // The marks of cuts are still needed to tell what is hidden.
+                let ask = self.page_call_raw(tab, &f, &call);
                 let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(2), ask).await else {
                     continue;
                 };
@@ -1689,19 +1688,13 @@ impl Session {
 
     /// Whether text the page was searched for is there for the agent to see.
     async fn shows(&self, found: &Value) -> bool {
-        let want = found["want"].as_str().unwrap_or_default();
-        let hits: Vec<_> = found["hits"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        if hits.is_empty() {
+        let hits = found.as_array().map(Vec::as_slice).unwrap_or_default();
+        let Some(b) = self.account.get().filter(|_| !hits.is_empty()) else {
             return false;
-        }
+        };
         self.refresh_secrets().await;
         hits.iter()
-            .any(|h| self.scrub(h.to_string()).to_lowercase().contains(want))
+            .any(|h| b.shows([0, 1, 2].map(|i| h[i].as_str().unwrap_or_default())))
     }
 
     /// Signing in is the user's part: an agent that types a password could swap the
@@ -1735,11 +1728,7 @@ impl Session {
         }
         for (id, t) in &st.tabs {
             let mark = if *id == st.active { "*" } else { "" };
-            let _ = write!(
-                s,
-                "\n  t{id}{mark} {}",
-                clip(&self.scrub(redact::url(&t.url)), 200)
-            );
+            let _ = write!(s, "\n  t{id}{mark} {}", self.url(&t.url, 200));
         }
         s
     }

@@ -39,6 +39,32 @@ pub(crate) struct PageView {
 pub const DEFAULT_MAX_CHARS: usize = 16_000;
 
 impl PageView {
+    /// Puts the page and the frames in it together, in this order.
+    pub fn new(frames: Vec<FrameSnap>) -> Self {
+        let mut frames = frames.into_iter();
+        let Some(main) = frames.next() else {
+            return Self::default();
+        };
+        let mut view = Self {
+            url: main.url,
+            title: main.title,
+            focused: main.focused,
+            scroll: main.scroll,
+            lines: main.lines,
+            truncated: main.truncated,
+        };
+        for k in frames.filter(|k| !k.lines.is_empty()) {
+            view.lines
+                .push(format!("--- iframe {:?} {}", k.title, redact::url(&k.url)));
+            view.lines.extend(k.lines);
+            view.truncated |= k.truncated;
+            if k.focused.is_some() {
+                view.focused = k.focused;
+            }
+        }
+        view
+    }
+
     /// Facts we vouch for; the page's own words are not among them.
     pub fn header(&self) -> String {
         let mut s = format!("url: {}\n", redact::url(&self.url));

@@ -55,16 +55,27 @@ there the option can be clicked by name.
 After each action the core waits for the page to settle and returns a line diff against
 what the agent last saw. Only requests that the action started, directly or as a short
 chain, are waited for: pages poll and stream all the time. When navigation and requests
-are done, the page is done once nothing has happened in it for 60 ms. Mostly that need
-not be watched: an idle callback says for how long the page's thread has nothing to do,
-timers included, so a page that is still says so after some 15 ms. Where that proves
-nothing, it is watched for the whole time: with workers, WebSockets, a database, or
-scripts that have just arrived and may still be compiling. Frames of other sites are
-asked too, each in its own process. Workers count as part of the page that started them,
-shared ones too: what they load is waited for, and so is what they compute, since a worker
-answers only when its thread is free. A click is checked at every frame level, so an
-overlay in a parent page cannot swallow or redirect it. A page that stops answering is
-reported within seconds, and the next `navigate` replaces its tab.
+are done, the page is done once nothing has happened in it for 100 ms and a frame has
+been drawn since the last change, since what a frame changes may go on with the next
+one, and frames can be far apart. Those 100 ms are watched every time. A shortcut would
+save half of them, but whatever says sooner that a page has nothing to do, such as an
+idle callback, does not know of databases, workers and other work outside of the page's
+thread, and an answer that comes too early breaks a whole workflow. They are watched in
+small steps. One that ends late shows that the page or the computer was busy, or that
+timers are slow, so it counts only in part and more steps have to follow: on a slow
+computer the wait gets longer by itself. A database that is only being made is not in
+the list of databases yet, but holds up the answer. So the page is not done before two
+quick answers in a row, and slow ones make the wait longer. So does a step of more than
+50 ms, since what such work asked for may take as long again. Those are signs, not proof:
+on an overloaded computer a write that takes much longer than they did can be missed.
+A page that never comes to rest, such as one with a ticker, is returned after about a
+second, and up to two later if the browser is so slow to answer about databases that it
+must be writing. Frames of other sites are asked too, each in its own process. Workers count as
+part of the page that started them, shared ones too: what they load is waited for, and
+so is what they compute, since a worker answers only when its thread is free. A click is
+checked at every frame level, so an overlay in a parent page cannot swallow or redirect
+it. A page that stops answering is reported within seconds, and the next `navigate`
+replaces its tab.
 
 Nothing tells beforehand whether the answer to a request will change the text. So requests
 to other sites are waited for like the page's own, up to three seconds after the document
@@ -120,7 +131,10 @@ start; locking closes the open accounts and forgets the key.
 - **Scrubbed output.** The account's credentials, including a stored password and what the
   site issued a moment ago, are matched against everything returned to the agent and masked in screenshots, so
   a page that prints its own session token does not leak it. This happens before a page is
-  searched or cut to size, so an agent cannot find a token out piece by piece. A page that deliberately
+  searched or cut to size, so an agent cannot find a token out piece by piece. Names, values and
+  addresses are cut in the page, which does not know what is secret: there, what follows a cut goes
+  along as far as it takes to recognize a credential, and is removed once the credentials are
+  hidden. What the user is shown and what the history keeps is cut the same way. A page that deliberately
   re-encodes a token gets past this, but it could as well send it to its own server.
 - **A lost cookie jar is not saved.** When Chrome's network process dies, a new one starts
   empty. A marker cookie tells that apart from a sign-out, and the stored login is put

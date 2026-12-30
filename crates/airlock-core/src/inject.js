@@ -67,12 +67,29 @@
 
   // Page text must stay on one line and must not be able to imitate an element
   // token, even when split across text nodes.
-  const clean = (s) => s.replace(/[\p{Cf}\u034f\u115f\u1160\u3164]+/gu, '').replace(/\s+/g, ' ')
+  const bare = (s) => s.replace(/[\p{Cf}\u034f\u115f\u1160\u3164\ufdd0\ufdd1]+/gu, '').replace(/\s+/g, ' ');
+  const clean = (s) => bare(s)
     .replace(/\[(?=\s*[a-z]{0,4}\d*\s*$|\s*[a-z]{3,4}\d)/g, '\\[').replace(/<(?=\/?page)/gi, '&lt;');
   // Nor may a whole line imitate our structural markers.
   const MARKERS = { '=': '\uff1d', '-': '\u2013', '#': '\uff03', '(': '\uff08', '<': '\uff1c' };
   const defang = (t) => t.replace(/^(?:==|---|#|\(iframe|<\/?page)/i, (m) => MARKERS[m[0]] + m.slice(1));
-  const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '\u2026' : s);
+  // What is a secret is known only outside of the page, and half a one is not recognized there.
+  // So wherever a text is cut, the next `spare` characters go along between two marks, which no
+  // text of the page has. `Secrets` takes them off again, and with them the first half of a
+  // secret that the cut goes through.
+  let spare = 0;
+  const keep = (n) => {
+    if (n !== spare) { spare = n; shortUrls = new Map(); }
+    return globalThis.__airlock;
+  };
+  // Not between the two halves of one character.
+  const between = (s, i) => (i > 0 && (s.charCodeAt(i) & 0xfc00) === 0xdc00 ? i - 1 : i);
+  const following = (s, at) => (spare && at < s.length ? `\ufdd0${s.slice(at, between(s, at + spare + 1))}\ufdd1` : '');
+  const clip = (s, n) => {
+    if (s.length <= n) return s;
+    const at = between(s, n - 1);
+    return s.slice(0, at) + following(s, at) + '\u2026';
+  };
   const quote = (s, n = 100) => JSON.stringify(clip(clean(s).trim(), n));
 
   const SECRET_AC = /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)(\s|$)/i;
@@ -87,10 +104,24 @@
     return SECRET_NAME.test(`${el.name} ${el.id} ${el.placeholder || ''} ${nameOf(el)}`);
   };
 
+  // How much of a label is looked at, at least. All callers but one shorten it to less.
+  let most = 400;
   const labelText = (el, without) => {
     let out = '';
+    let full = false;
+    const enough = most + spare + 1;
+    let check = enough;
     const visit = (n) => {
-      if (out.length > 400) return;
+      if (full) return;
+      // Never within a word, which could be half a secret. Secrets of several words need all of
+      // `spare` behind the place where the label is cut, not counting what `clean` takes out.
+      if (out.length > check && /\s/.test(out.at(-1))) {
+        out = bare(out);
+        full = out.length > enough;
+        if (full) return;
+        // Not again for each of many empty elements.
+        check = Math.max(enough, out.length + enough / 4);
+      }
       if (n.nodeType === 3) { out += n.data; return; }
       if (n.nodeType !== 1 || SKIP.has(n.tagName) || without && n.matches(without)) return;
       if (n.tagName === 'SELECT' || n.tagName === 'TEXTAREA') return;
@@ -186,8 +217,16 @@
       const u = new URL(href, document.baseURI);
       if (u.protocol === 'javascript:') return '';
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return u.protocol;
-      const p = u.pathname.replace(/[[\]\s]/g, encodeURIComponent) + (u.search ? '?\u2026' : '') + (u.hash && u.hash.length > 1 ? clip(u.hash.split(/[=&?[\]\s]/)[0], 24) : '');
-      return clip(u.origin === location.origin ? p : u.host + p, 90);
+      const path = (u.origin === location.origin ? '' : u.host) + u.pathname.replace(/[[\]\s]/g, encodeURIComponent);
+      const rest = u.search + u.hash;
+      if (path.length + (rest ? 1 : 0) > 90) return clip(path + rest, 90);
+      // A secret can reach from the query into the hash, and the end of one is not recognized.
+      if (u.search && spare) return `${path}${following(rest, 0)}?\u2026`;
+      const p = path + (u.search ? '?\u2026' : '');
+      // What is left out here is cut off like anything else: secrets can have such characters.
+      const end = u.hash.search(/[=&?[\]\s]/);
+      const room = Math.max(1, Math.min(24, 90 - path.length - (u.search ? 2 : 0)));
+      return p + (end >= 0 && end <= room ? u.hash.slice(0, end) + following(u.hash, end) : clip(u.hash, room));
     } catch { return ''; }
   };
 
@@ -277,9 +316,13 @@
     let budget = NODE_BUDGET;
     let truncated = false;
     let focused = null;
+    // Where in `buf` the text begins that follows the last element token.
+    let loose = 0;
+    const put = (s) => { buf += s; loose = buf.length; };
     const flush = (prefix = '') => {
       const t = buf.replace(/ {2,}/g, ' ').trim();
       buf = '';
+      loose = 0;
       if (t) lines.push(prefix + defang(t));
     };
 
@@ -296,7 +339,17 @@
 
     // st: { vis(): text here is visible, ptr: an ancestor already is a pointer target }
     const walk = (node, st) => {
-      if (budget-- <= 0) { truncated = true; return; }
+      if (budget-- <= 0) {
+        // The text it ends in may be half a secret, and what follows is not known. So the cut is
+        // made before that.
+        if (!truncated && spare) {
+          const text = buf.slice(loose).replace(/ {2,}/g, ' ');
+          const at = between(text, Math.max(0, text.length - spare));
+          buf = buf.slice(0, loose) + (at ? text.slice(0, at) + following(text, at) + '\u2026' : '');
+        }
+        truncated = true;
+        return;
+      }
       if (isForm(node)) {
         const cs = getComputedStyle(node);
         const display = cs.display;
@@ -358,18 +411,18 @@
         if (sized || native || tag === 'A') {
           if (!leaf || name || role !== 'clickable') found?.push([el, role]);
           if (!leaf) {
-            buf += ' ' + token(el, role, el.getAttribute('aria-label') || '') + ' ';
+            put(' ' + token(el, role, el.getAttribute('aria-label') || '') + ' ');
             walkChildren(el, { vis, ptr: true });
-          } else if (name || role !== 'clickable') buf += ' ' + token(el, role, name) + ' ';
+          } else if (name || role !== 'clickable') put(' ' + token(el, role, name) + ' ');
           else walkChildren(el, { vis, ptr: true });
         } else walkChildren(el, { vis, ptr: true });
       } else if (tag === 'IMG') {
-        if (el.alt && vis()) buf += ` (img ${quote(el.alt, 80)}) `;
+        if (el.alt && vis()) put(` (img ${quote(el.alt, 80)}) `);
       } else if (tag === 'svg' || tag === 'SVG') {
         const t = el.getAttribute('aria-label') || el.querySelector('title')?.textContent;
-        if (t && vis()) buf += ` (img ${quote(t, 80)}) `;
+        if (t && vis()) put(` (img ${quote(t, 80)}) `);
       } else if (tag === 'CANVAS' || tag === 'VIDEO' || tag === 'AUDIO') {
-        buf += ` [${tagOfDoc}${idOf(el)} ${tag.toLowerCase()}] `;
+        put(` [${tagOfDoc}${idOf(el)} ${tag.toLowerCase()}] `);
       } else if (tag === 'IFRAME' || tag === 'FRAME') {
         if (vis()) { flush(); lines.push(`(iframe ${quote(el.title || el.name || '', 60)} ${shortUrl(el.src)})`); }
       } else {
@@ -406,7 +459,7 @@
 
   const describe = (el) => {
     const role = roleOf(el) || el.tagName.toLowerCase();
-    return clip(`${role} ${quote(nameOf(el), 60)}`, 90);
+    return `${role.slice(0, 30)} ${quote(nameOf(el), 60)}`;
   };
 
   const deepHit = (x, y) => {
@@ -592,7 +645,7 @@
         const name = clean(nameOf(c)).trim() || attr(c, 'name') || c.id || '';
         // Hidden fields are mostly plumbing, but one can change what happens.
         const text = clean(String(v)).trim();
-        const long = hidden && text.length > 60 ? `${text.slice(0, 60)}\u2026 (${text.length} characters)` : clip(text, 500);
+        const long = hidden && text.length > 60 ? `${clip(text, 61)} (${text.length} characters)` : clip(text, 500);
         fields.push([clip(name, 80) + (hidden ? ' (not shown on the page)' : ''), isSecret(c) ? '(hidden)' : long]);
       }
     }
@@ -697,14 +750,18 @@
   const detail = (n) => {
     const el = resolve(n);
     if (!el) return { err: 'STALE_REF' };
+    const all = 20000;
+    most = all;
+    const name = clip(clean(nameOf(el)).trim(), all);
+    most = 400;
     return {
       role: roleOf(el) || el.tagName.toLowerCase(),
-      name: clean(nameOf(el)).trim(),
+      name,
       href: el.closest('a[href]')?.href || null,
       title: el.title || null,
       value: typeof el.value !== 'string' || !el.value ? null : isSecret(el) ? '(hidden)' : el.value,
       options: el.tagName === 'SELECT' ? [...el.options].map((o) => clean(o.label).trim()) : null,
-      text: clip(clean(el.innerText || '').trim(), 20000),
+      text: clip(clean(el.innerText || '').trim(), all),
     };
   };
 
@@ -1210,24 +1267,38 @@
     return snap().lines.join(' ').toLowerCase().includes(want);
   };
 
-  // The same search, answering with every hit and the unbroken text around it, so
-  // that the caller can tell whether a credential is what matched.
+  // The same search, answering with every hit and enough of the text before and after it for the
+  // caller to tell whether a credential is what matched. Only what is shown is searched. What
+  // follows a cut goes along with the text around a hit, in its marks.
   const textAround = (t) => {
     const lower = (s) => [...s].map((c) => { const l = c.toLowerCase(); return l.length === c.length ? l : c; }).join('');
     const want = lower(clean(t).trim());
     const hits = [];
-    for (const src of [clean(document.body?.innerText || ''), snap().lines.join(' ')]) {
+    for (const text of [clean(document.body?.innerText || ''), snap().lines.join(' ')]) {
+      let src = '';
+      const cuts = [];
+      text.split(/[\ufdd0\ufdd1]/).forEach((s, i) => { if (i % 2) cuts.push([src.length, s]); else src += s; });
+      const piece = (a, b, last) => {
+        let out = '';
+        for (const [at, s] of cuts) {
+          if (at < a || at > b || at === b && !last) continue;
+          out += `${src.slice(a, at)}\ufdd0${s}\ufdd1`;
+          a = at;
+        }
+        return out + src.slice(a, b);
+      };
       const low = lower(src);
       for (let i = low.indexOf(want); i >= 0 && hits.length < 100; i = low.indexOf(want, i + 1)) {
-        let a = i;
-        let b = i + want.length;
+        let a = Math.max(0, i - spare);
+        let b = Math.min(src.length, i + want.length + spare);
         while (a > 0 && i - a < 20000 && src[a - 1] !== ' ') a--;
         while (b < src.length && b - i < 20000 && src[b] !== ' ') b++;
-        hits.push(src.slice(a, b));
+        const end = i + want.length;
+        hits.push([piece(a, i), piece(i, end), piece(end, b, true)]);
         if (!want) break;
       }
     }
-    return { want, hits };
+    return hits;
   };
 
   // Scripts that have not run yet. Some never do, so none counts for long.
@@ -1239,80 +1310,118 @@
 
   const quietFor = () => performance.now() - lastMutation;
 
-  // Waits until the page is done, which is when nothing has happened for STILL ms, neither
-  // here nor on the network, where the last request ended `request` ms ago. One need not
-  // watch all that time: an idle callback is told for how long the thread has nothing to do,
-  // up to 50 ms, and that counts timers. As long as `blind` says so, something may be under way
-  // that the thread does not know of, so there one has to watch.
-  // False if it goes on and on.
+  // Waits until the page is done, which is when nothing has happened in it for STILL ms and a frame
+  // has been drawn since the last change. That is watched for the whole time, every time: whatever
+  // says sooner that a page has nothing to do, like an idle callback, does not know of what goes on
+  // outside of its thread. False if it goes on and on.
   //
-  // What has just been done may lead to something SOON ms later without a trace until then,
-  // and things like encryption take a MOMENT outside of the thread.
-  //
-  // Two things are not to be believed. Shortly after a frame, the idle time is only what is left
-  // until the next FRAME, whatever timers there are. And when a wait takes much longer than asked
-  // for, the computer was busy, and the page did not get to do anything either.
-  const STILL = 60;
-  const FREE = 47;
-  const SOON = 30;
+  // It is watched in steps of a MOMENT. One that takes much longer tells that the page was at work
+  // and may just have asked for something, so MORE steps have to follow. But some computers save
+  // power and let timers wait, the page's as well, so that most take four times as long. So a step
+  // is only late if it took twice as long as usual, and counts for STEP ms at most.
+  const STILL = 100;
   const MOMENT = 10;
+  const STEP = 20;
+  const MORE = 5;
   const FRAME = 17;
+  // How much longer it may go on if that is because the computer is slow.
+  const SLOW = 500;
+  // How long an answer about the databases takes at most when nothing is before it.
+  const QUICK = 8;
+  // A step that took this long was real work. What it asked for may take as long again, and nothing
+  // tells of it: a database that is only being made can answer at once that there is none.
+  const WORK = 50;
+  // How much longer it may go on for slow ones. That is no page that never rests, but one whose
+  // data is being written. If no answer comes at all, the next ones are not waited for like that.
+  const WRITING = 2000;
+  let silent = false;
   const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
-  const idleTime = (timeout) => new Promise((r) => { requestIdleCallback((d) => r(d.didTimeout ? 0 : d.timeRemaining()), { timeout }); });
-  const rest = async (request, blind, frame, limit) => {
+  // The next frame, however long it takes. When it came, says when it was asked for: whatever the
+  // page had waiting by then has run. Where one does not come, the next ones are not waited for
+  // until one does.
+  let undrawn = false;
+  const nextFrame = () => new Promise((r) => {
+    const asked = performance.now();
+    const late = setTimeout(() => { undrawn = true; r(-1e9); }, undrawn ? 40 : SLOW);
+    requestAnimationFrame(() => { clearTimeout(late); undrawn = false; r(asked); });
+  });
+  // How long the last steps took.
+  const recent = [MOMENT, MOMENT, MOMENT, MOMENT, MOMENT];
+  const rest = async (frame, limit) => {
     const start = performance.now();
-    let late = -1e9;
-    let heard = null;
+    // For how long the page was seen to be still since `change`, and the steps since a late one.
+    let [change, still, steps] = [lastMutation, 0, 0];
+    const changed = () => {
+      if (change === lastMutation) return false;
+      [change, still, steps] = [lastMutation, 0, 0];
+      return true;
+    };
+    let lost = 0;
+    let writing = 0;
     const within = async (ms, wait) => {
       const from = performance.now();
       const r = await wait;
-      const now = performance.now();
-      if (now - from > ms + FRAME) late = now;
+      const over = performance.now() - from - ms - FRAME;
+      if (over > 0) { steps = 0; lost = Math.min(SLOW, lost + over); }
       return r;
     };
-    // The step may have made the first one. The answer mostly comes while this waits.
-    let asked = stores ? null : findStores();
+    const watch = async () => {
+      const usual = [...recent].sort((a, b) => a - b)[2];
+      const from = performance.now();
+      steps++;
+      await within(Math.max(MOMENT, 2 * usual - FRAME), pause(MOMENT));
+      const took = performance.now() - from;
+      recent.push(took);
+      recent.shift();
+      if (!changed()) still += Math.min(STEP, took);
+      if (took > Math.max(WORK, 3 * usual)) still = -Math.min(SLOW / 2, 2 * took);
+    };
+    // Whoever keeps the databases answers in turn. While one is being made, the answer has to wait,
+    // and still does not tell of it. So there is none only after two quick answers in a row. Where
+    // there is one, nothing tells whether the page waits for it. But if the answers are slow, so is
+    // what the page wants, and it takes longer to be sure.
+    const ask = async () => {
+      const had = stores;
+      const from = performance.now();
+      // Never past the time that whoever waits for us has.
+      const left = start + limit + SLOW + WRITING - from;
+      const none = pause(Math.max(0, Math.min(limit, left))).then(() => 'none');
+      const answer = await Promise.race([findStores(), none]);
+      const took = performance.now() - from;
+      if (took > QUICK && !silent) writing = Math.min(WRITING, writing + took);
+      if (answer === 'none') {
+        // Too little time was left to tell anything if it was as quick as that.
+        if (took > QUICK) silent = true;
+        steps = 0;
+        return false;
+      }
+      silent = false;
+      if (stores && !had) still = 0;
+      if (stores && took > QUICK) still = Math.min(still, STILL - Math.min(SLOW / 2, 2 * took));
+      if (took > (stores ? QUICK : FRAME) || stores && !had) steps = 0;
+      return took <= QUICK;
+    };
+    // An answer is quick, too, when what was before it had just come to its end. The page hears of
+    // that after us, and what it does then takes a moment. So the second one comes later.
+    const quiet = async () => {
+      for (let quick = 0, i = 0; i < 6 && quick < 2; i++) {
+        if (quick && stores) await watch();
+        quick = await ask() ? quick + 1 : 0;
+        if (changed() || !steps) return false;
+        if (quick === 2) return true;
+      }
+      steps = 0;
+      return false;
+    };
     // Whatever waits for the next frame.
-    if (frame) await within(FRAME, tick());
-    const early = Math.ceil(start + MOMENT - performance.now());
-    if (early > 0) await within(early, pause(early));
+    let drawn = frame ? await within(FRAME, nextFrame()) : 1e9;
     for (;;) {
-      const now = performance.now();
-      const until = () => Math.max(lastMutation + STILL, start - request + STILL, start + SOON, late + SOON);
-      if (toRun()) {
-        if (now - start > limit) return false;
-        await within(MOMENT, pause(MOMENT));
-        continue;
-      }
-      let left = until() - now;
-      if (left <= FREE && asked) {
-        const answer = asked;
-        asked = null;
-        await within(0, Promise.race([answer, pause(limit)]));
-        continue;
-      }
-      if (left <= 0) {
-        if (!stores || heard === lastMutation) return true;
-        // Whoever keeps the databases answers in turn. If that takes long, so does the rest.
-        heard = lastMutation;
-        await within(0, Promise.race([findStores(), pause(limit)]));
-        continue;
-      }
-      if (now - start > limit) return false;
-      if (!blind() && !stores) {
-        // Sooner it could not say enough, and asking again gets only what is left of the 50.
-        if (left > FREE) {
-          const ms = Math.ceil(left - FREE);
-          await within(ms, pause(ms));
-          continue;
-        }
-        const free = await within(left + 1, idleTime(left + 1));
-        left = until() - performance.now();
-        if (free > FRAME && free >= left) return true;
-        // There is something to do then.
-        if (free > FRAME) left = Math.min(left, free + 1);
-      }
-      if (left > 0) await within(left, pause(left));
+      changed();
+      if (!toRun() && (drawn >= lastMutation || undrawn) && still >= STILL && steps >= MORE && await quiet()) return true;
+      if (performance.now() - start - lost - writing > limit) return false;
+      // What a frame has changed may go on with the next one.
+      if (!toRun() && drawn < lastMutation && !undrawn) drawn = await within(FRAME, nextFrame());
+      else await watch();
     }
   };
   const factsOf = (n) => { const el = resolve(n); return el ? { facts: facts(el) } : { err: 'STALE_REF' }; };
@@ -1320,7 +1429,7 @@
   const elementOf = (n) => resolve(n);
 
   globalThis.__airlock = {
-    doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
+    doc: tagOfDoc, keep, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
     named, namedAny, picker, readOptions, rollOptions, optionsCalled, optionAt, tookOption, missing, readWhole,
     scrollBy, reveal, hasText, textAround, quietFor, rest, factsOf, summary, showImages, loginForm, fillLogin, pressLogin, activeFacts, elementOf, seen, hop, detail, mask, unmask,
   };

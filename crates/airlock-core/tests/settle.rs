@@ -15,11 +15,18 @@ fn alone<F: Future<Output = ()> + Send + 'static>(f: F) {
     run(f);
 }
 
+/// What waits may take longer. The macOS computers of CI let a timer of 10 ms take 30 to 40, and
+/// pages are watched for longer where that is so.
+const TIMERS_TAKE: f64 = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
+
 /// Clicks "Go" on a page with this script, and checks what the answer has. Returns how many
 /// seconds the fastest step took: the computer may be busy, so one of them says nothing.
 async fn go(s: &Site, path: &str, want: &str) -> f64 {
+    go_on(Agent::open(&s.url("app", path)).await, path, want).await
+}
+
+async fn go_on(mut a: Agent, path: &str, want: &str) -> f64 {
     let mut fastest = f64::MAX;
-    let mut a = Agent::open(&s.url("app", path)).await;
     let go = a.find("button \"Go\"");
     for turn in 0..3 {
         let start = Instant::now();
@@ -96,6 +103,24 @@ const FIRST_STORE: &str = "const go = () => {
             put();
         };
     }";
+/// Making the database takes long, and begins as many milliseconds after the click as the address
+/// says, when the page already looked still. Whoever asks for the names of all databases before that
+/// is told of none.
+const LATE_STORE: &str = "const go = () => {
+        out.textContent = 'saving';
+        later(+location.search.slice(1), () => {
+            const open = indexedDB.open('later' + n, 1);
+            open.onupgradeneeded = () => {
+                const notes = open.result.createObjectStore('notes');
+                for (let i = 0; i < 40; i++) notes.put('x'.repeat(1e6), i);
+            };
+            open.onsuccess = () => {
+                const t = open.result.transaction('notes', 'readwrite');
+                t.objectStore('notes').put(1, 'last');
+                t.oncomplete = () => say('saved');
+            };
+        });
+    }";
 /// Something turns while a slow answer is awaited.
 const SPINNER: &str = "const go = () => {
     out.textContent = 'loading';
@@ -117,6 +142,32 @@ const FRAMES: &str = "const go = () => {
     const f = () => {
         out.textContent = i;
         ++i < 8 ? requestAnimationFrame(f) : say('eight frames');
+    };
+    f();
+}";
+/// Drawing takes much longer than anything else, as it does on a slow computer. Between two frames
+/// the page has nothing to do. How much there is to draw for that differs a lot between computers,
+/// so the page adds to it until its frames are far apart, but not further than they are waited for.
+const SLOW_FRAMES: &str = "document.head.insertAdjacentHTML('beforeend', '<style>i { position: fixed; inset: 0; backdrop-filter: blur(40px); pointer-events: none }');
+const frame = () => new Promise(requestAnimationFrame);
+(async () => {
+    let [layers, apart] = [0, 0];
+    while (apart < 70 && layers < 400) {
+        const more = Math.ceil(layers / 3) || 1;
+        document.body.insertAdjacentHTML('beforeend', '<i></i>'.repeat(more));
+        layers += more;
+        for (let i = 0; i < 3; i++) { out.textContent = 'trying ' + i; await frame(); }
+        const from = performance.now();
+        for (let i = 0; i < 3; i++) { out.textContent = 'measuring ' + i; await frame(); }
+        apart = (performance.now() - from) / 3;
+    }
+    out.textContent = `slow enough: ${layers} layers, ${Math.round(apart)} ms`;
+})();
+const go = () => {
+    let i = 0;
+    const f = () => {
+        out.textContent = i;
+        ++i < 6 ? requestAnimationFrame(f) : say('six slow frames');
     };
     f();
 }";
@@ -144,10 +195,12 @@ async fn late_pages() -> Site {
         .delay(40),
         "/store" => page(STORE),
         "/first-store" => page(FIRST_STORE),
+        "/late-store" => page(LATE_STORE),
         "/spinner" => page(SPINNER),
         "/slow" => typed("text/plain", "ok").delay(900),
         "/digest" => page(DIGEST),
         "/frames" => page(FRAMES),
+        "/slow-frames" => page(SLOW_FRAMES),
         "/script" => page(SCRIPT),
         "/late.js" => typed("text/javascript", "later(35, () => say('a script'))").delay(60),
         _ => typed("text/plain", "ok").delay(40),
@@ -164,6 +217,28 @@ fn timers_are_waited_for() {
             go(&s, "/timer", "a timer"),
             go(&s, "/frames", "eight frames"),
         );
+    });
+}
+
+#[test]
+fn slow_frames_are_waited_for() {
+    alone(async {
+        let s = late_pages().await;
+        let mut a = Agent::open(&s.url("app", "/slow-frames")).await;
+        a.act(json!([{ "action": "wait", "text": "slow enough", "ms": 20000 }]))
+            .await;
+        a.page().await;
+        go_on(a, "/slow-frames", "six slow frames").await;
+    });
+}
+
+#[test]
+fn a_database_that_is_only_being_made_is_waited_for() {
+    alone(async {
+        let s = late_pages().await;
+        for after in [15, 20, 25, 30, 40] {
+            go(&s, &format!("/late-store?{after}"), "saved").await;
+        }
     });
 }
 
@@ -264,7 +339,7 @@ fn frames_of_other_sites_are_there_without_a_long_wait() {
             let page = a.page().await;
             assert!(page.contains("words of the frame"), "{page}");
         }
-        assert!(fastest < 0.9, "took {fastest} s");
+        assert!(fastest < 0.9 * TIMERS_TAKE, "took {fastest} s");
         a.close().await;
     });
 }
@@ -357,7 +432,7 @@ fn a_still_page_answers_at_once() {
             took.push(start.elapsed().as_millis());
         }
         took.sort();
-        assert!(took[0] < 200, "{took:?}");
+        assert!((took[0] as f64) < 200.0 * TIMERS_TAKE, "{took:?}");
         a.close().await;
     });
 }

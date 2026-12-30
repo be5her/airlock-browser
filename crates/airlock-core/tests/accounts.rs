@@ -2,6 +2,8 @@
 
 mod support;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use airlock_core::{Engine, EngineConfig, Finish};
@@ -80,11 +82,44 @@ async fn shop() -> Site {
     .await
 }
 
+/// Fails if a file in there has the token in the clear, and returns how many it read. Virus scanners look at every file when it
+/// is first opened, which takes much longer than reading it. So several are opened at a time, and
+/// only those of the browser that is asked about, not of all that other tests have open.
+async fn no_token_in(dir: PathBuf) -> usize {
+    let search = move || {
+        let (mut dirs, mut files) = (vec![dir], Vec::new());
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let dir = e.file_type().is_ok_and(|t| t.is_dir());
+                if dir { &mut dirs } else { &mut files }.push(e.path());
+            }
+        }
+        let token = aho_corasick::AhoCorasick::new([&TOKEN[..16]]).unwrap();
+        let (next, read) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    while let Some(f) = files.get(next.fetch_add(1, Relaxed)) {
+                        if let Ok(raw) = std::fs::read(f) {
+                            read.fetch_add(1, Relaxed);
+                            assert!(!token.is_match(&raw), "token in {f:?}");
+                        }
+                    }
+                });
+            }
+        });
+        read.into_inner()
+    };
+    tokio::task::spawn_blocking(search).await.unwrap()
+}
+
 #[test]
 fn a_stored_login_comes_back_whole_and_stays_hidden() {
     run(async {
         let s = shop().await;
-        sign_in("ada", &s.url("app", "/login?ada"), &["app.localhost"]).await;
+        let window = sign_in_window("ada", &s.url("app", "/login?ada"), &["app.localhost"]).await;
+        assert!(no_token_in(window.profile_for_test().await.unwrap()).await > 5);
+        window.shutdown().await;
         sign_in("bob", &s.url("app", "/login?bob"), &["app.localhost"]).await;
         let who = s.url("app", "/who");
 
@@ -121,27 +156,9 @@ fn a_stored_login_comes_back_whole_and_stays_hidden() {
 
         // Neither the vault nor Chrome's scratch profile has it in the clear.
         a.act(json!([{ "action": "navigate", "url": who }])).await;
-        let mut dirs = vec![test_vault().dir];
-        for e in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
-            let ours = format!("airlock-profile-{}-", std::process::id());
-            if e.file_name().to_string_lossy().starts_with(&ours) {
-                dirs.push(e.path());
-            }
-        }
-        assert!(dirs.len() > 1);
-        let token = aho_corasick::AhoCorasick::new([&TOKEN[..16]]).unwrap();
-        let mut files = 0;
-        while let Some(d) = dirs.pop() {
-            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-                if e.path().is_dir() {
-                    dirs.push(e.path());
-                } else if let Ok(raw) = std::fs::read(e.path()) {
-                    files += 1;
-                    assert!(!token.is_match(&raw), "token in {:?}", e.path());
-                }
-            }
-        }
-        assert!(files > 5);
+        assert!(no_token_in(test_vault().dir).await > 0);
+        let engine = a.tools.engine();
+        assert!(no_token_in(engine.profile_for_test().await.unwrap()).await > 5);
         for s in [a, b, c] {
             s.close().await;
         }
@@ -1090,5 +1107,270 @@ fn errors_about_lists_give_away_no_part_of_a_secret() {
             }
         }
         a.close().await;
+    });
+}
+
+/// Texts are cut to size at many places. A few letters of a secret say nothing by themselves,
+/// so they could not be recognized once the rest is gone.
+#[test]
+fn no_text_is_cut_through_a_secret() {
+    use airlock_core::vault::Login;
+    const PASSWORD: &str = "correct horse battery staple";
+    /// So long that a cut to `n` characters leaves ten of the secret.
+    fn cut(n: usize, secret: &str) -> String {
+        format!("{} {secret} and more", "x".repeat(n - 12))
+    }
+    fn page(secret: &str, origin: usize) -> String {
+        let c = |n| cut(n, secret);
+        // In an address there are no spaces, and what looks like a token is hidden anyway.
+        let path = |n: usize| format!("{},{secret}/more", "x".repeat(n - 12)).replace(' ', "%20");
+        format!(
+            r##"<div>
+            <button aria-label="{c100}">b</button>
+            <input aria-label=Field value="{c120}">
+            <input aria-label=Empty placeholder="{c60}">
+            <input aria-label=Wrong aria-invalid=true data-says="{c80}">
+            <div contenteditable aria-label=Written>{c200}</div>
+            <select aria-label=Native><option selected>{c100}<option>{c40}</select>
+            <img alt="{c80}" src=/p><svg width=9 height=9><title>{c80}</title></svg>
+            <form aria-label="{c60}"><input></form><nav aria-label="{c60}">nav</nav>
+            <a href="/{p90}">Path</a><a href="#{p24}">Hash</a>
+            <a href="#long">{words}{start}<wbr>{end} <b>and</b> more <i>words</i></a>
+            <div style="position:relative;width:200px"><button id=under>Under</button>
+            <div role=button aria-label="{c60}" style="position:absolute;inset:0"></div></div>
+            <button onclick="alert(this.dataset.says)" data-says="{c300}">Ask</button>
+            <button onclick="fetch('/api/{p200}')">Load</button>
+            <article><a href="#text" aria-label=Text><p>{c20000}</p></a></article>
+            <p>Whole {secret} there</p>
+            <iframe title="{c60}" src="/frame/{p500}" width=300 height=60></iframe>
+            </div><script>
+            document.title = "{c200}";
+            for (const e of document.querySelectorAll('[aria-invalid]')) e.setCustomValidity(e.dataset.says);
+            </script>"##,
+            c100 = c(100),
+            c120 = c(120),
+            c60 = c(60),
+            c80 = c(80),
+            c200 = c(200),
+            c40 = c(40),
+            c300 = c(300),
+            c20000 = c(20000),
+            p90 = path(89),
+            p24 = path(23),
+            p200 = path(200 - "/api/".len() - origin),
+            p500 = path(500 - "/frame/".len() - origin),
+            words = "word ".repeat(79),
+            start = &secret[..8],
+            end = &secret[8..],
+        )
+    }
+    run(async {
+        let s = site(|r| {
+            let origin = format!("http://{}", r.host).len();
+            match r.path.split('/').nth(1).unwrap() {
+                "login" => html("signed in")
+                    .header("Set-Cookie", &format!("sid={TOKEN}; HttpOnly; Path=/")),
+                "api" => typed("application/json", "{}"),
+                "frame" => html(&format!(
+                    "<script>document.title = '{}'</script>in it",
+                    cut(200, TOKEN)
+                )),
+                "token" => html(&page(TOKEN, origin)),
+                "password" => html(&page(PASSWORD, origin)),
+                _ => html("nothing").status(404),
+            }
+        })
+        .await;
+        sign_in("cuts", &s.url("app", "/login"), &["app.localhost"]).await;
+        let login = Login {
+            url: s.url("app", "/login"),
+            user: "ada".into(),
+            password: PASSWORD.into(),
+            totp: None,
+        };
+        let engine = tools().await.engine().clone();
+        engine.set_login("cuts", Some(login)).await.unwrap();
+
+        let all = json!({ "max_chars": 100_000 });
+        let mut found = Vec::new();
+        let mut whole = true;
+        let mut check = |what: &str, secret: &str, t: &str| {
+            for l in t.lines() {
+                for w in secret.as_bytes().windows(5) {
+                    let part = std::str::from_utf8(w).unwrap();
+                    if let Some(at) = l.find(part) {
+                        let from = l[..at].rfind(' ').unwrap_or(0).saturating_sub(12);
+                        let to = (at + 40).min(l.len());
+                        found.push(format!("{what}: {}", l.get(from..to).unwrap_or(l)));
+                        break;
+                    }
+                }
+            }
+        };
+        for (path, secret) in [("/token", TOKEN), ("/password", PASSWORD)] {
+            let open = json!({ "account": "cuts", "url": s.url("app", path) });
+            let mut a = Agent::open_with(open).await;
+            let first = a.observe(all.clone()).await;
+            check("page", secret, &first);
+            // The secret is there, and what is around it as well.
+            assert!(first.contains("Whole (hidden) there"), "{first}");
+            let field = format!("value=\"{} (hidden)…\"", "x".repeat(108));
+            whole &= first.contains(&field);
+            assert!(first.contains("in it"), "{first}");
+            let refs = ["\"Field\"", "#long", "\"Text\"", "\"Native\""];
+            for what in refs {
+                let r = find_ref(&first, what).unwrap();
+                let t = a.observe(json!({ "ref": r, "max_chars": 100_000 })).await;
+                whole &= t.contains("(hidden)");
+                check(what, secret, &t);
+            }
+            a.observe(all.clone()).await;
+            let under = a.find("\"Under\"");
+            a.try_act(json!([{ "action": "click", "ref": under }]))
+                .await;
+            assert!(a.last.contains("covered by"), "{}", a.last);
+            check("covered", secret, &a.last);
+            a.observe(all.clone()).await;
+            let ask = a.find("\"Ask\"");
+            let t = a.act(json!([{ "action": "click", "ref": ask }])).await;
+            assert!(t.contains("dialog said"), "{t}");
+            check("dialog", secret, &t);
+            a.observe(all.clone()).await;
+            let load = a.find("\"Load\"");
+            a.act(json!([{ "action": "click", "ref": load }])).await;
+            let t = a.observe(json!({ "mode": "network" })).await;
+            assert!(t.contains("/api/"), "{t}");
+            check("network", secret, &t);
+            // Nor may the search tell whether a guess at the beginning is right.
+            for n in [4, 6, 9] {
+                let step = json!([{ "action": "wait", "text": secret[..n], "ms": 200 }]);
+                if !a.try_act(step).await.is_error {
+                    check("search", secret, &secret[..n.max(5)]);
+                }
+            }
+            a.close().await;
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+        assert!(whole, "something is gone that is no secret");
+    });
+}
+
+#[test]
+fn nothing_beside_a_cut_shows_a_part_of_a_secret() {
+    use airlock_core::vault::Login;
+    const PASSWORD: &str = "correct horse=battery?staple#count";
+    run(async {
+        let places = [
+            // Not shown, but right behind what is.
+            (
+                "behind",
+                format!(
+                    r#"<input aria-label=Field value="{} yyyyyyyyyyyyyyyy {PASSWORD}">"#,
+                    "x".repeat(118)
+                ),
+            ),
+            // A label is not read to its end. Here most of it are blanks.
+            (
+                "label",
+                format!(
+                    "<label>{}<b>correct</b>{}<input></label>",
+                    " ".repeat(438),
+                    &PASSWORD[7..]
+                ),
+            ),
+            // Addresses are cut where their parameters begin.
+            ("hash", format!(r##"<a href="#k/{PASSWORD}">Hash</a>"##)),
+            ("query", format!(r#"<a href="/k/{PASSWORD}">Query</a>"#)),
+            // So many nodes that the page is not read to its end, which is in a password.
+            (
+                "nodes",
+                format!(
+                    "<p id=p>Before it </p><script>
+                    const add = (t) => p.append(document.createTextNode(t));
+                    for (let i = 0; i < 59900; i++) add('');
+                    for (let i = 0; i < 9; i++) for (const c of '{PASSWORD}, ') add(c);
+                    </script>"
+                ),
+            ),
+            // The same with little text in the line, which begins with half a character.
+            (
+                "lines",
+                format!(
+                    "<p id=p>Before it </p><script>
+                    const add = (t) => p.append(document.createTextNode(t));
+                    for (let i = 0; i < 59900; i++) add('');
+                    for (let i = 0; i < 9; i++) {{
+                        p.append(document.createElement('br'));
+                        for (const c of ['\\udc00', ...'{PASSWORD}']) add(c);
+                    }}
+                    </script>"
+                ),
+            ),
+        ];
+        let pages = places.clone();
+        let s = site(move |r| {
+            let page = pages.iter().find(|(name, _)| r.path[1..] == **name);
+            html(page.map_or("signed in", |(_, page)| page))
+        })
+        .await;
+        sign_in("beside", &s.url("app", "/login"), &["app.localhost"]).await;
+        let login = Login {
+            url: s.url("app", "/login"),
+            user: "ada".into(),
+            password: PASSWORD.into(),
+            totp: None,
+        };
+        let engine = tools().await.engine().clone();
+        engine.set_login("beside", Some(login)).await.unwrap();
+
+        let mut found = Vec::new();
+        for (place, _) in &places {
+            let open = json!({ "account": "beside", "url": s.url("app", &format!("/{place}")) });
+            let mut a = Agent::open_with(open).await;
+            let t = a.observe(json!({ "max_chars": 100_000 })).await;
+            let there = match *place {
+                "behind" => "xxx …",
+                "label" => "(hidden)",
+                "hash" => "#k/(hidden)",
+                "query" => "/k/(hidden)?…",
+                "lines" => "Before it",
+                _ => "Before it (hidden), (hidden)",
+            };
+            if !t.contains(there) {
+                found.push(format!("{place}: no {there}"));
+            }
+            for part in ["corre", "horse", "batte", "stapl", "count"] {
+                if t.contains(part) {
+                    found.push(format!("{place}: shows {part}"));
+                }
+            }
+            for guess in ["corr", "correct horse", "yyy"] {
+                let step = json!([{ "action": "wait", "text": guess, "ms": 200 }]);
+                if !a.try_act(step).await.is_error {
+                    found.push(format!("{place}: finds {guess}"));
+                }
+            }
+            a.close().await;
+        }
+
+        // An agent that has typed it sees it, but it is not kept.
+        let open = json!({ "account": "beside", "url": s.url("app", "/behind") });
+        let mut a = Agent::open_with(open).await;
+        a.page().await;
+        let field = a.find("\"Field\"");
+        let step = json!([{ "action": "type", "ref": field, "text": PASSWORD }]);
+        if !a.act(step).await.contains(PASSWORD) {
+            found.push("typed: hidden from the agent".into());
+        }
+        let id = a.session.clone();
+        a.close().await;
+        let past = engine.history().await.unwrap().sessions;
+        let past = past.iter().find(|p| p.about.session == id).unwrap();
+        let entries = engine.past_session(&past.name).await.unwrap().entries;
+        let kept: Vec<_> = entries.into_iter().map(|e| e.unwrap()).collect();
+        if serde_json::to_string(&kept).unwrap().contains("corr") {
+            found.push("typed: kept".into());
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
     });
 }

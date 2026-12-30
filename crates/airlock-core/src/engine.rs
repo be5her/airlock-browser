@@ -497,6 +497,14 @@ impl Engine {
         Ok(())
     }
 
+    /// The scratch folder of the running browser.
+    #[doc(hidden)]
+    pub async fn profile_for_test(&self) -> Option<std::path::PathBuf> {
+        let b = self.browser.lock().await.clone()?;
+        let process = b.process.lock();
+        process.as_ref()?.profile().map(Into::into)
+    }
+
     /// Ends the browser behind the engine's back.
     #[doc(hidden)]
     pub async fn kill_browser_for_test(&self) {

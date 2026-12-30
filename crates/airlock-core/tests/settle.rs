@@ -96,6 +96,23 @@ const FIRST_STORE: &str = "const go = () => {
             put();
         };
     }";
+/// Making the database takes long, and begins when the page already looked still. Whoever asks for
+/// the names of all databases before that is told of none.
+const LATE_STORE: &str = "const go = () => {
+        out.textContent = 'saving';
+        later(30, () => {
+            const open = indexedDB.open('later' + n, 1);
+            open.onupgradeneeded = () => {
+                const notes = open.result.createObjectStore('notes');
+                for (let i = 0; i < 40; i++) notes.put('x'.repeat(1e6), i);
+            };
+            open.onsuccess = () => {
+                const t = open.result.transaction('notes', 'readwrite');
+                t.objectStore('notes').put(1, 'last');
+                t.oncomplete = () => say('saved');
+            };
+        });
+    }";
 /// Something turns while a slow answer is awaited.
 const SPINNER: &str = "const go = () => {
     out.textContent = 'loading';
@@ -117,6 +134,18 @@ const FRAMES: &str = "const go = () => {
     const f = () => {
         out.textContent = i;
         ++i < 8 ? requestAnimationFrame(f) : say('eight frames');
+    };
+    f();
+}";
+/// Drawing takes much longer than anything else, as it does on a slow computer. Between two frames
+/// the page has nothing to do.
+const SLOW_FRAMES: &str = "document.head.insertAdjacentHTML('beforeend', '<style>i { position: fixed; inset: 0; backdrop-filter: blur(40px); pointer-events: none }');
+document.body.insertAdjacentHTML('beforeend', '<i></i>'.repeat(100));
+const go = () => {
+    let i = 0;
+    const f = () => {
+        out.textContent = i;
+        ++i < 6 ? requestAnimationFrame(f) : say('six slow frames');
     };
     f();
 }";
@@ -144,10 +173,12 @@ async fn late_pages() -> Site {
         .delay(40),
         "/store" => page(STORE),
         "/first-store" => page(FIRST_STORE),
+        "/late-store" => page(LATE_STORE),
         "/spinner" => page(SPINNER),
         "/slow" => typed("text/plain", "ok").delay(900),
         "/digest" => page(DIGEST),
         "/frames" => page(FRAMES),
+        "/slow-frames" => page(SLOW_FRAMES),
         "/script" => page(SCRIPT),
         "/late.js" => typed("text/javascript", "later(35, () => say('a script'))").delay(60),
         _ => typed("text/plain", "ok").delay(40),
@@ -164,6 +195,22 @@ fn timers_are_waited_for() {
             go(&s, "/timer", "a timer"),
             go(&s, "/frames", "eight frames"),
         );
+    });
+}
+
+#[test]
+fn slow_frames_are_waited_for() {
+    alone(async {
+        let s = late_pages().await;
+        go(&s, "/slow-frames", "six slow frames").await;
+    });
+}
+
+#[test]
+fn a_database_that_is_only_being_made_is_waited_for() {
+    alone(async {
+        let s = late_pages().await;
+        go(&s, "/late-store", "saved").await;
     });
 }
 

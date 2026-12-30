@@ -1286,48 +1286,88 @@
   const SOON = 30;
   const MOMENT = 10;
   const FRAME = 17;
+  // How much longer it may go on if that is because the computer is slow.
+  const SLOW = 500;
+  // How long an answer about the databases takes at most when nothing is before it.
+  const QUICK = 8;
   const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
+  // The next frame, however long it takes. When it came, says when it was asked for: whatever the
+  // page had waiting by then has run. Where one does not come, the next ones are not waited for
+  // until one does.
+  let undrawn = false;
+  const nextFrame = () => new Promise((r) => {
+    const asked = performance.now();
+    const late = setTimeout(() => { undrawn = true; r(-1e9); }, undrawn ? 40 : 250);
+    requestAnimationFrame(() => { clearTimeout(late); undrawn = false; r(asked); });
+  });
   const idleTime = (timeout) => new Promise((r) => { requestIdleCallback((d) => r(d.didTimeout ? 0 : d.timeRemaining()), { timeout }); });
   const rest = async (request, blind, frame, limit) => {
     const start = performance.now();
     let late = -1e9;
-    let heard = null;
+    let lost = 0;
     const within = async (ms, wait) => {
       const from = performance.now();
       const r = await wait;
       const now = performance.now();
-      if (now - from > ms + FRAME) late = now;
+      const over = now - from - ms - FRAME;
+      if (over > 0) { late = now; lost = Math.min(SLOW, lost + over); }
       return r;
     };
-    // The step may have made the first one. The answer mostly comes while this waits.
-    let asked = stores ? null : findStores();
+    // Whoever keeps the databases answers in turn. While one is being made, the answer has to wait,
+    // and still does not tell of it. So there is none only after two quick answers in a row, the
+    // last of them from after the last change. Where there is one, nothing tells whether the page
+    // waits for it. But if the answers are slow, so is what the page wants, and the wait begins anew.
+    let quick = 0;
+    let slowest = 0;
+    let heard = null;
+    let stir = -1e9;
+    const ask = async () => {
+      const [had, from] = [stores, performance.now()];
+      await Promise.race([findStores(), pause(limit)]);
+      const now = performance.now();
+      const took = now - from;
+      quick = took > QUICK ? 0 : quick + 1;
+      slowest = Math.min(SLOW / 2, Math.max(slowest, took - FRAME));
+      if (stores && (!had || took > QUICK)) stir = now;
+      return took;
+    };
+    const hear = async () => {
+      const change = lastMutation;
+      const had = stores;
+      let took = await ask();
+      for (let i = 0; i < 8 && !stores && quick < 2 && performance.now() - start < limit; i++) took = Math.max(took, await ask());
+      // What the page does with a new one is still to come.
+      heard = took > (stores ? QUICK : FRAME) || stores && !had ? null : change;
+    };
+    const first = ask();
     // Whatever waits for the next frame.
-    if (frame) await within(FRAME, tick());
+    let drawn = frame ? await within(FRAME, nextFrame()) : 1e9;
     const early = Math.ceil(start + MOMENT - performance.now());
     if (early > 0) await within(early, pause(early));
+    await within(0, first);
     for (;;) {
       const now = performance.now();
-      const until = () => Math.max(lastMutation + STILL, start - request + STILL, start + SOON, late + SOON);
+      const until = () => Math.max(Math.max(lastMutation, stir) + STILL + (stores ? 2 * slowest : 0), start - request + STILL, start + SOON, late + SOON);
+      const enough = now - start - lost > limit;
       if (toRun()) {
-        if (now - start > limit) return false;
+        if (enough) return false;
         await within(MOMENT, pause(MOMENT));
         continue;
       }
+      // What a frame has changed may go on with the next one.
+      if (drawn < lastMutation && !undrawn) {
+        if (enough) return false;
+        drawn = await within(FRAME, nextFrame());
+        continue;
+      }
       let left = until() - now;
-      if (left <= FREE && asked) {
-        const answer = asked;
-        asked = null;
-        await within(0, Promise.race([answer, pause(limit)]));
-        continue;
-      }
       if (left <= 0) {
-        if (!stores || heard === lastMutation) return true;
-        // Whoever keeps the databases answers in turn. If that takes long, so does the rest.
-        heard = lastMutation;
-        await within(0, Promise.race([findStores(), pause(limit)]));
+        if (heard === lastMutation) return true;
+        if (enough) return false;
+        await within(0, hear());
         continue;
       }
-      if (now - start > limit) return false;
+      if (enough) return false;
       if (!blind() && !stores) {
         // Sooner it could not say enough, and asking again gets only what is left of the 50.
         if (left > FREE) {
@@ -1335,7 +1375,10 @@
           await within(ms, pause(ms));
           continue;
         }
+        const heardOf = hear();
         const free = await within(left + 1, idleTime(left + 1));
+        await within(0, heardOf);
+        if (heard !== lastMutation || stores) continue;
         left = until() - performance.now();
         if (free > FRAME && free >= left) return true;
         // There is something to do then.

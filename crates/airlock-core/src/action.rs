@@ -18,6 +18,7 @@ use crate::network::select;
 use crate::redact;
 use crate::session::{DialogAnswer, FrameRef, Session};
 use crate::snapshot::{DEFAULT_MAX_CHARS, clip};
+use crate::timing::timed;
 
 const ACTION_CAP: Duration = Duration::from_secs(5);
 const NAV_CAP: Duration = Duration::from_secs(20);
@@ -271,7 +272,10 @@ impl Session {
             if step.download {
                 self.allow_downloads(true).await;
             }
-            let result = self.consented_step(step, quick).await;
+            let result = tokio::select! {
+                r = self.consented_step(step, quick) => r,
+                () = self.probe() => unreachable!("goes on for ever"),
+            };
             if step.download {
                 self.finish_downloads().await;
             }
@@ -325,8 +329,15 @@ impl Session {
     /// Runs a step and waits for the user if it raised a question on the way: a dialog,
     /// or requests.
     async fn consented_step(self: &Arc<Self>, step: &Step, quick: bool) -> Result<()> {
+        let answers = self.state.lock().consent.answers;
         let done = self.step(step, quick).await;
-        if self.state.lock().consent.held > 0 {
+        // What the user allows meanwhile starts only then, whether they still think now or
+        // have just answered.
+        let stopped = {
+            let c = &self.state.lock().consent;
+            c.held > 0 || c.answers != answers
+        };
+        if stopped {
             self.answers_in().await?;
             if let Ok(tab) = self.active_tab() {
                 self.after_action(tab, None).await;
@@ -697,6 +708,7 @@ impl Session {
         {
             let _ = writeln!(body, "about the failed step: {d}");
         }
+        let _t = timed("diff");
         let diff = (!moved)
             .then(|| seen.get(&tab).and_then(|old| view.diff_from(old, max)))
             .flatten();
@@ -1148,6 +1160,7 @@ impl Session {
         }
         self.expect_navigation(tab)?;
         self.state.lock().blocked_host = None;
+        let answered = timed("navigate");
         let r = self
             .cdp
             .call(
@@ -1156,6 +1169,7 @@ impl Session {
                 json!({ "url": url.as_str(), "transitionType": "typed" }),
             )
             .await;
+        drop(answered);
         if r.is_err() || r.as_ref().is_ok_and(|r| r["loaderId"].is_null()) {
             // Failed, or moved within the same document: nothing will load.
             self.navigation_over(tab);
@@ -1237,6 +1251,7 @@ impl Session {
     /// Scrolls the element into view and returns a point on it that is not
     /// covered by anything else, in main viewport coordinates, and the element's facts.
     async fn locate(&self, tab: u32, s: &Step, r: &FrameRef) -> Result<(f64, f64, Value)> {
+        let _t = timed("locate");
         let main = self.with_tab(tab, |t| t.main_frame.clone())?;
         if r.frame != main {
             self.reveal_frame(tab, &r.frame).await?;
@@ -1290,6 +1305,7 @@ impl Session {
 
     /// Sends input events and waits until the page has handled them.
     async fn input(&self, tab: u32, sid: &str, method: &str, events: Vec<Value>) -> Result<()> {
+        let _t = timed("input");
         // The user may have taken over in the middle of a step. What is pressed is let go.
         let lets_go = |e: &Value| matches!(e["type"].as_str(), Some("mouseReleased" | "keyUp"));
         if !events.iter().all(lets_go) {

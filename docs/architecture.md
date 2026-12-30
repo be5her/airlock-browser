@@ -31,12 +31,23 @@ they are masked in screenshots too.
 Everything a page controls is returned inside a `<page untrusted="true" id="…">` block
 whose id is random per reply. Text outside the block is Airlock's own.
 
-After each action the core waits for the page to settle (navigation, requests, DOM
-mutations) and returns a line diff against what the agent last saw. Only requests that
-the action started, directly or as a short chain, are waited for: pages poll and stream
-all the time. A click is checked at every frame level, so an overlay in a parent page
-cannot swallow or redirect it. A page that stops answering is reported within seconds,
-and the next `navigate` replaces its tab.
+After each action the core waits for the page to settle and returns a line diff against
+what the agent last saw. Only requests that the action started, directly or as a short
+chain, are waited for: pages poll and stream all the time. When navigation and requests
+are done, the page is done once nothing has happened in it for 60 ms. Mostly that need
+not be watched: an idle callback says for how long the page's thread has nothing to do,
+timers included, so a page that is still says so after some 15 ms. Where that proves
+nothing, it is watched for the whole time: with workers, WebSockets, a database, or
+scripts that have just arrived and may still be compiling. Frames of other sites are
+asked too, each in its own process. Workers count as part of the page that started them,
+shared ones too: what they load is waited for, and so is what they compute, since a worker
+answers only when its thread is free. A click is checked at every frame level, so an
+overlay in a parent page cannot swallow or redirect it. A page that stops answering is
+reported within seconds, and the next `navigate` replaces its tab.
+
+Nothing tells beforehand whether the answer to a request will change the text. So requests
+to other sites are waited for like the page's own, up to three seconds after the document
+is parsed, also when they turn out to be statistics; known trackers never get out at all.
 
 JSON fetched by the page is captured and can be read directly with `mode=network`.
 

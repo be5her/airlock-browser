@@ -12,6 +12,7 @@
     return (o) => g.call(o);
   };
   const childNodesOf = getter(Node.prototype, 'childNodes');
+  const nextOf = getter(Node.prototype, 'nextSibling');
   const parentNodeOf = getter(Node.prototype, 'parentNode');
   const isConnectedOf = getter(Node.prototype, 'isConnected');
   const elementsOf = getter(HTMLFormElement.prototype, 'elements');
@@ -52,6 +53,11 @@
   let lastMutation = document.readyState === 'loading' ? performance.now() : -1e9;
   new MutationObserver(() => { lastMutation = performance.now(); })
     .observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+
+  // Pages with a database wait for it without the thread knowing.
+  let stores = false;
+  const findStores = () => globalThis.indexedDB?.databases?.().then((d) => { stores = d.length > 0; }, () => {});
+  findStores();
 
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META', 'HEAD', 'TITLE', 'BR', 'WBR', 'SOURCE', 'TRACK', 'PARAM', 'DATALIST', 'OBJECT', 'EMBED']);
   const ROLES = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'slider', 'spinbutton', 'treeitem', 'gridcell']);
@@ -154,7 +160,19 @@
 
   // Query strings and fragments routinely carry tokens, so only their presence
   // is reported.
+  // Pages repeat their links, and are read again and again.
+  let shortUrls = new Map();
+  let shortBase = '';
   const shortUrl = (href) => {
+    if (shortBase !== document.baseURI || shortUrls.size > 5000) {
+      shortBase = document.baseURI;
+      shortUrls = new Map();
+    }
+    let short = shortUrls.get(href);
+    if (short === undefined) shortUrls.set(href, short = shortenUrl(href));
+    return short;
+  };
+  const shortenUrl = (href) => {
     try {
       const u = new URL(href, document.baseURI);
       if (u.protocol === 'javascript:') return '';
@@ -216,20 +234,28 @@
   const SAFE_CLIP = /^(none|auto|)$/;
   // Styles that hide content from people but not from a DOM walk: a favourite
   // spot for injected instructions.
-  const concealed = (el, cs, native) => {
+  // Every style that is looked up costs, so nothing is that has no effect on the element.
+  const REPLACED = /^(img|svg|iframe|frame|canvas|video|audio|object|embed)$/i;
+  const concealed = (el, cs, display, native) => {
     if (native) return false;
     if (parseFloat(cs.opacity) < 0.05) return true;
-    if (parseFloat(cs.fontSize) < 1 && !el.childElementCount) return true;
+    if (!el.childElementCount && parseFloat(cs.fontSize) < 1) return true;
     if (cs.clipPath.startsWith('inset(') && /inset\((100|[5-9]\d)%/.test(cs.clipPath)) return true;
-    if (cs.transform !== 'none' && /^matrix\(0, 0, 0, 0,/.test(cs.transform)) return true;
-    if (parseFloat(cs.textIndent) < -200) return true;
+    // Not the box of a picture or a frame, which can be scaled and cut like any other.
+    const inline = display === 'inline' && !REPLACED.test(el.tagName);
+    if (!inline) {
+      const transform = cs.transform;
+      if (transform !== 'none' && /^matrix\(0, 0, 0, 0,/.test(transform)) return true;
+      if (parseFloat(cs.textIndent) < -200) return true;
+    }
     if (el.parentElement?.tagName === 'DETAILS' && !el.checkVisibility()) return true;
-    const positioned = cs.position !== 'static';
-    const clips = cs.overflowX !== 'visible' || cs.overflowY !== 'visible' || !SAFE_CLIP.test(cs.clip);
+    const position = cs.position;
+    const positioned = position !== 'static';
+    const clips = !inline && (cs.overflow !== 'visible' || (position === 'absolute' || position === 'fixed') && !SAFE_CLIP.test(cs.clip));
     if (!positioned && !clips) return false;
     const r = rectOf(el);
     if (clips && r.width <= 1 && r.height <= 1) return true;
-    if (clips && (r.width < 1 || r.height < 1) && cs.display !== 'inline') return true;
+    if (clips && (r.width < 1 || r.height < 1)) return true;
     return positioned && (r.right + scrollX < -200 || r.bottom + scrollY < -200 || r.left + scrollX > innerWidth * 4);
   };
 
@@ -255,24 +281,25 @@
         if (a.length) { for (const c of a) walk(c, st); return; }
       }
       const shut = el.tagName === 'DETAILS' && !el.open;
-      for (const c of childNodesOf(el)) if (!shut || c.nodeType === 1) walk(c, st);
+      for (let c = el.firstChild; c; c = nextOf(c)) if (!shut || c.nodeType === 1) walk(c, st);
     };
 
-    // st: { vis: text here is visible, ptr: an ancestor already is a pointer target }
+    // st: { vis(): text here is visible, ptr: an ancestor already is a pointer target }
     const walk = (node, st) => {
       if (budget-- <= 0) { truncated = true; return; }
       if (isForm(node)) {
         const cs = getComputedStyle(node);
-        if (cs.display === 'none' || concealed(node, cs, false)) return;
+        const display = cs.display;
+        if (display === 'none' || concealed(node, cs, display, false)) return;
         flush();
         const name = attr(node, 'aria-label');
         lines.push(`== form${name ? ' ' + quote(name, 60) : ''} ==`);
-        for (const c of childNodesOf(node)) walk(c, { vis: cs.visibility === 'visible', ptr: st.ptr });
+        for (const c of childNodesOf(node)) walk(c, { vis: () => cs.visibility === 'visible', ptr: st.ptr });
         flush();
         return;
       }
       if (node.nodeType === 3) {
-        if (st.vis && node.data.trim()) buf += clean(node.data);
+        if (node.data.trim() && st.vis()) buf += clean(node.data);
         else if (buf && !buf.endsWith(' ')) buf += ' ';
         return;
       }
@@ -281,27 +308,29 @@
       const tag = el.tagName;
       if (SKIP.has(tag)) { if (tag === 'BR') flush(); return; }
       const cs = getComputedStyle(el);
-      if (cs.display === 'none') return;
+      const display = cs.display;
+      if (display === 'none') return;
       // Text painted in no colour at all is not there for people.
-      const vis = cs.visibility === 'visible' && !(/^rgba\(.*, 0\)$/.test(cs.color) && cs.backgroundClip !== 'text');
+      let painted;
+      const vis = () => painted ??= cs.visibility === 'visible' && !(/^rgba\(.*, 0\)$/.test(cs.color) && cs.backgroundClip !== 'text');
 
       let role = roleOf(el);
       const native = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
-      if (concealed(el, cs, native)) return;
-      if (!role && vis && tag !== 'IFRAME' && el !== document.body && el !== document.documentElement) {
-        if (!st.ptr && cs.cursor === 'pointer' || el.hasAttribute('onclick')) role = 'clickable';
-        // Focusable on purpose and holding nothing else to click: a custom control.
-        else if (el.getAttribute('tabindex') === '0' && !el.querySelector(INTERACTIVE)) role = 'clickable';
+      if (concealed(el, cs, display, native)) return;
+      if (!role && tag !== 'IFRAME' && el !== document.body && el !== document.documentElement) {
+        const clickable = !st.ptr && cs.cursor === 'pointer' || el.hasAttribute('onclick')
+          // Focusable on purpose and holding nothing else to click: a custom control.
+          || el.getAttribute('tabindex') === '0' && !el.querySelector(INTERACTIVE);
+        if (clickable && vis()) role = 'clickable';
       }
 
-      const display = cs.display;
       const block = !(display.startsWith('inline') || display === 'contents' || display === 'table-cell');
       if (display === 'table-cell' && buf.trim() && !buf.endsWith('| ')) buf += ' | ';
 
       const h = /^H([1-6])$/.exec(tag) || (el.getAttribute('role') === 'heading' ? [0, el.getAttribute('aria-level') || '2'] : null);
       const lmRole = (el.getAttribute('role') || '').toLowerCase();
       const lm = LANDMARK_ROLES.has(lmRole) ? lmRole : LANDMARK[tag];
-      if (lm && vis) {
+      if (lm && vis()) {
         flush();
         const n = el.getAttribute('aria-label') || '';
         lines.push(`== ${lm}${n ? ' ' + quote(n, 60) : ''} ==`);
@@ -309,7 +338,7 @@
 
       if (el === active) focused = el;
 
-      if (role && vis) {
+      if (role && vis()) {
         const name = nameOf(el);
         const r = el.getBoundingClientRect();
         const sized = r.width > 0 && r.height > 0;
@@ -324,14 +353,14 @@
           else walkChildren(el, { vis, ptr: true });
         } else walkChildren(el, { vis, ptr: true });
       } else if (tag === 'IMG') {
-        if (el.alt && vis) buf += ` (img ${quote(el.alt, 80)}) `;
+        if (el.alt && vis()) buf += ` (img ${quote(el.alt, 80)}) `;
       } else if (tag === 'svg' || tag === 'SVG') {
         const t = el.getAttribute('aria-label') || el.querySelector('title')?.textContent;
-        if (t && vis) buf += ` (img ${quote(t, 80)}) `;
+        if (t && vis()) buf += ` (img ${quote(t, 80)}) `;
       } else if (tag === 'CANVAS' || tag === 'VIDEO' || tag === 'AUDIO') {
         buf += ` [${tagOfDoc}${idOf(el)} ${tag.toLowerCase()}] `;
       } else if (tag === 'IFRAME' || tag === 'FRAME') {
-        if (vis) { flush(); lines.push(`(iframe ${quote(el.title || el.name || '', 60)} ${shortUrl(el.src)})`); }
+        if (vis()) { flush(); lines.push(`(iframe ${quote(el.title || el.name || '', 60)} ${shortUrl(el.src)})`); }
       } else {
         walkChildren(el, { vis, ptr: st.ptr || role === 'clickable' });
       }
@@ -341,7 +370,7 @@
       }
     };
 
-    if (document.body) walk(document.body, { vis: true, ptr: false });
+    if (document.body) walk(document.body, { vis: () => true, ptr: false });
     flush();
     // Drop landmark headers that turned out to be empty.
     const out = lines.filter((l, i) => !(l.startsWith('== ') && (i + 1 >= lines.length || lines[i + 1].startsWith('== '))));
@@ -358,7 +387,11 @@
 
   const seen = (el) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
 
-  const tick = () => new Promise((r) => { let d = false; const f = () => { if (!d) { d = true; r(); } }; requestAnimationFrame(f); setTimeout(f, 40); });
+  // The next frame. Frames out of sight get none, so not for long.
+  const tick = () => new Promise((r) => {
+    const late = setTimeout(() => { cancelAnimationFrame(next); r(); }, 40);
+    const next = requestAnimationFrame(() => { clearTimeout(late); r(); });
+  });
 
   const describe = (el) => {
     const role = roleOf(el) || el.tagName.toLowerCase();
@@ -810,14 +843,98 @@
     return { want, hits };
   };
 
+  // Scripts that have not run yet. Some never do, so none counts for long.
+  const scripts = globalThis.__airlockScripts || new Map();
+  const toRun = () => {
+    for (const [el, at] of scripts) if (performance.now() - at > 500) scripts.delete(el);
+    return scripts.size > 0;
+  };
+
   const quietFor = () => performance.now() - lastMutation;
+
+  // Waits until the page is done, which is when nothing has happened for STILL ms, neither
+  // here nor on the network, where the last request ended `request` ms ago. One need not
+  // watch all that time: an idle callback is told for how long the thread has nothing to do,
+  // up to 50 ms, and that counts timers. As long as `blind` says so, something may be under way
+  // that the thread does not know of, so there one has to watch.
+  // False if it goes on and on.
+  //
+  // What has just been done may lead to something SOON ms later without a trace until then,
+  // and things like encryption take a MOMENT outside of the thread.
+  //
+  // Two things are not to be believed. Shortly after a frame, the idle time is only what is left
+  // until the next FRAME, whatever timers there are. And when a wait takes much longer than asked
+  // for, the computer was busy, and the page did not get to do anything either.
+  const STILL = 60;
+  const FREE = 47;
+  const SOON = 30;
+  const MOMENT = 10;
+  const FRAME = 17;
+  const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
+  const idleTime = (timeout) => new Promise((r) => { requestIdleCallback((d) => r(d.didTimeout ? 0 : d.timeRemaining()), { timeout }); });
+  const rest = async (request, blind, frame, limit) => {
+    const start = performance.now();
+    let late = -1e9;
+    let heard = null;
+    const within = async (ms, wait) => {
+      const from = performance.now();
+      const r = await wait;
+      const now = performance.now();
+      if (now - from > ms + FRAME) late = now;
+      return r;
+    };
+    // The step may have made the first one. The answer mostly comes while this waits.
+    let asked = stores ? null : findStores();
+    // Whatever waits for the next frame.
+    if (frame) await within(FRAME, tick());
+    const early = Math.ceil(start + MOMENT - performance.now());
+    if (early > 0) await within(early, pause(early));
+    for (;;) {
+      const now = performance.now();
+      const until = () => Math.max(lastMutation + STILL, start - request + STILL, start + SOON, late + SOON);
+      if (toRun()) {
+        if (now - start > limit) return false;
+        await within(MOMENT, pause(MOMENT));
+        continue;
+      }
+      let left = until() - now;
+      if (left <= FREE && asked) {
+        const answer = asked;
+        asked = null;
+        await within(0, Promise.race([answer, pause(limit)]));
+        continue;
+      }
+      if (left <= 0) {
+        if (!stores || heard === lastMutation) return true;
+        // Whoever keeps the databases answers in turn. If that takes long, so does the rest.
+        heard = lastMutation;
+        await within(0, Promise.race([findStores(), pause(limit)]));
+        continue;
+      }
+      if (now - start > limit) return false;
+      if (!blind() && !stores) {
+        // Sooner it could not say enough, and asking again gets only what is left of the 50.
+        if (left > FREE) {
+          const ms = Math.ceil(left - FREE);
+          await within(ms, pause(ms));
+          continue;
+        }
+        const free = await within(left + 1, idleTime(left + 1));
+        left = until() - performance.now();
+        if (free > FRAME && free >= left) return true;
+        // There is something to do then.
+        if (free > FRAME) left = Math.min(left, free + 1);
+      }
+      if (left > 0) await within(left, pause(left));
+    }
+  };
   const factsOf = (n) => { const el = resolve(n); return el ? { facts: facts(el) } : { err: 'STALE_REF' }; };
   const activeFacts = () => { const a = deepActive(); return { facts: a ? facts(a) : null }; };
   const elementOf = (n) => resolve(n);
 
   globalThis.__airlock = {
     doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
-    scrollBy, reveal, hasText, textAround, quietFor, factsOf, summary, showImages, loginForm, fillLogin, pressLogin, activeFacts, elementOf, seen, hop, detail, mask, unmask,
+    scrollBy, reveal, hasText, textAround, quietFor, rest, factsOf, summary, showImages, loginForm, fillLogin, pressLogin, activeFacts, elementOf, seen, hop, detail, mask, unmask,
   };
   return tagOfDoc;
 }

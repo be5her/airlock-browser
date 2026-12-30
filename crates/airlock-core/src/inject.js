@@ -1383,11 +1383,19 @@
     const ask = async () => {
       const had = stores;
       const from = performance.now();
-      const none = pause(limit).then(() => 'none');
+      // Never past the time that whoever waits for us has.
+      const left = start + limit + SLOW + WRITING - from;
+      const none = pause(Math.max(0, Math.min(limit, left))).then(() => 'none');
       const answer = await Promise.race([findStores(), none]);
       const took = performance.now() - from;
       if (took > QUICK && !silent) writing = Math.min(WRITING, writing + took);
-      silent = answer === 'none';
+      if (answer === 'none') {
+        // Too little time was left to tell anything if it was as quick as that.
+        if (took > QUICK) silent = true;
+        steps = 0;
+        return false;
+      }
+      silent = false;
       if (stores && !had) still = 0;
       if (stores && took > QUICK) still = Math.min(still, STILL - Math.min(SLOW / 2, 2 * took));
       if (took > (stores ? QUICK : FRAME) || stores && !had) steps = 0;

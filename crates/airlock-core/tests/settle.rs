@@ -2,10 +2,18 @@
 //! in the answer, whichever way it comes.
 mod support;
 
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use serde_json::json;
 use support::*;
+
+/// One at a time. This is about time, and the tests would take it from each other.
+fn alone<F: Future<Output = ()> + Send + 'static>(f: F) {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    run(f);
+}
 
 /// Clicks "Go" on a page with this script, and checks what the answer has. Returns how many
 /// seconds the fastest step took: the computer may be busy, so one of them says nothing.
@@ -149,7 +157,7 @@ async fn late_pages() -> Site {
 
 #[test]
 fn timers_are_waited_for() {
-    run(async {
+    alone(async {
         let s = late_pages().await;
         tokio::join!(
             go(&s, "/timers", "four steps"),
@@ -161,7 +169,7 @@ fn timers_are_waited_for() {
 
 #[test]
 fn requests_and_what_they_lead_to_are_waited_for() {
-    run(async {
+    alone(async {
         let s = late_pages().await;
         tokio::join!(
             go(&s, "/fetches", "three answers"),
@@ -173,7 +181,7 @@ fn requests_and_what_they_lead_to_are_waited_for() {
 
 #[test]
 fn work_outside_of_the_page_is_waited_for() {
-    run(async {
+    alone(async {
         let s = late_pages().await;
         tokio::join!(
             go(&s, "/worker", "a worker"),
@@ -187,7 +195,7 @@ fn work_outside_of_the_page_is_waited_for() {
 
 #[test]
 fn a_page_is_there_with_everything_it_adds_by_itself() {
-    run(async {
+    alone(async {
         let s = site(|r| match r.path.split('?').next().unwrap_or_default() {
             "/late" => html(
                 "<p id=a>-</p><p id=b>-</p><script>
@@ -224,7 +232,7 @@ fn a_page_is_there_with_everything_it_adds_by_itself() {
 /// request for their document there.
 #[test]
 fn frames_of_other_sites_are_there_without_a_long_wait() {
-    run(async {
+    alone(async {
         let s = site(|r| match r.path.split('?').next().unwrap_or_default() {
             "/frame" => html(
                 "<p id=o>-</p><script src=/slow.js></script><script>
@@ -264,7 +272,7 @@ fn frames_of_other_sites_are_there_without_a_long_wait() {
 /// The script of a worker is asked for by the page, and arrives at the worker.
 #[test]
 fn workers_with_a_script_of_their_own_are_not_waited_for_in_vain() {
-    run(async {
+    alone(async {
         let s = site(|r| match r.path.split('?').next().unwrap_or_default() {
             "/worker.js" => typed(
                 "text/javascript",
@@ -303,7 +311,7 @@ fn workers_with_a_script_of_their_own_are_not_waited_for_in_vain() {
 
 #[test]
 fn a_worker_that_never_stops_holds_up_one_step_only() {
-    run(async {
+    alone(async {
         let s = site(|_| {
             page(
                 "new Worker(URL.createObjectURL(new Blob(['for (;;);'])));
@@ -328,7 +336,7 @@ fn a_worker_that_never_stops_holds_up_one_step_only() {
 
 #[test]
 fn shared_workers_are_waited_for() {
-    run(async {
+    alone(async {
         let s = late_pages().await;
         let took = go(&s, "/shared", "a shared worker").await;
         assert!(took < 2.0, "took {took} s");
@@ -338,7 +346,7 @@ fn shared_workers_are_waited_for() {
 /// Nothing goes on, so there is nothing to wait for.
 #[test]
 fn a_still_page_answers_at_once() {
-    run(async {
+    alone(async {
         let s = site(|_| html("<button onclick=\"o.textContent=++n\">Go</button><p id=o>-</p><script>let n=0</script>")).await;
         let mut a = Agent::open(&s.url("app", "/")).await;
         let go = a.find("button \"Go\"");

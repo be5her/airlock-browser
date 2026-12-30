@@ -883,8 +883,8 @@
       if (now - from > ms + FRAME) late = now;
       return r;
     };
-    // The step may have made the first one. The answer comes while this waits.
-    if (!stores) findStores();
+    // The step may have made the first one. The answer mostly comes while this waits.
+    let asked = stores ? null : findStores();
     // Whatever waits for the next frame.
     if (frame) await within(FRAME, tick());
     const early = Math.ceil(start + MOMENT - performance.now());
@@ -898,6 +898,12 @@
         continue;
       }
       let left = until() - now;
+      if (left <= FREE && asked) {
+        const answer = asked;
+        asked = null;
+        await within(0, Promise.race([answer, pause(limit)]));
+        continue;
+      }
       if (left <= 0) {
         if (!stores || heard === lastMutation) return true;
         // Whoever keeps the databases answers in turn. If that takes long, so does the rest.

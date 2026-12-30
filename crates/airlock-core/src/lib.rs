@@ -18,6 +18,7 @@ mod keys;
 pub mod link;
 pub mod mcp;
 mod network;
+pub mod recall;
 mod redact;
 mod relogin;
 mod secrets;

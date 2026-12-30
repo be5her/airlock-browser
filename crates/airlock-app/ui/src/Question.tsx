@@ -123,7 +123,7 @@ export function Question({ q, onOpen }: { q: Pending; onOpen?: () => void }) {
             {handoff ? "I won't do this" : "Don't allow"}
           </button>
           {repeatable && (
-            <Confirm disabled={off} ask="For the whole session?" yes="Allow all" no="Back" onYes={() => answer("allow-session")}>
+            <Confirm still disabled={off} ask="For the whole session?" yes="Allow all" no="Back" onYes={() => answer("allow-session")}>
               Allow all of this kind here
             </Confirm>
           )}

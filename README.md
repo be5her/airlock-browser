@@ -36,6 +36,7 @@ cd crates/airlock-app/ui && npm ci && npm run build && cd -   # the app's interf
 cargo build --release          # target/release/airlock and airlock-app
 cargo test --workspace         # end-to-end tests launch a headless browser
 npm test --prefix crates/airlock-app/ui
+npm run mock --prefix crates/airlock-app/ui    # the interface in a browser, with made-up data
 cargo run --example peek -p airlock-core -- https://example.com
 cargo run --release --example bench -p airlock-core
 ```
@@ -49,13 +50,23 @@ waits for *Allow once*, *Allow all of this kind here* (this session, this site) 
 *Don't allow*. In a session without an account it asks only about uploads, and about
 payments on a page with card fields.
 
-*History* shows step by step what agents did, what they were shown, what you were asked
-and what you answered.
+In its main window:
 
-In its main window you can watch any session live and take it over: the page stays as it
-is, you use mouse and keyboard, and the agent waits until you give it back. An agent can
-also ask for that, for example at a captcha. Accounts, the passphrase and settings are
-there too.
+- *Accounts* shows which ones are signed in, in use, or need you to sign in again, what
+  agents may do in each, and when it was last used. With more than a few you can search
+  and filter them. An account leads to its sessions, now and earlier.
+- *History* lists what agents did, by day, with what you were asked and answered. Search
+  goes through everything: goals, sites, steps and what pages said. Filters narrow it down
+  to a day, an account, a site, or what happened, such as "I refused something". A session
+  opens as a timeline, where questions, answers, refusals, failures and takeovers stand
+  out.
+- *Open sessions* can be watched live and taken over: the page stays as it is, you use
+  mouse and keyboard, and the agent waits until you give it back. An agent can also ask
+  for that, for example at a captcha.
+- *Settings* has the passphrase, how long history is kept, and how to connect an agent.
+
+`Ctrl+F` or `/` leads to the search, the arrow keys go through lists and steps, with
+`Shift` from one important moment to the next, and `Esc` goes back.
 
 ## Use from an MCP client
 
@@ -102,7 +113,9 @@ airlock history clear
 ```
 
 It is encrypted, kept for 30 days unless you change that in the settings, and shows if
-somebody changed it. It is a record to look at: nothing in it is done again.
+somebody changed it. It is a record to look at: nothing in it is done again. The app can
+save one session as a text file for you. That copy is not encrypted, has no pictures, and
+does not show changes.
 
 ## Measuring speed
 

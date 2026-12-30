@@ -995,6 +995,37 @@ fn history_tells_what_happened_and_who_agreed() {
         has(
             &|e| matches!(e, Event::Passed { kind: Some(Kind::Change), what, .. } if what.contains("/api/rename")),
         );
+        // The same in short, and found again by what was on the page.
+        let names = || vec![p.name.clone()];
+        let d = engine.digests(names()).await.unwrap().remove(0);
+        assert_eq!((d.asked, d.allowed, d.refused), (2, 1, 1), "{d:?}");
+        assert_eq!((d.took_over, d.unanswered), (1, 0), "{d:?}");
+        assert_eq!(d.health, Health::Whole);
+        assert!(
+            d.steps >= 5 && d.sites.contains(&"app.localhost".into()),
+            "{d:?}"
+        );
+        let f = engine
+            .search_history(names(), "invoice TIDY")
+            .await
+            .unwrap();
+        assert!(f[0].count > 0 && f[0].hits[0].text.contains("Invoice 7"));
+        assert!(
+            engine
+                .search_history(names(), "no-such-word")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            engine
+                .digests(vec!["../x".into()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let t = engine.export_session(&p.name).await.unwrap();
+        assert!(t.contains("YOU WERE ASKED") && t.contains("YOU DID NOT ALLOW"));
         let took = all.iter().position(|e| matches!(e, Event::TookOver));
         let gave = all.iter().position(|e| matches!(e, Event::GaveBack));
         assert!(took.unwrap() < gave.unwrap());

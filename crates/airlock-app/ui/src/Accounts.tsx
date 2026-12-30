@@ -1,13 +1,29 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { type AccountFilters, ALL_ACCOUNTS, type Known, know, lastOwn, needsYou, pick, type StateFilter } from "./known";
 import { type Account, api, type Guard, type Overview } from "./api";
-import { plain, since, words } from "./text";
-import { Confirm, Outcome, useTask } from "./ui";
+import type { Go } from "./go";
+import { dayName, plain, since, timeOf, words } from "./text";
+import { arrows, Confirm, Marked, Outcome, Search, useTask } from "./ui";
+import type { Past } from "./usePast";
 
-const GUARDS: [Guard, string][] = [
-  ["sensitive", "Ask before sensitive steps"],
-  ["every-change", "Ask before every change"],
-  ["read-only", "Never change anything"],
-];
+/** What agents may do in an account, as the user chooses it. */
+export const GUARDS: { [g in Guard]: { name: string; short: string; about: string } } = {
+  sensitive: {
+    name: "Ask before sensitive steps",
+    short: "asks when sensitive",
+    about: "Agents work freely, but you are asked before they pay, delete, send or publish, upload, sign out, give access or change security.",
+  },
+  "every-change": {
+    name: "Ask before every change",
+    short: "asks before changes",
+    about: "You are also asked before anything else is saved or changed on its sites while an agent works. Expect many questions.",
+  },
+  "read-only": {
+    name: "Only look, never change anything",
+    short: "only looks",
+    about: "Agents can read. Whatever would change something is stopped, and you are not asked.",
+  },
+};
 
 type Task = ReturnType<typeof useTask>;
 
@@ -51,93 +67,231 @@ function StoredLogin({ a, task, close }: { a: Account; task: Task; close: () => 
   );
 }
 
-function Card({ a, task, blocked }: { a: Account; task: Task; blocked: boolean }) {
+const STATE = {
+  "in-use": { dot: "busy", text: "In use now" },
+  expired: { dot: "asks", text: "Login seems expired" },
+  "signed-out": { dot: "asks", text: "Not signed in yet" },
+  ready: { dot: "good", text: "Signed in" },
+};
+
+function Sites({ a, task }: { a: Account; task: Task }) {
   const [sites, setSites] = useState<string | null>(null);
-  const [storing, setStoring] = useState(false);
-  const saveSites = async (e: FormEvent) => {
+  const save = async (e: FormEvent) => {
     e.preventDefault();
     if (await task.run(() => api.setSites(a.alias, words(sites ?? "")))) setSites(null);
   };
+  if (sites === null)
+    return (
+      <p>
+        {a.sites.join(", ")}{" "}
+        <button className="quiet" onClick={() => setSites(a.sites.join(" "))}>Change</button>
+      </p>
+    );
+  return (
+    <form className="row" onSubmit={save}>
+      <input aria-label="Sites" autoFocus value={sites} onChange={(e) => setSites(e.target.value)} />
+      <button disabled={task.busy || !words(sites).length}>Save sites</button>
+      <button type="button" className="quiet" onClick={() => setSites(null)}>Cancel</button>
+    </form>
+  );
+}
+
+function Mode({ a, task }: { a: Account; task: Task }) {
+  return (
+    <fieldset className="modes" disabled={task.busy}>
+      <legend>What agents may do</legend>
+      {(Object.keys(GUARDS) as Guard[]).map((g) => (
+        <label key={g} className={a.guard === g ? "mode on" : "mode"}>
+          <input
+            type="radio"
+            name={`mode ${a.alias}`}
+            checked={a.guard === g}
+            onChange={() => void task.run(() => api.setGuard(a.alias, g))}
+          />
+          <span><strong>{GUARDS[g].name}</strong> <small>{GUARDS[g].about}</small></span>
+        </label>
+      ))}
+    </fieldset>
+  );
+}
+
+function Part({ title, children }: { title: string; children: ReactNode }) {
+  return <section><h3>{title}</h3>{children}</section>;
+}
+
+function Details({ k, task, blocked, go }: { k: Known; task: Task; blocked: boolean; go: Go }) {
+  const { a, past } = k;
+  const [storing, setStoring] = useState(false);
   const undo = async () =>
     (await api.undo(a.alias))
       ? `Went back to the earlier login of “${a.alias}”. Do it again to return.`
       : `There is no earlier login of “${a.alias}”.`;
+  // An open session holds the account.
+  const off = blocked || k.session !== null;
   return (
-    <li className="card">
-      <div className="card-head">
-        <h2>{plain(a.alias)}</h2>
-        <span className="fine">{a.saved ? `saved ${since(a.saved)}` : "not signed in"}</span>
-      </div>
-      {sites === null ? (
-        <p>
-          Works on {a.sites.join(", ")}{" "}
-          <button className="quiet" onClick={() => setSites(a.sites.join(" "))}>Change</button>
+    <div className="details">
+      <Mode a={a} task={task} />
+      <Part title="Sites agents can open with it, subdomains included"><Sites a={a} task={task} /></Part>
+      <Part title="When the login expires">
+        {storing ? (
+          <StoredLogin a={a} task={task} close={() => setStoring(false)} />
+        ) : a.login ? (
+          <div className="row">
+            Airlock signs in by itself on {a.login}, with the password you stored.
+            <button className="quiet" onClick={() => setStoring(true)}>Change</button>
+            <Confirm
+              ask="Forget the stored name and password?"
+              about="You sign in yourself when the login expires. The present login stays."
+              yes="Forget"
+              disabled={task.busy}
+              onYes={() => void task.run(() => api.forgetLogin(a.alias))}
+            >
+              Forget
+            </Confirm>
+          </div>
+        ) : (
+          <p>
+            You sign in again yourself.{" "}
+            <button className="quiet" onClick={() => setStoring(true)}>Store the password instead</button>
+          </p>
+        )}
+      </Part>
+      <Part title="Latest sessions">
+        {past.length === 0 && <p className="fine">None in the history.</p>}
+        <ul className="recent">
+          {past.slice(0, 3).map((p) => (
+            <li key={p.name}>
+              <button className="quiet" onClick={() => go.past(p)}>
+                {dayName(p.at * 1000)}, {timeOf(p.at * 1000)}
+              </button>
+              <span className="fine">{p.goal ? `“${plain(p.goal)}”` : "no goal given"}{p.copy && " · read-only copy"}{p.open && " · open now"}</span>
+            </li>
+          ))}
+        </ul>
+        {past.length > 3 && <button onClick={() => go.history({ account: `is:${a.alias}` })}>All {past.length} in the history</button>}
+      </Part>
+      <Part title="Login">
+        <p className="fine">
+          {a.saved ? `Last saved ${since(a.saved)}. ` : "There is none yet. "}
+          {k.session && "End the session that uses it to change this."}
         </p>
-      ) : (
-        <form className="row" onSubmit={saveSites}>
-          <input aria-label="Sites" autoFocus value={sites} onChange={(e) => setSites(e.target.value)} />
-          <button disabled={task.busy || !words(sites).length}>Save sites</button>
-          <button type="button" className="quiet" onClick={() => setSites(null)}>Cancel</button>
-        </form>
-      )}
-      {storing ? (
-        <StoredLogin a={a} task={task} close={() => setStoring(false)} />
-      ) : a.login ? (
-        <p>
-          Signs in by itself on {a.login}{" "}
-          <button className="quiet" onClick={() => setStoring(true)}>Change</button>
-          <Confirm ask="Forget the stored name and password?" yes="Forget" disabled={task.busy} onYes={() => void task.run(() => api.forgetLogin(a.alias))}>
-            Forget
+        <div className="row">
+          <button disabled={off} onClick={() => void task.run(() => signIn(a.alias))}>
+            {a.saved ? "Sign in again" : "Sign in"}
+          </button>
+          {a.saved && (
+            <Confirm
+              ask="Go back to the earlier login?"
+              about="It is the one from before the last session or sign-in changed it. You can return the same way."
+              yes="Go back"
+              no="Stay"
+              disabled={off}
+              onYes={() => void task.run(undo)}
+            >
+              Go back to the earlier login
+            </Confirm>
+          )}
+          <Confirm
+            ask={`Remove “${plain(a.alias)}” from Airlock?`}
+            about="Its login and stored password are deleted from this computer for good, and agents cannot use it any more. Your account on the site stays as it is, and so does the history."
+            yes="Remove it"
+            disabled={off}
+            onYes={() => void task.run(async () => {
+              await api.remove(a.alias);
+              return `Removed “${a.alias}”.`;
+            })}
+          >
+            Remove account
           </Confirm>
-        </p>
-      ) : (
-        <p>
-          You sign in when the login expires{" "}
-          <button className="quiet" onClick={() => setStoring(true)}>Store the password instead</button>
+        </div>
+      </Part>
+    </div>
+  );
+}
+
+const cancelled = (what: string) => (e: unknown) => {
+  if (String(e) === "Cancelled") return what;
+  throw e;
+};
+const signIn = (name: string) => api.signIn(name).catch(cancelled("Cancelled. The login is as it was before."));
+
+function Row({ k, open, toggle, found, task, blocked, go }: {
+  k: Known;
+  open: boolean;
+  toggle: () => void;
+  found: string[];
+  task: Task;
+  blocked: boolean;
+  go: Go;
+}) {
+  const { a, state, session, copies } = k;
+  const id = `account ${a.alias}`.replace(/\s/g, "-");
+  const used = session ? null : k.used === null ? "no use recorded" : `used ${since(k.used)}`;
+  return (
+    <li className={open ? "account open" : "account"}>
+      <div className="account-row">
+        <button className="account-name" data-row aria-expanded={open} aria-controls={id} onClick={toggle}>
+          <i className="chevron" />
+          <i className={`dot ${STATE[state].dot}`} />
+          <span>
+            <strong><Marked text={plain(a.alias)} words={found} /></strong>
+            <small><Marked text={a.sites.join(", ")} words={found} /></small>
+          </span>
+          <span className="account-state">
+            <span className={needsYou(k) ? "warn" : ""}>{STATE[state].text}</span>
+            <small>{[used, GUARDS[a.guard].short].filter(Boolean).join(" · ")}</small>
+          </span>
+        </button>
+        {session && <button onClick={() => go.session(session.id)}>Watch</button>}
+        {needsYou(k) && (
+          <button className="primary" disabled={blocked} onClick={() => void task.run(() => signIn(a.alias))}>
+            {state === "expired" ? "Sign in again" : "Sign in"}
+          </button>
+        )}
+      </div>
+      {copies.length > 0 && (
+        <p className="copies fine">
+          Read-only copies open now:{" "}
+          {copies.map((s, i) => (
+            <button key={s.id} className="quiet" onClick={() => go.session(s.id)}>{plain(s.goal) || `copy ${i + 1}`}</button>
+          ))}
         </p>
       )}
-      <div className="row">
-        <select
-          aria-label="What agents may do"
-          value={a.guard}
-          disabled={task.busy}
-          onChange={(e) => void task.run(() => api.setGuard(a.alias, e.target.value as Guard))}
-        >
-          {GUARDS.map(([v, text]) => <option key={v} value={v}>{text}</option>)}
-        </select>
-        <button disabled={blocked} onClick={() => void task.run(() => api.signIn(a.alias))}>
-          {a.saved ? "Sign in again" : "Sign in"}
-        </button>
-        <Confirm ask="Go back to the login from before it last changed?" yes="Go back" disabled={blocked} onYes={() => void task.run(undo)}>
-          Undo last change
-        </Confirm>
-        <Confirm ask="Delete it and its login?" yes="Delete" disabled={blocked} onYes={() => void task.run(() => api.remove(a.alias))}>
-          Remove
-        </Confirm>
-      </div>
+      {open && <div id={id}><Details k={k} task={task} blocked={blocked} go={go} /></div>}
     </li>
   );
 }
 
-function Add({ task, blocked }: { task: Task; blocked: boolean }) {
+function Add({ task, blocked, close }: { task: Task; blocked: boolean; close?: () => void }) {
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [sites, setSites] = useState("");
   const add = async (e: FormEvent) => {
     e.preventDefault();
     const address = /^[a-z]+:\/\//i.test(url.trim()) ? url : `https://${url.trim()}`;
-    if (await task.run(() => api.addAccount(name, address, words(sites)))) {
-      setName("");
-      setUrl("");
-      setSites("");
-    }
+    let added = true;
+    const done = await task.run(() =>
+      api.addAccount(name, address, words(sites)).catch((e) => {
+        added = false;
+        return cancelled("Cancelled. No account was added.")(e);
+      }),
+    );
+    if (!done || !added) return;
+    setName("");
+    setUrl("");
+    setSites("");
+    close?.();
   };
   return (
     <form className="card add" onSubmit={add}>
       <h2>Add an account</h2>
+      <p className="fine">
+        A browser window opens where you sign in yourself. No agent is connected to it. When you are signed in, come
+        back here and press Save login.
+      </p>
       <label>
         Name the agent will use
-        <input required value={name} placeholder="github-work" onChange={(e) => setName(e.target.value)} />
+        <input required autoFocus={!!close} value={name} placeholder="github-work" onChange={(e) => setName(e.target.value)} />
       </label>
       <label>
         Address of the site
@@ -147,7 +301,10 @@ function Add({ task, blocked }: { task: Task; blocked: boolean }) {
         Sites it may be used on, if there is more than one
         <input value={sites} placeholder="example.com, example.org" onChange={(e) => setSites(e.target.value)} />
       </label>
-      <button className="primary" disabled={blocked}>Open a window to sign in</button>
+      <div className="row">
+        <button className="primary" disabled={blocked}>Open a window to sign in</button>
+        {close && <button type="button" className="quiet" onClick={close}>Cancel</button>}
+      </div>
     </form>
   );
 }
@@ -173,36 +330,141 @@ export function Unlock({ refresh }: { refresh: () => void }) {
   );
 }
 
-export function Accounts({ o, refresh }: { o: Overview; refresh: () => void }) {
-  const inner = useTask();
-  const task = {
-    ...inner,
-    run: async (f: () => Promise<string | void>) => {
-      const ok = await inner.run(f);
-      refresh();
-      return ok;
-    },
-  };
-  if (o.locked) return <Unlock refresh={refresh} />;
-  const blocked = task.busy || o.signingIn !== null;
+function FirstRun({ task, blocked, go }: { task: Task; blocked: boolean; go: Go }) {
   return (
     <>
-      <h1>Accounts</h1>
+      <h1>Welcome to Airlock</h1>
       <p className="lead">
-        Agents use these by name. They never see a password, cookie or token.
+        Agents work on websites here, in accounts you choose, without ever seeing a password. You are asked before they
+        do something serious.
       </p>
-      {o.signingIn !== null && (
-        <div className="notice">
-          Sign in to “{plain(o.signingIn)}” in the browser window, then save.
-          <button className="primary" onClick={() => void api.finishSignIn(true)}>Save login</button>
-          <button onClick={() => void api.finishSignIn(false)}>Cancel</button>
-        </div>
-      )}
       <Outcome of={task} />
-      <ul className="cards">
-        {o.accounts.map((a) => <Card key={a.alias} a={a} task={task} blocked={blocked} />)}
-      </ul>
-      <Add task={task} blocked={blocked} />
+      <ol className="first">
+        <li>
+          <Add task={task} blocked={blocked} />
+        </li>
+        <li className="card">
+          <h2>Connect your agent</h2>
+          <p>The settings show a line to copy, for Claude Code or any other MCP client.</p>
+          <button onClick={() => go.to("settings")}>Show the line</button>
+        </li>
+        <li className="card">
+          <h2>Ask it to do something</h2>
+          <p>
+            For example: “Use Airlock with my github-work account and list my open pull requests.” You can watch it here,
+            and look up later what it did.
+          </p>
+        </li>
+      </ol>
     </>
   );
+}
+
+const STATE_FILTERS: [StateFilter, string][] = [
+  ["", "All"],
+  ["needs-you", "Need you to sign in"],
+  ["in-use", "In use now"],
+  ["ready", "Signed in"],
+  ["unused", "Never used"],
+];
+
+export interface AccountsView {
+  filters: AccountFilters;
+  /** Name of the account that shows its details. */
+  open: string | null;
+}
+
+function List({ o, past, task, go, view, setView }: {
+  o: Overview;
+  past: Past;
+  task: Task;
+  go: Go;
+  view: AccountsView;
+  setView: (v: AccountsView) => void;
+}) {
+  const [adding, setAdding] = useState(false);
+  const list = useRef<HTMLUListElement>(null);
+  const sessions = past.history?.sessions ?? [];
+  const all = o.accounts.map((a) => know(a, o.sessions, sessions, past.digests));
+  // Whether a login has expired shows in the last session that used it.
+  const lasts = all.flatMap((k) => lastOwn(k.past)?.name ?? []).join();
+  const { want } = past;
+  useEffect(() => {
+    if (lasts) want(lasts.split(","));
+  }, [lasts, want]);
+  // When another page led here.
+  const shown = useRef(view.open);
+  useEffect(() => {
+    if (shown.current) list.current?.querySelector(".account.open")?.scrollIntoView({ block: "center" });
+  }, []);
+
+  const blocked = task.busy || o.signingIn !== null;
+  if (all.length === 0) return <FirstRun task={task} blocked={blocked} go={go} />;
+  const f = view.filters;
+  const set = (some: Partial<AccountFilters>) => setView({ ...view, filters: { ...f, ...some } });
+  const seen = pick(all, f);
+  const found = f.query.toLowerCase().split(/\s+/).filter(Boolean);
+  const many = all.length > 5;
+  return (
+    <>
+      <div className="title">
+        <div>
+          <h1>Accounts</h1>
+          <p className="lead">Agents use these by name. They never see a password, cookie or token.</p>
+        </div>
+        {!adding && <button className="primary" onClick={() => setAdding(true)}>Add an account</button>}
+      </div>
+      <Outcome of={task} />
+      {adding && <Add task={task} blocked={blocked} close={() => setAdding(false)} />}
+      {(many || f.query || f.guard) && (
+        <div className="filters" role="search">
+          <Search label="Search names and sites" value={f.query} set={(query) => set({ query })} />
+          <select aria-label="What agents may do" value={f.guard} onChange={(e) => set({ guard: e.target.value as Guard | "" })}>
+            <option value="">Any mode</option>
+            {(Object.keys(GUARDS) as Guard[]).map((g) => <option key={g} value={g}>{GUARDS[g].name}</option>)}
+          </select>
+          <select aria-label="Order" value={f.order} onChange={(e) => set({ order: e.target.value as AccountFilters["order"] })}>
+            <option value="name">By name</option>
+            <option value="used">Last used first</option>
+          </select>
+        </div>
+      )}
+      {(many || f.state) && (
+        <div className="tabs-row" role="group" aria-label="Show">
+          {STATE_FILTERS.map(([state, text]) => {
+            const n = pick(all, { ...f, state }).length;
+            return (
+              <button key={state} className={f.state === state ? "pill on" : "pill"} aria-pressed={f.state === state} disabled={!n && f.state !== state} onClick={() => set({ state })}>
+                {text} <small>{n}</small>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {seen.length === 0 && (
+        <div className="empty">
+          <p>No account fits.</p>
+          <button onClick={() => set({ ...ALL_ACCOUNTS, order: f.order })}>Show all {all.length}</button>
+        </div>
+      )}
+      <ul className="accounts" ref={list} onKeyDown={arrows}>
+        {seen.map((k) => (
+          <Row
+            key={k.a.alias}
+            k={k}
+            open={view.open === k.a.alias}
+            toggle={() => setView({ ...view, open: view.open === k.a.alias ? null : k.a.alias })}
+            found={found}
+            task={task}
+            blocked={blocked}
+            go={go}
+          />
+        ))}
+      </ul>
+    </>
+  );
+}
+
+export function Accounts(p: Parameters<typeof List>[0] & { refresh: () => void }) {
+  return p.o.locked ? <Unlock refresh={p.refresh} /> : <List {...p} />;
 }

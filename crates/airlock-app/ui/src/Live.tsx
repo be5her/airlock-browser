@@ -1,5 +1,6 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, type Pending, type Session } from "./api";
+import { api, type PastSession, type Pending, type Session } from "./api";
+import type { Go } from "./go";
 import { keyInput, modifiers, Sender, type UserInput, within } from "./input";
 import { Question } from "./Question";
 import { ago, hostOf, plain } from "./text";
@@ -161,7 +162,14 @@ function Dialog({ d, steering, send }: { d: NonNullable<Session["dialog"]>; stee
 }
 
 /** A session, live. Give it the session's id as `key`. */
-export function Live({ s, questions, refresh }: { s: Session; questions: Pending[]; refresh: () => void }) {
+export function Live({ s, questions, refresh, go, record }: {
+  s: Session;
+  questions: Pending[];
+  refresh: () => void;
+  go: Go;
+  /** What it did so far, unless no history is kept. */
+  record: PastSession | undefined;
+}) {
   const [error, setError] = useState<string | null>(null);
   const failed = useCallback((e: unknown) => setError(String(e)), []);
   const sender = useMemo(() => {
@@ -196,13 +204,17 @@ export function Live({ s, questions, refresh }: { s: Session; questions: Pending
     <div className="live">
       <header>
         <div>
-          <h1>{s.account ? plain(s.account) + (s.copy ? " (read-only copy)" : "") : "No account"}</h1>
+          <h1>
+            {s.account ? <button className="link" onClick={() => go.account(s.account!)}>{plain(s.account)}</button> : "No account"}
+            {s.copy && " (read-only copy)"}
+          </h1>
           <p className="fine">
             {plain(s.goal) || "The agent gave no reason"} ·{" "}
             {s.user ? "you are steering" : s.busy ? "the agent is working" : `last used ${ago(s.idleSeconds)}`}
           </p>
         </div>
-        <Confirm ask="End it?" yes="End session" onYes={() => run(api.closeSession(s.id))}>End session</Confirm>
+        {record && <button className="quiet" onClick={() => go.past(record)}>Steps so far</button>}
+        <Confirm ask="End this session?" about="The agent loses the page. An account's login is saved." yes="End session" onYes={() => run(api.closeSession(s.id))}>End session</Confirm>
         {/* Answering a request for help gives the page back as well. */}
         {questions[0]?.kind === "handoff" && s.user ? null : s.user ? (
           <button className="primary" onClick={() => run(api.giveBack(s.id))}>Give back to the agent</button>
@@ -243,6 +255,7 @@ export function Live({ s, questions, refresh }: { s: Session; questions: Pending
             {s.user && questions[0].kind !== "handoff" && (
               <p className="notice">Allowing this gives the page back to the agent.</p>
             )}
+            {questions.length > 1 && <p className="count">1 of {questions.length} questions</p>}
             <Question key={questions[0].id} q={questions[0]} onOpen={s.user ? undefined : steer} />
           </aside>
         )}

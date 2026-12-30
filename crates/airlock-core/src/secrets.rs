@@ -18,6 +18,9 @@ use crate::redact::{HIDDEN, is_secret_name, looks_like_token};
 const PREFIX: usize = 16;
 /// How much of it has to match when it was cut off without a mark.
 const ENOUGH: usize = 32;
+/// Around what follows a cut that inject.js made, only for finding secrets in it. They are no
+/// characters, and it takes them out of what pages say.
+pub(crate) const CUT: [char; 2] = ['\u{fdd0}', '\u{fdd1}'];
 /// Most values taken from IndexedDB, which can hold thousands of lookalikes.
 const MAX_STORED: usize = 5000;
 /// Most values overall. Only a site that floods its storage gets there.
@@ -195,65 +198,136 @@ impl Secrets {
         exact.chain(found).filter(|p| seen.insert(*p)).collect()
     }
 
+    /// How much of a text has to follow a cut for secrets that the cut goes through to be
+    /// recognized.
+    pub fn spare(&self) -> usize {
+        let exact = self.exact.iter().map(|(e, _)| e.len()).max();
+        exact.unwrap_or_default().max(ENOUGH)
+    }
+
     /// For the agent.
     pub fn scrub(&self, text: String) -> String {
-        self.hidden(text, |n| !self.said.contains(&n))
+        let hide = |n| !self.said.contains(&n);
+        self.hidden(self.cut(text, hide), hide)
     }
 
     /// For what is kept.
     pub fn scrub_all(&self, text: String) -> String {
-        self.hidden(text, |_| true)
+        self.hidden(self.cut(text, |_| true), |_| true)
     }
 
-    fn hidden(&self, mut text: String, hide: impl Fn(usize) -> bool) -> String {
-        for (e, _) in self.exact.iter().filter(|(_, n)| hide(*n)) {
-            if text.contains(e.as_str()) {
-                text = text.replace(e.as_str(), HIDDEN);
-            }
-        }
-        let Some((ac, groups)) = &self.index else {
+    /// Finishes the cuts that inject.js made: leaves nothing of what follows them, nor of a
+    /// secret that begins before one and goes on behind it. Other secrets stay.
+    pub fn finish_cuts(&self, text: String) -> String {
+        self.cut(text, |n| !self.said.contains(&n))
+    }
+
+    fn cut(&self, text: String, hide: impl Fn(usize) -> bool) -> String {
+        if !text.contains(CUT) {
             return text;
-        };
+        }
+        let mut out = String::new();
+        let mut left = text.as_str();
+        while let Some((before, after)) = left.split_once(CUT[0]) {
+            let (rest, next) = after.split_once(CUT[1]).unwrap_or((after, ""));
+            let whole = [before, rest].concat();
+            let at = before.len();
+            let through = |(a, b): &(usize, usize)| *a < at && at < *b;
+            match self.spans(&whole, &hide).into_iter().find(through) {
+                Some((a, _)) => {
+                    out.push_str(&whole[..a]);
+                    out.push_str(HIDDEN);
+                }
+                None => out.push_str(before),
+            }
+            left = next;
+        }
+        out.push_str(left);
+        // One without the other is not ours.
+        out.replace(CUT, "")
+    }
+
+    fn hidden(&self, text: String, hide: impl Fn(usize) -> bool) -> String {
+        let spans = self.spans(&text, hide);
+        if spans.is_empty() {
+            return text;
+        }
         let mut out = String::new();
         let mut at = 0;
-        for m in ac.find_iter(&text) {
-            if m.start() < at {
-                continue;
-            }
-            let here = &text.as_bytes()[m.start()..];
-            let common = |s: &String| {
-                here.iter()
-                    .zip(s.bytes())
-                    .take_while(|(a, b)| **a == *b)
-                    .count()
-            };
-            let Some((len, whole)) = groups[m.pattern().as_usize()]
-                .iter()
-                .map(|s| (common(s), common(s) == s.len()))
-                .max()
-            else {
-                continue;
-            };
-            let after = &here[len..];
-            let cut = after.starts_with("…".as_bytes()) || after.starts_with(b"...");
-            if !whole && !cut && len < ENOUGH {
-                continue;
-            }
-            // Partly known means a newer token of the same kind: take all of it.
-            let tail = if whole {
-                0
-            } else {
-                after.iter().take_while(|b| token_byte(**b)).count()
-            };
-            out.push_str(&text[at..m.start()]);
+        for (a, b) in spans {
+            out.push_str(&text[at..a]);
             out.push_str(HIDDEN);
-            at = m.start() + len + tail;
-        }
-        if at == 0 {
-            return text;
+            at = b;
         }
         out.push_str(&text[at..]);
         out
+    }
+
+    /// Where the secrets are in a text, in order and without overlaps.
+    fn spans(&self, text: &str, hide: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+        let mut all = Vec::new();
+        for (e, _) in self.exact.iter().filter(|(_, n)| hide(*n)) {
+            all.extend(
+                text.match_indices(e.as_str())
+                    .map(|(i, m)| (i, i + m.len())),
+            );
+        }
+        if let Some((ac, groups)) = &self.index {
+            let mut at = 0;
+            for m in ac.find_iter(text) {
+                if m.start() < at {
+                    continue;
+                }
+                let here = &text.as_bytes()[m.start()..];
+                let common = |s: &String| {
+                    here.iter()
+                        .zip(s.bytes())
+                        .take_while(|(a, b)| **a == *b)
+                        .count()
+                };
+                let Some((len, whole)) = groups[m.pattern().as_usize()]
+                    .iter()
+                    .map(|s| (common(s), common(s) == s.len()))
+                    .max()
+                else {
+                    continue;
+                };
+                let after = &here[len..];
+                let cut = after.starts_with("…".as_bytes()) || after.starts_with(b"...");
+                if !whole && !cut && len < ENOUGH {
+                    continue;
+                }
+                // Partly known means a newer token of the same kind: take all of it.
+                let tail = if whole {
+                    0
+                } else {
+                    after.iter().take_while(|b| token_byte(**b)).count()
+                };
+                at = m.start() + len + tail;
+                all.push((m.start(), at));
+            }
+        }
+        if all.len() > 1 {
+            all.sort_unstable();
+            all.dedup_by(|next, last| {
+                let overlaps = next.0 < last.1;
+                if overlaps {
+                    last.1 = last.1.max(next.1);
+                }
+                overlaps
+            });
+        }
+        all
+    }
+}
+
+/// Changes every text in it.
+pub(crate) fn each_text(v: &mut Value, f: &impl Fn(String) -> String) {
+    match v {
+        Value::String(s) => *s = f(std::mem::take(s)),
+        Value::Array(a) => a.iter_mut().for_each(|v| each_text(v, f)),
+        Value::Object(o) => o.values_mut().for_each(|v| each_text(v, f)),
+        _ => {}
     }
 }
 
@@ -458,6 +532,52 @@ mod tests {
             ],
         );
         assert!(s.known.is_empty(), "{:?}", s.known);
+    }
+
+    #[test]
+    fn no_part_of_a_secret_is_left_at_a_cut() {
+        const TOKEN: &str = "ghs_16C7e42F292c6912E7710c838347Ae178B4a";
+        const PASSWORD: &str = "correct horse battery staple, and quite a few words more";
+        let mut s = knowing(&[(TOKEN, true)], &[]);
+        assert_eq!(s.spare(), ENOUGH);
+        s.hide(PASSWORD);
+        assert!(s.spare() >= PASSWORD.len());
+        // As inject.js does it.
+        let cut = |t: &str, at: usize| {
+            let end = t.len().min(at + s.spare());
+            let [a, b] = CUT;
+            format!("\"{}{a}{}{b}…\" |", &t[..at], &t[at..end])
+        };
+        for secret in [TOKEN, PASSWORD] {
+            let text = format!("Key: {secret} and {}", "so on ".repeat(20));
+            for at in 1..text.len() {
+                // Several in a line, and what is between them stays.
+                let line = [cut(&text, at), cut("only words here", 9), cut(&text, at)].concat();
+                let shown = s.scrub(line.clone());
+                let part = |n| shown.contains(&secret[..n]);
+                assert!(!part(3) && !shown.contains(CUT), "{at}: {shown}");
+                assert!(shown.contains("\"only word…\" |"), "{shown}");
+                let through = at > 5 && at < 5 + secret.len();
+                assert!(!through || shown.starts_with("\"Key: (hidden)…"), "{shown}");
+                if at <= 5 {
+                    assert!(shown.starts_with(&format!("\"{}…", &text[..at])), "{shown}");
+                }
+                // Before others are hidden, only what the cut goes through is.
+                let whole = s.finish_cuts(line);
+                assert_eq!(whole.contains(secret), at >= 5 + secret.len(), "{whole}");
+            }
+        }
+        // A page could only hide something of its own that way.
+        let [a, b] = CUT;
+        for (t, want) in [
+            (format!("x{a}y{b}z"), "xz"),
+            (format!("x{b}y"), "xy"),
+            (format!("x{a}y"), "x"),
+            (format!("ghs_16C7{a}{b}{}", &TOKEN[8..]), HIDDEN),
+        ] {
+            assert_eq!(s.scrub(t), want);
+        }
+        assert_eq!(Secrets::default().scrub(format!("x{a}y{b}…")), "x…");
     }
 
     #[test]

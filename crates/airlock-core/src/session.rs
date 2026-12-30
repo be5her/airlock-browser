@@ -201,7 +201,28 @@ impl Consent {
 pub(crate) struct Notice {
     pub text: String,
     /// The page's own words, shown only inside the untrusted block.
-    pub page: Option<String>,
+    pub page: Option<Said>,
+}
+
+/// What a page said when something happened. It is kept whole: which part of it is a secret may
+/// be known only later, and half a secret would not be recognized.
+#[derive(Debug, Clone)]
+pub(crate) enum Said {
+    /// What it is about, and an address.
+    Address(String, String),
+    /// Which kind of dialog, and its text.
+    Dialog(String, String),
+    File(String),
+}
+
+impl Said {
+    pub fn told(&self, s: &Session) -> String {
+        match self {
+            Self::Address(what, url) => format!("{what} {}", s.url(url, 500)),
+            Self::Dialog(kind, text) => format!("{kind} dialog said {:?}", s.clip(text, 300)),
+            Self::File(name) => format!("file name: {name:?}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -908,7 +929,7 @@ impl Session {
                         "blocked: a page tried to leave the sites of account {:?}; to read it, open a session without an account",
                         account.alias
                     ),
-                    Some(format!("blocked address: {}", redact::url(url))),
+                    Some(Said::Address("blocked address:".into(), url.into())),
                 );
                 // A popup that was opened for it has nothing to show.
                 let target = tab
@@ -992,15 +1013,16 @@ impl Session {
             verdict,
             guard::Write::Sensitive(Kind::Payment | Kind::Delete | Kind::Send | Kind::Grant)
         );
+        let asked = || Said::Address(format!("blocked request: {method}"), url.into());
         let tab = st.sids.get(sid).copied().unwrap_or_default();
         if st.consent.signing_in == Some(tab) {
             let gives_away = |b: &Binding| body.is_some_and(|t| b.gives_away(t));
             if !own && self.account.get().is_some_and(gives_away) {
-                let what = format!("{method} {}", clip(&redact::url(url), 200));
+                let what = format!("{method} {}", self.url(url, 200));
                 push_notice(
                     &mut st,
                     "blocked: the page tried to send the stored login to another site".into(),
-                    Some(format!("blocked request: {what}")),
+                    Some(asked()),
                 );
                 drop(st);
                 self.log(Event::Blocked {
@@ -1015,14 +1037,14 @@ impl Session {
                 if !matches!(verdict, guard::Write::No) {
                     self.log(Event::Passed {
                         kind: None,
-                        what: format!("{method} {}", clip(&redact::url(url), 200)),
+                        what: format!("{method} {}", self.url(url, 200)),
                         why: "signing in with the stored login".into(),
                     });
                 }
                 return false;
             }
         }
-        let what = format!("{method} {}", clip(&redact::url(url), 200));
+        let what = format!("{method} {}", self.url(url, 200));
         let kind = match (verdict, mode) {
             (guard::Write::No, _) => return false,
             (_, Guard::ReadOnly) => None,
@@ -1047,7 +1069,7 @@ impl Session {
                 push_notice(
                     &mut st,
                     "blocked a change: this account is read-only".into(),
-                    Some(format!("blocked request: {what}")),
+                    Some(asked()),
                 );
             }
             drop(st);
@@ -1093,7 +1115,9 @@ impl Session {
         st.consent.waiting = what.clone();
         let serial = st.consent.serial;
         drop(st);
-        let fields = body.map(body_fields).unwrap_or_default();
+        let fields = body.map(|b| body_fields(b, |t| self.scrub_all(t)));
+        let fields = fields.unwrap_or_default();
+        let asked = asked();
         let asks = format!("request {kind:?} {digest:x?}");
         let (this, sid, url) = (self.clone(), sid.clone(), url.to_string());
         tokio::spawn(async move {
@@ -1139,11 +1163,7 @@ impl Session {
                     if st.consent.denied.len() < 1000 {
                         st.consent.denied.insert(digest);
                     }
-                    push_notice(
-                        &mut st,
-                        format!("blocked: {}", e.message),
-                        Some(format!("blocked request: {what}")),
-                    );
+                    push_notice(&mut st, format!("blocked: {}", e.message), Some(asked));
                 }
             }
             // First, so that nobody finds the page idle in between.
@@ -1242,7 +1262,7 @@ impl Session {
             account: self.account.get().map(|b| b.account().alias.clone()),
             goal: self.state.lock().goal.clone(),
             host: host.unwrap_or_default(),
-            url: clip(&redact::url(url), 2000),
+            url: self.url(url, 500),
             ..Default::default()
         }
     }
@@ -1482,7 +1502,7 @@ impl Session {
                 let sensitive = sensitive.filter(|k| !st.consent.granted(*k));
                 let answer = match (answer, sensitive) {
                     (DialogAnswer::Accept(text), Some(k)) if kind != "beforeunload" => {
-                        let message = clip(str_of(p, "message"), 500);
+                        let message = self.clip(str_of(p, "message"), 500);
                         if self.guard() == Some(airlock_vault::Guard::ReadOnly) {
                             st.consent.refused = Some(read_only(k));
                             DialogAnswer::Dismiss
@@ -1505,7 +1525,7 @@ impl Session {
                 if !accept && st.consent.refused.is_none() {
                     msg.push_str(" (repeat the step with dialog=\"accept\" to accept it)");
                 }
-                let said = format!("{kind} dialog said {:?}", clip(str_of(p, "message"), 300));
+                let said = Said::Dialog(kind, str_of(p, "message").into());
                 push_notice(st, msg, Some(said));
                 let mut reply = json!({ "accept": accept });
                 if let Some(t) = text {
@@ -1684,9 +1704,9 @@ impl Session {
     }
 
     pub(crate) fn download_started(&self, guid: &str, name: &str) {
-        let name = safe_filename(name);
+        let name = safe_filename(&self.scrub(name.into()));
         let mut st = self.state.lock();
-        let said = Some(format!("file name: {name:?}"));
+        let said = Some(Said::File(name.clone()));
         if st.download_quota == 0 {
             push_notice(
                 &mut st,
@@ -1908,15 +1928,31 @@ impl Session {
             return Err(CdpError::Protocol {
                 method: "page library".into(),
                 code: 0,
-                message: clip(msg, 300),
+                message: self.clip(msg, 300),
             });
         }
         Ok(r["result"]["value"].take())
     }
 
+    /// What inject.js offers, told how much has to go along with what it cuts.
+    pub(crate) fn library(&self) -> String {
+        match self.account.get() {
+            Some(b) => format!("__airlock.keep({})", b.spare()),
+            None => "__airlock".into(),
+        }
+    }
+
     /// Evaluates `__airlock.<call>` in a frame.
     pub(crate) async fn page_call(&self, tab: u32, frame: &str, call: &str) -> Result<Value> {
-        self.page_eval(tab, frame, &format!("__airlock.{call}"))
+        let mut v = self.page_call_raw(tab, frame, call).await?;
+        self.finish_cuts(&mut v).await;
+        Ok(v)
+    }
+
+    /// The same for callers that `scrub` all of the answer. Until then nothing may be done to
+    /// its texts.
+    async fn page_call_raw(&self, tab: u32, frame: &str, call: &str) -> Result<Value> {
+        self.page_eval(tab, frame, &format!("{}.{call}", self.library()))
             .await
     }
 
@@ -2164,16 +2200,18 @@ impl Session {
     pub(crate) async fn read_page(&self, tab: u32) -> Result<PageView> {
         let _t = timed("snapshot");
         timing::on_tab(tab);
-        let mut v = self.read_frames(tab).await?;
+        let mut frames = self.read_frames(tab).await?;
         if self.account.get().is_some() {
             self.refresh_secrets().await;
             let clean = |s: &mut String| *s = self.scrub(std::mem::take(s));
-            v.lines.iter_mut().for_each(clean);
-            v.focused.iter_mut().for_each(clean);
-            clean(&mut v.title);
-            clean(&mut v.url);
+            for v in &mut frames {
+                v.lines.iter_mut().for_each(clean);
+                v.focused.iter_mut().for_each(clean);
+                clean(&mut v.title);
+                clean(&mut v.url);
+            }
         }
-        Ok(v)
+        Ok(PageView::new(frames))
     }
 
     /// Reads the page again and again to learn when its text changes. For measuring only.
@@ -2186,44 +2224,26 @@ impl Session {
             if let Ok(tab) = self.active_tab()
                 && let Ok(v) = self.read_frames(tab).await
             {
-                timing::text(tab, &v.lines, start.elapsed());
+                timing::text(tab, &PageView::new(v).lines, start.elapsed());
             }
             tokio::time::sleep(start.elapsed().max(Duration::from_millis(25))).await;
         }
     }
 
-    async fn read_frames(&self, tab: u32) -> Result<PageView> {
+    /// The page first. As it comes, with secrets.
+    async fn read_frames(&self, tab: u32) -> Result<Vec<FrameSnap>> {
         let snap = |v: Value| {
             serde_json::from_value::<FrameSnap>(v)
                 .map_err(|e| Error::new(Code::Internal, format!("snapshot: {e}")))
         };
         let mut all = self.in_shown_frames(tab, "snap()").await?.into_iter();
-        let main = snap(all.next().unwrap_or_default())?;
-        let mut view = PageView {
-            url: main.url,
-            title: main.title,
-            focused: main.focused,
-            scroll: main.scroll,
-            lines: main.lines,
-            truncated: main.truncated,
-        };
-        for k in all.filter_map(|v| snap(v).ok()) {
-            if k.lines.is_empty() {
-                continue;
-            }
-            view.lines
-                .push(format!("--- iframe {:?} {}", k.title, redact::url(&k.url)));
-            view.lines.extend(k.lines);
-            view.truncated |= k.truncated;
-            if k.focused.is_some() {
-                view.focused = k.focused;
-            }
-        }
-        Ok(view)
+        let mut frames = vec![snap(all.next().unwrap_or_default())?];
+        frames.extend(all.filter_map(|v| snap(v).ok()));
+        Ok(frames)
     }
 
     /// Asks the page and every frame of it that people see, in the order they are read.
-    /// The first answer is that of the page.
+    /// The first answer is that of the page. Their texts are only for `scrub`, as they may be cut.
     pub(crate) async fn in_shown_frames(&self, tab: u32, call: &str) -> Result<Vec<Value>> {
         let (main, children) = self.with_tab(tab, |t| {
             let main = t.main_frame.clone();
@@ -2246,11 +2266,11 @@ impl Session {
             if !matches!(seen, Ok(Some((_, Value::Bool(true))))) {
                 return (id, parent, None);
             }
-            let ask = self.page_call(tab, &id, call);
+            let ask = self.page_call_raw(tab, &id, call);
             let v = tokio::time::timeout(Duration::from_secs(3), ask).await;
             (id, parent, v.ok().and_then(Result::ok))
         }));
-        let (first, kids) = tokio::join!(self.page_call(tab, &main, call), kids);
+        let (first, kids) = tokio::join!(self.page_call_raw(tab, &main, call), kids);
         let mut out = vec![first?];
         // A frame inside a hidden frame is hidden too. Parents sort before children.
         let mut shown = HashSet::from([main]);
@@ -2609,8 +2629,9 @@ impl Session {
     }
 }
 
-/// The readable part of a request body, for the user to judge.
-fn body_fields(body: &str) -> Vec<(String, String)> {
+/// The readable part of a request body, for the user to judge. `hide` takes secrets out.
+fn body_fields(body: &str, hide: impl Fn(String) -> String) -> Vec<(String, String)> {
+    let clip = |t: &str, max| clip(&hide(t.into()), max);
     let show = |v: &Value| {
         clip(
             &v.as_str().map_or_else(|| v.to_string(), str::to_string),
@@ -2633,8 +2654,8 @@ fn body_fields(body: &str) -> Vec<(String, String)> {
             .into_iter()
             .take(40)
             .map(|(k, v)| {
-                let hide = redact::is_secret_name(&k) || redact::looks_like_token(&v);
-                let v = if hide {
+                let secret = redact::is_secret_name(&k) || redact::looks_like_token(&v);
+                let v = if secret {
                     redact::HIDDEN.into()
                 } else {
                     clip(&v, 500)
@@ -2646,7 +2667,7 @@ fn body_fields(body: &str) -> Vec<(String, String)> {
     vec![("body".into(), clip(body, 1000))]
 }
 
-pub(crate) fn push_notice(st: &mut State, text: String, page: Option<String>) {
+pub(crate) fn push_notice(st: &mut State, text: String, page: Option<Said>) {
     if st.notices.len() >= 30 {
         st.notices.pop_front();
     }

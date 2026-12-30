@@ -1092,3 +1092,148 @@ fn errors_about_lists_give_away_no_part_of_a_secret() {
         a.close().await;
     });
 }
+
+/// Texts are cut to size at many places. A few letters of a secret say nothing by themselves,
+/// so they could not be recognized once the rest is gone.
+#[test]
+fn no_text_is_cut_through_a_secret() {
+    use airlock_core::vault::Login;
+    const PASSWORD: &str = "correct horse battery staple";
+    /// So long that a cut to `n` characters leaves ten of the secret.
+    fn cut(n: usize, secret: &str) -> String {
+        format!("{} {secret} and more", "x".repeat(n - 12))
+    }
+    fn page(secret: &str, origin: usize) -> String {
+        let c = |n| cut(n, secret);
+        // In an address there are no spaces, and what looks like a token is hidden anyway.
+        let path = |n: usize| format!("{},{secret}/more", "x".repeat(n - 12)).replace(' ', "%20");
+        format!(
+            r##"<div>
+            <button aria-label="{c100}">b</button>
+            <input aria-label=Field value="{c120}">
+            <input aria-label=Empty placeholder="{c60}">
+            <input aria-label=Wrong aria-invalid=true data-says="{c80}">
+            <div contenteditable aria-label=Written>{c200}</div>
+            <select aria-label=Native><option selected>{c100}<option>{c40}</select>
+            <img alt="{c80}" src=/p><svg width=9 height=9><title>{c80}</title></svg>
+            <form aria-label="{c60}"><input></form><nav aria-label="{c60}">nav</nav>
+            <a href="/{p90}">Path</a><a href="#{p24}">Hash</a>
+            <a href="#long">{words}{start}<wbr>{end} <b>and</b> more <i>words</i></a>
+            <div style="position:relative;width:200px"><button id=under>Under</button>
+            <div role=button aria-label="{c60}" style="position:absolute;inset:0"></div></div>
+            <button onclick="alert(this.dataset.says)" data-says="{c300}">Ask</button>
+            <button onclick="fetch('/api/{p200}')">Load</button>
+            <article><a href="#text" aria-label=Text><p>{c20000}</p></a></article>
+            <p>Whole {secret} there</p>
+            <iframe title="{c60}" src="/frame/{p500}" width=300 height=60></iframe>
+            </div><script>
+            document.title = "{c200}";
+            for (const e of document.querySelectorAll('[aria-invalid]')) e.setCustomValidity(e.dataset.says);
+            </script>"##,
+            c100 = c(100),
+            c120 = c(120),
+            c60 = c(60),
+            c80 = c(80),
+            c200 = c(200),
+            c40 = c(40),
+            c300 = c(300),
+            c20000 = c(20000),
+            p90 = path(89),
+            p24 = path(23),
+            p200 = path(200 - "/api/".len() - origin),
+            p500 = path(500 - "/frame/".len() - origin),
+            words = "word ".repeat(79),
+            start = &secret[..8],
+            end = &secret[8..],
+        )
+    }
+    run(async {
+        let s = site(|r| {
+            let origin = format!("http://{}", r.host).len();
+            match r.path.split('/').nth(1).unwrap() {
+                "login" => html("signed in")
+                    .header("Set-Cookie", &format!("sid={TOKEN}; HttpOnly; Path=/")),
+                "api" => typed("application/json", "{}"),
+                "frame" => html(&format!(
+                    "<script>document.title = '{}'</script>in it",
+                    cut(200, TOKEN)
+                )),
+                "token" => html(&page(TOKEN, origin)),
+                "password" => html(&page(PASSWORD, origin)),
+                _ => html("nothing").status(404),
+            }
+        })
+        .await;
+        sign_in("cuts", &s.url("app", "/login"), &["app.localhost"]).await;
+        let login = Login {
+            url: s.url("app", "/login"),
+            user: "ada".into(),
+            password: PASSWORD.into(),
+            totp: None,
+        };
+        let engine = tools().await.engine().clone();
+        engine.set_login("cuts", Some(login)).await.unwrap();
+
+        let all = json!({ "max_chars": 100_000 });
+        let mut found = Vec::new();
+        let mut whole = true;
+        let mut check = |what: &str, secret: &str, t: &str| {
+            for l in t.lines() {
+                for w in secret.as_bytes().windows(5) {
+                    let part = std::str::from_utf8(w).unwrap();
+                    if let Some(at) = l.find(part) {
+                        let from = l[..at].rfind(' ').unwrap_or(0).saturating_sub(12);
+                        let to = (at + 40).min(l.len());
+                        found.push(format!("{what}: {}", l.get(from..to).unwrap_or(l)));
+                        break;
+                    }
+                }
+            }
+        };
+        for (path, secret) in [("/token", TOKEN), ("/password", PASSWORD)] {
+            let open = json!({ "account": "cuts", "url": s.url("app", path) });
+            let mut a = Agent::open_with(open).await;
+            let first = a.observe(all.clone()).await;
+            check("page", secret, &first);
+            // The secret is there, and what is around it as well.
+            assert!(first.contains("Whole (hidden) there"), "{first}");
+            let field = format!("value=\"{} (hidden)…\"", "x".repeat(108));
+            whole &= first.contains(&field);
+            assert!(first.contains("in it"), "{first}");
+            let refs = ["\"Field\"", "#long", "\"Text\"", "\"Native\""];
+            for what in refs {
+                let r = find_ref(&first, what).unwrap();
+                let t = a.observe(json!({ "ref": r, "max_chars": 100_000 })).await;
+                whole &= t.contains("(hidden)");
+                check(what, secret, &t);
+            }
+            a.observe(all.clone()).await;
+            let under = a.find("\"Under\"");
+            a.try_act(json!([{ "action": "click", "ref": under }]))
+                .await;
+            assert!(a.last.contains("covered by"), "{}", a.last);
+            check("covered", secret, &a.last);
+            a.observe(all.clone()).await;
+            let ask = a.find("\"Ask\"");
+            let t = a.act(json!([{ "action": "click", "ref": ask }])).await;
+            assert!(t.contains("dialog said"), "{t}");
+            check("dialog", secret, &t);
+            a.observe(all.clone()).await;
+            let load = a.find("\"Load\"");
+            a.act(json!([{ "action": "click", "ref": load }])).await;
+            let t = a.observe(json!({ "mode": "network" })).await;
+            assert!(t.contains("/api/"), "{t}");
+            check("network", secret, &t);
+            // Nor may the search tell whether a guess at the beginning is right.
+            for n in [4, 6, 9] {
+                let step = json!([{ "action": "wait", "text": secret[..n], "ms": 200 }]);
+                if !a.try_act(step).await.is_error {
+                    check("search", secret, &secret[..n.max(5)]);
+                }
+            }
+            a.close().await;
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+        assert!(whole, "something is gone that is no secret");
+    });
+}

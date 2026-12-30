@@ -1151,3 +1151,81 @@ fn each_click_of_a_choice_is_agreed_to_by_itself() {
         u.end(a).await;
     });
 }
+
+/// What the user is shown is cut to size too, and the history keeps it.
+#[test]
+fn questions_and_records_are_not_cut_through_a_secret() {
+    const TOKEN: &str = "ghs_16C7e42F292c6912E7710c838347Ae178B4a";
+    /// So long that a cut to `n` characters leaves ten of the token.
+    fn cut(n: usize) -> String {
+        format!("{} {TOKEN} and more", "x".repeat(n - 12))
+    }
+    run(async {
+        let s = site(|r| match r.path.split(['?', '/']).nth(1).unwrap() {
+            "login" => html("signed in").header("Set-Cookie", &format!("sid={TOKEN}; HttpOnly; Path=/")),
+            "api" => typed("text/plain", "ok"),
+            _ => {
+                let origin = format!("POST http://{}", r.host).len();
+                html(&format!(
+                    r#"<table><tr><td>{row}<td><button aria-label="Delete {name}" onclick="fetch('/api/items/delete/{path}', {{ method: 'DELETE' }})">b</button></table>
+                    <form><input aria-label="{label}" value="{value}"><input type=hidden name=h value="{hidden}"><button type=button aria-label="Delete the draft">c</button></form>
+                    <button onclick="fetch('/api/checkout', {{ method: 'POST', body: JSON.stringify({{ note: '{value}' }}) }})">Json</button>
+                    <button onclick="fetch('/api/checkout', {{ method: 'POST', body: new URLSearchParams({{ note: '{value}' }}) }})">Fields</button>
+                    <button onclick="fetch('/api/checkout', {{ method: 'POST', body: '{text}' }})">Text</button>
+                    <button onclick="confirm('Delete {message}')">Dialog</button>"#,
+                    row = cut(500),
+                    name = cut(200 - "Delete ".len()),
+                    path = format!("{},{TOKEN}", "x".repeat(188 - "/api/items/delete/".len() - origin)),
+                    label = cut(80),
+                    value = cut(500),
+                    hidden = cut(61),
+                    text = cut(1000),
+                    message = cut(500 - "Delete ".len()),
+                ))
+            }
+        })
+        .await;
+        let open = account("cut", &s, Guard::Sensitive).await;
+        let u = User::new();
+        let mut a = Agent::open_in(u.tools.clone(), open).await;
+        let engine = u.tools.engine().clone();
+        let mut asked = Vec::new();
+        for what in [
+            "\"Delete xx",
+            "\"Delete the draft\"",
+            "\"Json\"",
+            "\"Fields\"",
+            "\"Text\"",
+            "\"Dialog\"",
+        ] {
+            let mut steps = click(&mut a, what).await;
+            steps[0]["dialog"] = "accept".into();
+            let p = u.during(&mut a, steps, Answer::AllowOnce).await;
+            asked.push((what, serde_json::to_string(&p).unwrap()));
+        }
+        // The agent's own words are cut as well.
+        a.try_act(json!([{ "action": "ask_user", "text": cut(2000) }, { "action": "wait", "text": cut(2000), "ms": 1 }]))
+            .await;
+        let id = a.session.clone();
+        a.close().await;
+        let past = engine.history().await.unwrap().sessions;
+        let past = past.iter().find(|p| p.about.session == id).unwrap();
+        for e in engine.past_session(&past.name).await.unwrap().entries {
+            asked.push(("history", serde_json::to_string(&e.unwrap()).unwrap()));
+        }
+        let mut found = Vec::new();
+        for (what, t) in &asked {
+            for (at, _) in t.match_indices(&TOKEN[..5]) {
+                // Shown whole to the user, who has to see what they agree to.
+                let whole = *what != "history" && t[at..].starts_with(TOKEN);
+                if !whole {
+                    found.push(format!("{what}: {:.90}", &t[at.saturating_sub(40)..]));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+        let all: String = asked.into_iter().map(|(_, t)| t).collect();
+        assert!(all.matches("xx (hidden)…").count() >= 10, "{all}");
+        u.tools.engine().shutdown().await;
+    });
+}

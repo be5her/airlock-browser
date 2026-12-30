@@ -120,7 +120,10 @@ start; locking closes the open accounts and forgets the key.
 - **Scrubbed output.** The account's credentials, including a stored password and what the
   site issued a moment ago, are matched against everything returned to the agent and masked in screenshots, so
   a page that prints its own session token does not leak it. This happens before a page is
-  searched or cut to size, so an agent cannot find a token out piece by piece. A page that deliberately
+  searched or cut to size, so an agent cannot find a token out piece by piece. Names, values and
+  addresses are cut in the page, which does not know what is secret: there, what follows a cut goes
+  along as far as it takes to recognize a credential, and is removed once the credentials are
+  hidden. What the user is shown and what the history keeps is cut the same way. A page that deliberately
   re-encodes a token gets past this, but it could as well send it to its own server.
 - **A lost cookie jar is not saved.** When Chrome's network process dies, a new one starts
   empty. A marker cookie tells that apart from a sign-out, and the stored login is put

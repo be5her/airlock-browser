@@ -240,8 +240,9 @@ impl Log {
         }
     }
 
-    /// A step in words.
-    fn describe(&self, s: &Step) -> String {
+    /// A step in words. `hide` takes secrets out, which has to happen before anything is cut.
+    fn describe(&self, s: &Step, hide: impl Fn(String) -> String) -> String {
+        let clip = |t: &str, max| clip(&hide(t.into()), max);
         let mut out = s.action.replace('_', " ");
         let known = s
             .target
@@ -259,7 +260,7 @@ impl Log {
             out.push_str(&t);
         };
         if let Some(u) = &s.url {
-            add(redact::url(u));
+            add(clip(&redact::whole_url(u), 500));
         }
         if let Some(t) = &s.text {
             add(match secret || redact::looks_like_token(t.trim()) {
@@ -370,7 +371,8 @@ impl Session {
 
     pub(crate) fn log_steps(&self, steps: &[Step]) {
         if let Some(log) = self.log.get() {
-            let steps = steps.iter().map(|s| log.describe(s)).collect();
+            let steps = steps.iter().map(|s| log.describe(s, |t| self.scrub_all(t)));
+            let steps = steps.collect();
             self.log(Event::Act { steps });
         }
     }
@@ -651,12 +653,13 @@ mod tests {
             log.show(&format!("[cd{i} link \"x\"]"));
         }
         let step = |action: &str, r: &str, text: Option<&str>| {
-            log.describe(&Step {
+            let s = Step {
                 action: action.into(),
                 target: Some(r.into()),
                 text: text.map(Into::into),
                 ..Default::default()
-            })
+            };
+            log.describe(&s, |t| t)
         };
         assert_eq!(
             step("type", "ab1", Some("ada")),
@@ -668,12 +671,13 @@ mod tests {
         );
         let token = "sk_live_51Hx8Kq2eZvKYlo2C9fW3";
         let named = |name: &str| {
-            log.describe(&Step {
+            let s = Step {
                 action: "click".into(),
                 name: Some(name.into()),
                 nth: Some(2),
                 ..Default::default()
-            })
+            };
+            log.describe(&s, |t| t)
         };
         assert_eq!(named("Save"), "click \"Save\" (number 2 of that name)");
         assert!(!named(token).contains(token));

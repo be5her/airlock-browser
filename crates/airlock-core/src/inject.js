@@ -67,12 +67,27 @@
 
   // Page text must stay on one line and must not be able to imitate an element
   // token, even when split across text nodes.
-  const clean = (s) => s.replace(/[\p{Cf}\u034f\u115f\u1160\u3164]+/gu, '').replace(/\s+/g, ' ')
+  const clean = (s) => s.replace(/[\p{Cf}\u034f\u115f\u1160\u3164\ufdd0\ufdd1]+/gu, '').replace(/\s+/g, ' ')
     .replace(/\[(?=\s*[a-z]{0,4}\d*\s*$|\s*[a-z]{3,4}\d)/g, '\\[').replace(/<(?=\/?page)/gi, '&lt;');
   // Nor may a whole line imitate our structural markers.
   const MARKERS = { '=': '\uff1d', '-': '\u2013', '#': '\uff03', '(': '\uff08', '<': '\uff1c' };
   const defang = (t) => t.replace(/^(?:==|---|#|\(iframe|<\/?page)/i, (m) => MARKERS[m[0]] + m.slice(1));
-  const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '\u2026' : s);
+  // What is a secret is known only outside of the page, and half a one is not recognized there.
+  // So wherever a text is cut, the next `spare` characters go along between two marks, which no
+  // text of the page has. `Secrets` takes them off again, and with them the first half of a
+  // secret that the cut goes through.
+  let spare = 0;
+  const keep = (n) => {
+    if (n !== spare) { spare = n; shortUrls = new Map(); }
+    return globalThis.__airlock;
+  };
+  // Not between the two halves of one character.
+  const between = (s, i) => ((s.charCodeAt(i) & 0xfc00) === 0xdc00 ? i - 1 : i);
+  const clip = (s, n) => {
+    if (s.length <= n) return s;
+    const at = between(s, n - 1);
+    return s.slice(0, at) + (spare ? `\ufdd0${s.slice(at, between(s, at + spare + 1))}\ufdd1` : '') + '\u2026';
+  };
   const quote = (s, n = 100) => JSON.stringify(clip(clean(s).trim(), n));
 
   const SECRET_AC = /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)(\s|$)/i;
@@ -87,10 +102,13 @@
     return SECRET_NAME.test(`${el.name} ${el.id} ${el.placeholder || ''} ${nameOf(el)}`);
   };
 
+  // How much of a label is looked at, at least. All callers but one shorten it to less.
+  let most = 400;
   const labelText = (el, without) => {
     let out = '';
     const visit = (n) => {
-      if (out.length > 400) return;
+      // Never within a word, which could be half a secret.
+      if (out.length > most + spare && /\s/.test(out.at(-1))) return;
       if (n.nodeType === 3) { out += n.data; return; }
       if (n.nodeType !== 1 || SKIP.has(n.tagName) || without && n.matches(without)) return;
       if (n.tagName === 'SELECT' || n.tagName === 'TEXTAREA') return;
@@ -186,8 +204,10 @@
       const u = new URL(href, document.baseURI);
       if (u.protocol === 'javascript:') return '';
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return u.protocol;
-      const p = u.pathname.replace(/[[\]\s]/g, encodeURIComponent) + (u.search ? '?\u2026' : '') + (u.hash && u.hash.length > 1 ? clip(u.hash.split(/[=&?[\]\s]/)[0], 24) : '');
-      return clip(u.origin === location.origin ? p : u.host + p, 90);
+      const p = (u.origin === location.origin ? '' : u.host) + u.pathname.replace(/[[\]\s]/g, encodeURIComponent) + (u.search ? '?\u2026' : '');
+      const hash = u.hash.length > 1 ? u.hash.split(/[=&?[\]\s]/)[0] : '';
+      // Cut once, at the first of both limits.
+      return p.length + Math.min(hash.length, 24) > 90 ? clip(p + hash, 90) : p + clip(hash, 24);
     } catch { return ''; }
   };
 
@@ -296,7 +316,12 @@
 
     // st: { vis(): text here is visible, ptr: an ancestor already is a pointer target }
     const walk = (node, st) => {
-      if (budget-- <= 0) { truncated = true; return; }
+      if (budget-- <= 0) {
+        // The word it ends in may be half a secret.
+        if (!truncated) buf = buf.replace(/\S+$/, '');
+        truncated = true;
+        return;
+      }
       if (isForm(node)) {
         const cs = getComputedStyle(node);
         const display = cs.display;
@@ -406,7 +431,7 @@
 
   const describe = (el) => {
     const role = roleOf(el) || el.tagName.toLowerCase();
-    return clip(`${role} ${quote(nameOf(el), 60)}`, 90);
+    return `${role.slice(0, 30)} ${quote(nameOf(el), 60)}`;
   };
 
   const deepHit = (x, y) => {
@@ -592,7 +617,7 @@
         const name = clean(nameOf(c)).trim() || attr(c, 'name') || c.id || '';
         // Hidden fields are mostly plumbing, but one can change what happens.
         const text = clean(String(v)).trim();
-        const long = hidden && text.length > 60 ? `${text.slice(0, 60)}\u2026 (${text.length} characters)` : clip(text, 500);
+        const long = hidden && text.length > 60 ? `${clip(text, 61)} (${text.length} characters)` : clip(text, 500);
         fields.push([clip(name, 80) + (hidden ? ' (not shown on the page)' : ''), isSecret(c) ? '(hidden)' : long]);
       }
     }
@@ -697,14 +722,18 @@
   const detail = (n) => {
     const el = resolve(n);
     if (!el) return { err: 'STALE_REF' };
+    const all = 20000;
+    most = all;
+    const name = clip(clean(nameOf(el)).trim(), all);
+    most = 400;
     return {
       role: roleOf(el) || el.tagName.toLowerCase(),
-      name: clean(nameOf(el)).trim(),
+      name,
       href: el.closest('a[href]')?.href || null,
       title: el.title || null,
       value: typeof el.value !== 'string' || !el.value ? null : isSecret(el) ? '(hidden)' : el.value,
       options: el.tagName === 'SELECT' ? [...el.options].map((o) => clean(o.label).trim()) : null,
-      text: clip(clean(el.innerText || '').trim(), 20000),
+      text: clip(clean(el.innerText || '').trim(), all),
     };
   };
 
@@ -1210,17 +1239,17 @@
     return snap().lines.join(' ').toLowerCase().includes(want);
   };
 
-  // The same search, answering with every hit and the unbroken text around it, so
-  // that the caller can tell whether a credential is what matched.
+  // The same search, answering with every hit and enough of the text around it for the
+  // caller to tell whether a credential is what matched.
   const textAround = (t) => {
     const lower = (s) => [...s].map((c) => { const l = c.toLowerCase(); return l.length === c.length ? l : c; }).join('');
     const want = lower(clean(t).trim());
     const hits = [];
-    for (const src of [clean(document.body?.innerText || ''), snap().lines.join(' ')]) {
+    for (const src of [clean(document.body?.innerText || ''), snap().lines.join(' ').replace(/[\ufdd0\ufdd1]/g, '')]) {
       const low = lower(src);
       for (let i = low.indexOf(want); i >= 0 && hits.length < 100; i = low.indexOf(want, i + 1)) {
-        let a = i;
-        let b = i + want.length;
+        let a = Math.max(0, i - spare);
+        let b = Math.min(src.length, i + want.length + spare);
         while (a > 0 && i - a < 20000 && src[a - 1] !== ' ') a--;
         while (b < src.length && b - i < 20000 && src[b] !== ' ') b++;
         hits.push(src.slice(a, b));
@@ -1320,7 +1349,7 @@
   const elementOf = (n) => resolve(n);
 
   globalThis.__airlock = {
-    doc: tagOfDoc, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
+    doc: tagOfDoc, keep, snap, point, focusField, focusOnly, setValue, checkTyped, selectOption, checkedState,
     named, namedAny, picker, readOptions, rollOptions, optionsCalled, optionAt, tookOption, missing, readWhole,
     scrollBy, reveal, hasText, textAround, quietFor, rest, factsOf, summary, showImages, loginForm, fillLogin, pressLogin, activeFacts, elementOf, seen, hop, detail, mask, unmask,
   };

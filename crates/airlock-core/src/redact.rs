@@ -96,6 +96,11 @@ pub(crate) fn looks_like_token(v: &str) -> bool {
 /// Hides credentials in a query string or fragment, keeping ordinary parameters:
 /// agents need to see `?q=shoes&page=2`.
 pub(crate) fn url(raw: &str) -> String {
+    crate::snapshot::clip(&whole_url(raw), 500)
+}
+
+/// The same without shortening it, for where secrets have to be found in it first.
+pub(crate) fn whole_url(raw: &str) -> String {
     let (rest, fragment) = match raw.split_once('#') {
         Some((r, f)) => (r, Some(f)),
         None => (raw, None),
@@ -123,7 +128,7 @@ pub(crate) fn url(raw: &str) -> String {
     }
     // One line, no spaces: the result is printed among our own markup.
     out.retain(|c| !c.is_whitespace() && !c.is_control());
-    crate::snapshot::clip(&out, 500)
+    out
 }
 
 fn params(q: &str) -> String {

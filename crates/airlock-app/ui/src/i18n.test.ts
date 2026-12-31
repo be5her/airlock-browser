@@ -52,6 +52,8 @@ test("steps read like words in Arabic too", () => {
   expect(reads('press Control+a [a1 textbox "N"]')).toBe('الضغط على Control+a في الحقل "N"');
   expect(reads("press Enter [a1 textbox]")).toBe("الضغط على Enter في الحقل");
   expect(reads("press Enter")).toBe("الضغط على Enter");
+  expect(reads('scroll down [a1 list "L"]')).toBe('التمرير إلى الأسفل في القائمة "L"');
+  expect(reads("scroll down")).toBe("التمرير إلى الأسفل");
   expect(reads("type (hidden) into [a1 textbox]")).toBe("كتابة (مخفي) في الحقل");
   expect(said("you took over")).toContain("خطوة غير معروفة");
   expect(bare(looked('network (in tab t2) path "a.b"'))).toBe('قراءة البيانات التي حمّلتها الصفحة في علامة التبويب 2 في المسار "a.b"');

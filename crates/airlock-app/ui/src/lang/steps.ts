@@ -91,6 +91,8 @@ export function arabicStep(step: string): string | null {
   rest = rest.replace(/^check\b(.*) off$/s, "uncheck$1");
   // A key is pressed in something.
   rest = rest.replace(/^(press \S+) (?=\w+(?: "|$))/, "$1 into ");
+  // A page is scrolled one way, or something in it.
+  rest = rest.replace(/^(scroll (?:up|down|left|right|top|bottom)) (?=\w)/, "$1 into ");
   const verb = VERBS.find(([r]) => r.test(rest));
   if (!verb) return null;
   return [verb[1], object(rest.replace(verb[0], "")), ...ends].filter(Boolean).join(" ");

@@ -60,6 +60,13 @@ pub fn allowed(g: Guard) -> &'static str {
     }
 }
 
+/// For the first note, when the app is not in English.
+pub fn language(name: &str) -> String {
+    format!(
+        "The user has Airlock in {name}. Write in {name}, also the task's name and the report, unless they write to you in another language."
+    )
+}
+
 /// The tools for the page as an agent from outside has them, but for the session, which is
 /// not the model's to choose, and two of its own.
 pub fn tools(toolbox: &Toolbox) -> Vec<Tool> {

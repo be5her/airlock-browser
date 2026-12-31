@@ -323,6 +323,9 @@ impl Runner {
                     names.join(", ")
                 ));
             }
+            if let Some(l) = self.tasks.language() {
+                about.push(prompt::language(l));
+            }
             self.deliver().await;
             task.with(|i| {
                 i.talk.about = note(&about.join(" "));

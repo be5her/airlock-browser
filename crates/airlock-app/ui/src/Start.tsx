@@ -8,9 +8,10 @@ import { Waited } from "./Question";
 import type { Run } from "./runs";
 import { course } from "./lines";
 import { address, again, type Draft, EMPTY, matching, mention, modelOf, orderOf, siteOf, suggest } from "./draft";
-import { count, hostOf, plain, size } from "./text";
+import { hostOf, plain, size } from "./text";
 import { ALL_GUARDS, arrows, Band, Bars, Btn, GUARDS, Item, Link, Outcome, Popup, Tag, useMedia, useTask } from "./ui";
 import { useEntries } from "./useTalk";
+import { allOf, count, listOf, rich, t, type Text } from "./i18n";
 
 /** One of the choices below the text. */
 function Choice({ name, label, value, children, className }: {
@@ -33,7 +34,7 @@ function Choice({ name, label, value, children, className }: {
 }
 
 const signedIn = (a: Account) =>
-  a.saved === null ? <Tag kind="out" icon="key">Not signed in yet</Tag> : <Tag kind="pl" icon="ok">Signed in</Tag>;
+  a.saved === null ? <Tag kind="out" icon="key">{t("Not signed in yet")}</Tag> : <Tag kind="pl" icon="ok">{t("Signed in")}</Tag>;
 
 function Accounts({ accounts, draft, set, hint, close, go }: {
   accounts: Account[];
@@ -55,7 +56,7 @@ function Accounts({ accounts, draft, set, hint, close, go }: {
   return (
     <>
       {accounts.length > 5 && (
-        <span className="in search"><Icon name="find" /><input type="search" aria-label="Name or site" placeholder="Name or site" value={find} onChange={(e) => setFind(e.target.value)} /></span>
+        <span className="in search"><Icon name="find" /><input type="search" aria-label={t("Name or site")} placeholder={t("Name or site")} value={find} onChange={(e) => setFind(e.target.value)} /></span>
       )}
       <div className="scroll">
         {list.map((a) => (
@@ -63,26 +64,26 @@ function Accounts({ accounts, draft, set, hint, close, go }: {
             key={a.alias}
             icon={<Disc of={siteOf(a)} />}
             name={plain(a.alias)}
-            about={hint?.account === a && draft.account !== a.alias ? `Suggested, because you wrote “${hint.word}”` : a.sites.join(", ")}
+            about={hint?.account === a && draft.account !== a.alias ? t("Suggested, because you wrote “{word}”", { word: hint.word }) : listOf(a.sites)}
             end={signedIn(a)}
             on={draft.account === a.alias && !draft.copy}
             onClick={() => choose(a.alias)}
           />
         ))}
-        {list.length === 0 && accounts.length > 0 && <p className="empty">No account fits.</p>}
+        {list.length === 0 && accounts.length > 0 && <p className="empty">{t("No account fits.")}</p>}
       </div>
       {accounts.length > 0 && <div className="hr" />}
-      <Item icon={<Icon name="globe" />} name="No account" about="Browse like a stranger, signed in nowhere" on={draft.account === null} onClick={() => choose(null)} />
+      <Item icon={<Icon name="globe" />} name={t("No account")} about={t("Browse like a stranger, signed in nowhere")} on={draft.account === null} onClick={() => choose(null)} />
       {now && now.saved !== null && (
         <Item
           icon={<Icon name="eye" />}
-          name={`Read-only copy of ${plain(now.alias)}`}
-          about="Signed in, but can change nothing. Several at once are possible."
+          name={t("Read-only copy of {name}", { name: plain(now.alias) })}
+          about={t("Signed in, but can change nothing. Several at once are possible.")}
           on={draft.account === now.alias && draft.copy}
           onClick={() => choose(now.alias, true)}
         />
       )}
-      <Item icon={<Icon name="plus" />} name="Add an account" onClick={go.addAccount} />
+      <Item icon={<Icon name="plus" />} name={t("Add an account")} onClick={go.addAccount} />
     </>
   );
 }
@@ -101,13 +102,13 @@ function StartPage({ draft, set, close }: { draft: Draft; set: (d: Partial<Draft
       }}
     >
       <label className={ok ? "fld" : "fld bad"}>
-        <span>Address to begin at</span>
+        <span>{t("Address to begin at")}</span>
         <span className="in mono"><input value={url} dir="ltr" spellCheck={false} placeholder="example.com/orders" onChange={(e) => setUrl(e.target.value)} /></span>
-        <small>{ok ? "Without one, the agent finds the way itself." : "This is not a web address."}</small>
+        <small>{ok ? t("Without one, the agent finds the way itself.") : t("This is not a web address.")}</small>
       </label>
       <div className="row">
-        <Btn kind={ok ? "pri sm" : "off sm"} type="submit" disabled={!ok}>Use it</Btn>
-        {draft.url && <Btn kind="sm" onClick={() => { set({ url: "" }); close(); }}>Let the agent decide</Btn>}
+        <Btn kind={ok ? "pri sm" : "off sm"} type="submit" disabled={!ok}>{t("Use it")}</Btn>
+        {draft.url && <Btn kind="sm" onClick={() => { set({ url: "" }); close(); }}>{t("Let the agent decide")}</Btn>}
       </div>
     </form>
   );
@@ -174,10 +175,10 @@ function Compose({ o, providers, draft, set, go, started }: {
       <div className="write">
         <textarea
           ref={box}
-          dir="auto"
+          dir={draft.text ? "auto" : undefined}
           rows={2}
-          aria-label="What should be done?"
-          placeholder={o.accounts.length ? "Write what should be done. Type @ to name an account." : "Write what should be done."}
+          aria-label={t("What should be done?")}
+          placeholder={o.accounts.length ? t("Write what should be done. Type @ to name an account.") : t("Write what should be done.")}
           value={draft.text}
           aria-expanded={names.length > 0}
           aria-controls="names"
@@ -204,11 +205,11 @@ function Compose({ o, providers, draft, set, go, started }: {
           }}
         />
         {names.length > 0 && (
-          <div className="menu names" id="names" role="listbox" aria-label="Accounts">
+          <div className="menu names" id="names" role="listbox" aria-label={t("Accounts")}>
             {names.map((a, i) => (
               <button key={a.alias} type="button" role="option" aria-selected={i === at} className={i === at ? "mi on" : "mi"} onPointerDown={(e) => { e.preventDefault(); name(a); }}>
                 <Disc of={siteOf(a)} />
-                <span className="grow"><b>{plain(a.alias)}</b><small>{a.sites.join(", ")}</small></span>
+                <span className="grow"><b>{plain(a.alias)}</b><small>{listOf(a.sites)}</small></span>
               </button>
             ))}
           </div>
@@ -218,30 +219,30 @@ function Compose({ o, providers, draft, set, go, started }: {
             {draft.files.map((f) => (
               <span key={f.path} className="tag" title={f.path}>
                 <Icon name="file" /><bdi>{f.name}</bdi>{f.size > 0 && <small>{size(f.size)}</small>}
-                <button type="button" aria-label={`Leave out ${f.name}`} onClick={() => set({ files: draft.files.filter((x) => x !== f) })}><Icon name="x" /></button>
+                <button type="button" aria-label={t("Leave out {name}", { name: f.name })} onClick={() => set({ files: draft.files.filter((x) => x !== f) })}><Icon name="x" /></button>
               </span>
             ))}
           </div>
         )}
         <div className="choices">
-          <Choice name="Account" label="Account" className="accounts" value={draft.account ? `${plain(draft.account)}${draft.copy ? ", read-only" : ""}` : "No account"}>
+          <Choice name={t("Account")} label={t("Account")} className="accounts" value={draft.account ? listOf([plain(draft.account), draft.copy && t("read-only")]) : t("No account")}>
             {(close) => <Accounts accounts={o.accounts} draft={draft} set={set} hint={hint} close={close} go={go} />}
           </Choice>
-          <Choice name="The agent may" label="What the agent may do" value={<><Bars of={draft.copy ? "read-only" : guard} />{GUARDS[draft.copy ? "read-only" : guard].short}</>}>
+          <Choice name={t("The agent may")} label={t("What the agent may do")} value={<><Bars of={draft.copy ? "read-only" : guard} />{GUARDS[draft.copy ? "read-only" : guard].short}</>}>
             {(close) =>
               ALL_GUARDS.map((g) => (
                 <Item
                   key={g}
                   icon={<Bars of={g} />}
                   name={GUARDS[g].name}
-                  about={guards.includes(g) ? GUARDS[g].about : `${plain(chosen!.alias)} is set to “${GUARDS[chosen!.guard].name}”, and that counts here as well.`}
+                  about={guards.includes(g) ? GUARDS[g].about : t("{name} is set to “{rule}”, and that counts here as well.", { name: plain(chosen!.alias), rule: GUARDS[chosen!.guard].name })}
                   on={(draft.copy ? "read-only" : guard) === g}
                   disabled={!guards.includes(g) || (draft.copy && g !== "read-only")}
                   onClick={() => { set({ guard: g }); close(); }}
                 />
               ))}
           </Choice>
-          <Choice name="AI model" label="AI model" value={model ? plain(model.name) : "None"}>
+          <Choice name={t("AI model")} label={t("AI model")} value={model ? plain(model.name) : t("None")}>
             {(close) => (
               <>
                 <div className="scroll">
@@ -259,49 +260,51 @@ function Compose({ o, providers, draft, set, go, started }: {
                   )}
                 </div>
                 <div className="hr" />
-                <Item icon={<Icon name="set" />} name="AI providers and models" onClick={() => go.settings("ai")} />
+                <Item icon={<Icon name="set" />} name={t("AI providers and models")} onClick={() => go.settings("ai")} />
               </>
             )}
           </Choice>
-          <Choice name="Start page" label="Start page" className="right" value={draft.url ? plain(hostOf(address(draft.url) ?? draft.url)) : "Agent decides"}>
+          <Choice name={t("Start page")} label={t("Start page")} className="right" value={draft.url ? plain(hostOf(address(draft.url) ?? draft.url)) : t("Agent decides")}>
             {(close) => <StartPage draft={draft} set={set} close={close} />}
           </Choice>
           <div className="row do">
-            <Btn icon="clip" label="Attach files" disabled={task.busy} onClick={attach} />
-            <Btn kind={ready ? "pri" : "off"} icon="play" disabled={!ready} onClick={start}>Start</Btn>
+            <Btn icon="clip" label={t("Attach files")} disabled={task.busy} onClick={attach} />
+            <Btn kind={ready ? "pri" : "off"} icon="play" disabled={!ready} onClick={start}>{t("Start")}</Btn>
           </div>
         </div>
       </div>
       <Outcome of={task} />
       {hint && (
-        <Band icon="key" actions={<Btn kind="sm" onClick={() => set({ account: hint.account.alias, copy: false })}>Use it</Btn>}>
-          <b>Use {plain(hint.account.alias)}?</b> You wrote “{hint.word}”. Without an account, the agent is signed in nowhere.
+        <Band icon="key" actions={<Btn kind="sm" onClick={() => set({ account: hint.account.alias, copy: false })}>{t("Use it")}</Btn>}>
+          {rich("<b>Use {name}?</b> You wrote “{word}”. Without an account, the agent is signed in nowhere.", { name: plain(hint.account.alias), word: hint.word })}
         </Band>
       )}
       {draft.text.trim() ? (
         <section className="gets">
-          <h2 className="h3">What this session gets</h2>
+          <h2 className="h3">{t("What this session gets")}</h2>
           <dl className="kv">
-            <dt>Signed in at</dt><dd>{chosen ? `${chosen.sites.join(" and ")}, nowhere else${chosen.saved === null ? ". You have not signed in to it yet" : ""}` : "no site"}</dd>
-            <dt>Asks you</dt><dd>{asksFor(draft, guard, chosen !== undefined)}</dd>
-            {draft.files.length > 0 && <><dt>May upload</dt><dd>{count(draft.files.length, "file")} that you attached, after asking you</dd></>}
-            <dt>Never sees</dt><dd>your passwords, cookies or the API key</dd>
-            {model && <><dt>Sends to</dt><dd><b>{plain(model.provider)}</b>: your text and what the pages show{chosen ? ", also from your account" : ""}</dd></>}
+            <dt>{t("Signed in at")}</dt><dd>{chosen ? (chosen.saved === null ? t("{sites}, nowhere else. You have not signed in to it yet", { sites: allOf(chosen.sites) }) : t("{sites}, nowhere else", { sites: allOf(chosen.sites) })) : t("no site")}</dd>
+            <dt>{t("Asks you")}</dt><dd>{asksFor(draft, guard, chosen !== undefined)}</dd>
+            {draft.files.length > 0 && <><dt>{t("May upload")}</dt><dd>{t("{files} that you attached, after asking you", { files: count(draft.files.length, "file") })}</dd></>}
+            <dt>{t("Never sees")}</dt><dd>{t("your passwords, cookies or the API key")}</dd>
+            {model && <><dt>{t("Sends to")}</dt><dd>{chosen
+              ? rich("<b>{name}</b>: your text and what the pages show, also from your account", { name: plain(model.provider) })
+              : rich("<b>{name}</b>: your text and what the pages show", { name: plain(model.provider) })}</dd></>}
           </dl>
         </section>
       ) : model && (
-        <p className="s m2">Your text and what the pages show go to {plain(model.provider)}, which runs {plain(model.name)}.</p>
+        <p className="s m2">{t("Your text and what the pages show go to {provider}, which runs {model}.", { provider: plain(model.provider), model: plain(model.name) })}</p>
       )}
     </>
   );
 }
 
 function asksFor(d: Draft, guard: Draft["guard"], account: boolean) {
-  if (d.copy || guard === "read-only") return "nothing, since it cannot change anything";
-  if (guard === "every-change") return "before every change";
+  if (d.copy || guard === "read-only") return t("nothing, since it cannot change anything");
+  if (guard === "every-change") return t("before every change");
   return account
-    ? "before it pays, deletes, sends, uploads or changes security settings"
-    : "before it uploads, or pays on a page with card fields. Elsewhere it is a stranger and can go on by itself";
+    ? t("before it pays, deletes, sends, uploads or changes security settings")
+    : t("before it uploads, or pays on a page with card fields. Elsewhere it is a stranger and can go on by itself");
 }
 
 /** A running session, with its course as far as it is known. */
@@ -309,23 +312,23 @@ function Running({ r, open }: { r: Run; open: () => void }) {
   const lines = useEntries(r.session?.id ?? null, 4000);
   const ticks = useMemo(() => course(lines, r.state === "end"), [lines, r.state]);
   const q = r.questions[0];
-  const agent = !r.task && (plain(r.session?.agent ?? "") || "From outside");
-  const about = [agent, r.account ? plain(r.account) + (r.copy ? ", read-only copy" : "") : !agent && "No account"].filter(Boolean).join(", ");
-  const what = q ? `wants ${kindOf(q.kind).noun}` : r.says;
+  const agent = !r.task && (plain(r.session?.agent ?? "") || t("From outside"));
+  const about = [agent, r.account ? plain(r.account) : !agent && t("No account"), r.account !== null && r.copy && t("read-only copy")];
+  const what = q ? t("wants {what}", { what: t(kindOf(q.kind).noun) }) : r.says;
   return (
     <div className="run">
       <Porthole of={r.site} state={r.state} />
       <div className="grow">
         <div className="b el" dir="auto">{r.name}</div>
-        <div className="s m2 el">{about}, {what}</div>
+        <div className="s m2 el">{listOf([...about, what])}</div>
       </div>
       <Course ticks={ticks} mini />
-      <Btn kind="sm" data-row onClick={open}>{q ? "Answer" : r.task && !r.task.live ? "Read" : r.state === "idle" && r.task ? "Reply" : "Watch"}</Btn>
+      <Btn kind="sm" data-row onClick={open}>{q ? t("Answer") : r.task && !r.task.live ? t("Read") : r.state === "idle" && r.task ? t("Reply") : t("Watch")}</Btn>
     </div>
   );
 }
 
-const FIRST: [string, string, string, IconName][] = [
+const FIRST: [Text, Text, Text, IconName][] = [
   ["Compare", "Find three quotes for 40 stackable chairs, delivered to my town, and put them in a table.", "Reads several shops", "find"],
   ["Find out", "Is the city museum open on the next public holiday, and what does a family ticket cost?", "One or two pages", "globe"],
   ["Read for me", "Read the terms of this phone contract and tell me how I get out of it.", "Give it a start page", "text"],
@@ -337,19 +340,20 @@ function NoAI({ o, runs, go }: { o: Overview; runs: Run[]; go: Go }) {
   return (
     <div className="noai">
       <div className="col">
-        <h2 className="h2">No AI is connected yet</h2>
-        <p className="m2">To give tasks here, Airlock needs an AI that does the thinking. You pay the provider directly for what you use.</p>
-        <div className="row"><Btn kind="pri" icon="chip" onClick={() => go.settings("ai")}>Connect an AI</Btn></div>
+        <h2 className="h2">{t("No AI is connected yet")}</h2>
+        <p className="m2">{t("To give tasks here, Airlock needs an AI that does the thinking. You pay the provider directly for what you use.")}</p>
+        <div className="row"><Btn kind="pri" icon="chip" onClick={() => go.settings("ai")}>{t("Connect an AI")}</Btn></div>
       </div>
       <div className="col">
-        <h2 className="h2">You already use an agent?</h2>
+        <h2 className="h2">{t("You already use an agent?")}</h2>
         <p className="m2">
-          Claude Code and other MCP clients work without a key.
-          {names.length > 0 && ` ${names.join(" and ")} ${names.length > 1 ? "are" : "is"} connected${mine.length ? ` and has ${count(mine.length, "session")} open` : ""}.`}
+          {t("Claude Code and other MCP clients work without a key.")}
+          {names.length > 0 && ` ${names.length > 1 ? t("{names} are connected.", { names: allOf(names) }) : t("{names} is connected.", { names: names[0]! })}`}
+          {names.length > 0 && mine.length > 0 && ` ${t("Open now: {sessions}.", { sessions: count(mine.length, "session") })}`}
         </p>
         <div className="row wrap">
-          {mine[0] && <Btn icon="eye" onClick={() => go.run(mine[0]!.key)}>Watch its session</Btn>}
-          <Btn kind={mine[0] ? "qt" : ""} icon="plug" onClick={() => go.settings("outside")}>{names.length ? "Connect another" : "Connect it"}</Btn>
+          {mine[0] && <Btn icon="eye" onClick={() => go.run(mine[0]!.key)}>{t("Watch its session")}</Btn>}
+          <Btn kind={mine[0] ? "qt" : ""} icon="plug" onClick={() => go.settings("outside")}>{names.length ? t("Connect another") : t("Connect it")}</Btn>
         </div>
       </div>
     </div>
@@ -375,13 +379,13 @@ export function Start({ o, runs, providers, heads, draft, setDraft, go }: {
   return (
     <div className={`page start ${fresh ? "fresh" : ""}`}>
       {asks && (
-        <Band kind="ask" icon={kindOf(asks.kind).icon} actions={<Btn kind="sm" onClick={() => go.to("questions")}>Answer</Btn>}>
-          <b>{headOf(asks)}</b> <span className="s">{asks.task ? "The agent" : plain(asks.agent ?? "") || "The agent"} has waited <Waited q={asks} />.</span>
+        <Band kind="ask" icon={kindOf(asks.kind).icon} actions={<Btn kind="sm" onClick={() => go.to("questions")}>{t("Answer")}</Btn>}>
+          <b>{headOf(asks)}</b> <span className="s">{rich("{agent} has waited {time}.", { agent: (!asks.task && plain(asks.agent ?? "")) || t("The agent"), time: <Waited q={asks} /> })}</span>
         </Band>
       )}
       <div>
-        <h1 className="h1">What should be done?</h1>
-        {fresh && <p className="m2 lead">Write it as you would to a colleague. You can watch, step in, and stop at any time.</p>}
+        <h1 className="h1">{t("What should be done?")}</h1>
+        {fresh && <p className="m2 lead">{t("Write it as you would to a colleague. You can watch, step in, and stop at any time.")}</p>}
       </div>
       {none ? <NoAI o={o} runs={runs} go={go} /> : providers && (
         <Compose
@@ -399,45 +403,45 @@ export function Start({ o, runs, providers, heads, draft, setDraft, go }: {
       )}
       {fresh && !draft.text && (
         <section>
-          <h2 className="h3">Good first tasks. None of them needs an account.</h2>
+          <h2 className="h3">{t("Good first tasks. None of them needs an account.")}</h2>
           <div className="three">
             {FIRST.map(([name, text, about, icon]) => (
-              <button key={name} type="button" className="plate pad col idea" onClick={() => set({ text })}>
-                <span className="row b"><Icon name={icon} />{name}</span>
-                <span>{text}</span>
+              <button key={name} type="button" className="plate pad col idea" onClick={() => set({ text: t(text) })}>
+                <span className="row b"><Icon name={icon} />{t(name)}</span>
+                <span>{t(text)}</span>
                 <span className="sp" />
-                <small className="s m2">{about}</small>
+                <small className="s m2">{t(about)}</small>
               </button>
             ))}
           </div>
         </section>
       )}
       {!none && o.accounts.length === 0 && !draft.text && (
-        <Band icon="key" actions={<Btn icon="plus" onClick={go.addAccount}>Add an account</Btn>}>
-          <b>Want it to work where you are signed in?</b> Add an account. The agent uses it by name and never sees the password.
+        <Band icon="key" actions={<Btn icon="plus" onClick={go.addAccount}>{t("Add an account")}</Btn>}>
+          {rich("<b>Want it to work where you are signed in?</b> Add an account. The agent uses it by name and never sees the password.")}
         </Band>
       )}
-      {fresh && !draft.text && <p className="row s m2"><Icon name="ask" />In your accounts you are asked before it pays, deletes or sends anything, and before every upload.</p>}
+      {fresh && !draft.text && <p className="row s m2"><Icon name="ask" />{t("In your accounts you are asked before it pays, deletes or sends anything, and before every upload.")}</p>}
       {(runs.length > 0 || before.length > 0) && (
         <div className={before.length && runs.length ? "halves" : ""}>
           {runs.length > 0 && (
             <section>
-              <h2 className="h3">Running now <small>{runs.length}</small></h2>
+              <h2 className="h3">{t("Running now")} <small>{runs.length}</small></h2>
               <div className="plate rows" onKeyDown={arrows}>{runs.map((r) => <Running key={r.key} r={r} open={() => go.run(r.key)} />)}</div>
             </section>
           )}
           {before.length > 0 && (
             <section>
-              <div className="row"><h2 className="h3 grow">Do it again</h2><Link onClick={() => go.history({ from: "here" })}>All conversations</Link></div>
+              <div className="row"><h2 className="h3 grow">{t("Do it again")}</h2><Link onClick={() => go.history({ from: "here" })}>{t("All conversations")}</Link></div>
               <div className="plate rows" onKeyDown={arrows}>
                 {before.map(({ head, times }) => (
                   <button key={head.id} type="button" data-row className="run again" title={plain(head.order.text)} onClick={() => go.again(head)}>
                     <Icon name="again" />
                     <span className="grow">
                       <b dir="auto">{plain(head.name)}</b>
-                      <small className="s m2">{head.order.account ? plain(head.order.account) : "No account"}{(head.order.copy || head.order.guard === "read-only") && ", only look"}</small>
+                      <small className="s m2">{listOf([head.order.account ? plain(head.order.account) : t("No account"), (head.order.copy || head.order.guard === "read-only") && t("only look")])}</small>
                     </span>
-                    {times > 1 && <small className="s m2 nw">{times} times</small>}
+                    {times > 1 && <small className="s m2 nw">{count(times, "time")}</small>}
                   </button>
                 ))}
               </div>

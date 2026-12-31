@@ -5,6 +5,7 @@ import { keyInput, modifiers, type UserInput, within } from "./input";
 import { Address } from "./Question";
 import { hostOf, plain } from "./text";
 import { Btn, Glass } from "./ui";
+import { t } from "./i18n";
 
 const BUTTONS = ["left", "middle", "right", "back", "forward"];
 
@@ -108,12 +109,12 @@ export function Screen({ id, steering, send, children }: {
   return (
     <div className={steering ? "screen steering" : "screen"}>
       {!seen && children}
-      <img ref={img} alt="The page as the agent sees it" draggable={false} hidden={!seen} />
+      <img ref={img} alt={t("The page as the agent sees it")} draggable={false} hidden={!seen} />
       {steering && (
         <textarea
           ref={keys}
           className="keys"
-          aria-label="Keyboard input for the page. F6 leads to the button that gives it back."
+          aria-label={t("Keyboard input for the page. F6 leads to the button that gives it back.")}
           autoComplete="off"
           spellCheck={false}
           onKeyDown={key(true)}
@@ -147,7 +148,7 @@ function AddressBar({ url, steering, go }: { url: string; steering: boolean; go:
     <form className="ad" onSubmit={submit}>
       <Icon name={safe ? "lock" : "globe"} />
       <input
-        aria-label="Address"
+        aria-label={t("Address")}
         dir="ltr"
         value={draft ?? plain(url)}
         spellCheck={false}
@@ -170,7 +171,7 @@ function PageDialog({ d, host, steering, send, steer }: {
   const [text, setText] = useState(suggestion);
   const answer = (accept: boolean) => send({ type: "dialog", accept, text: kind === "prompt" && accept ? text : null });
   return (
-    <Glass who={`${host} says`}>
+    <Glass who={t("{host} says", { host })}>
       <form
         className="col"
         onSubmit={(e) => {
@@ -180,17 +181,17 @@ function PageDialog({ d, host, steering, send, steer }: {
       >
         <p className="mono said" dir="auto">{plain(message)}</p>
         {kind === "prompt" && (
-          <span className="in"><input aria-label="Answer" value={text} disabled={!steering} onChange={(e) => setText(e.target.value)} /></span>
+          <span className="in"><input aria-label={t("Answer")} value={text} disabled={!steering} onChange={(e) => setText(e.target.value)} /></span>
         )}
         {steering ? (
           <div className="row end">
-            {kind !== "alert" && <Btn onClick={() => answer(false)}>Cancel</Btn>}
-            <Btn kind="you" type="submit">OK</Btn>
+            {kind !== "alert" && <Btn onClick={() => answer(false)}>{t("Cancel")}</Btn>}
+            <Btn kind="you" type="submit">{t("OK")}</Btn>
           </div>
         ) : (
           <div className="row">
-            <span className="s m2 grow">The agent can answer this. To do it yourself, take over.</span>
-            <Btn kind="sm" icon="hand" onClick={steer}>Take over</Btn>
+            <span className="s m2 grow">{t("The agent can answer this. To do it yourself, take over.")}</span>
+            <Btn kind="sm" icon="hand" onClick={steer}>{t("Take over")}</Btn>
           </div>
         )}
       </form>
@@ -218,12 +219,12 @@ export function Gasket({ hold, bar, tabs, url, steering = false, send, sheet, ch
     <div className={`gk ${hold}`}>
       <div className="pl">{bar}</div>
       <div className="gw">
-        <div className="tabs" role="group" aria-label="Tabs">
-          {tabs.map((t) => (
-            <span key={t.id} className={t.active ? "tab on" : "tab"}>
-              <button type="button" disabled={!steering} aria-current={t.active} onClick={() => go({ type: "switch-tab", tab: t.id })}>{t.name}</button>
+        <div className="tabs" role="group" aria-label={t("Tabs")}>
+          {tabs.map((tab) => (
+            <span key={tab.id} className={tab.active ? "tab on" : "tab"}>
+              <button type="button" disabled={!steering} aria-current={tab.active} onClick={() => go({ type: "switch-tab", tab: tab.id })}>{tab.name}</button>
               {steering && tabs.length > 1 && (
-                <button type="button" className="shut" aria-label={`Close ${t.name}`} onClick={() => go({ type: "close-tab", tab: t.id })}><Icon name="x" /></button>
+                <button type="button" className="shut" aria-label={t("Close {name}", { name: tab.name })} onClick={() => go({ type: "close-tab", tab: tab.id })}><Icon name="x" /></button>
               )}
             </span>
           ))}
@@ -231,9 +232,9 @@ export function Gasket({ hold, bar, tabs, url, steering = false, send, sheet, ch
         <div className="ab">
           {steering && (
             <>
-              <button type="button" className="nb" aria-label="Back" onClick={() => go({ type: "back" })}><Icon name="back" /></button>
-              <button type="button" className="nb" aria-label="Forward" onClick={() => go({ type: "forward" })}><Icon name="fwd" /></button>
-              <button type="button" className="nb" aria-label="Reload" onClick={() => go({ type: "reload" })}><Icon name="rel" /></button>
+              <button type="button" className="nb" aria-label={t("Back")} onClick={() => go({ type: "back" })}><Icon name="back" /></button>
+              <button type="button" className="nb" aria-label={t("Forward")} onClick={() => go({ type: "forward" })}><Icon name="fwd" /></button>
+              <button type="button" className="nb" aria-label={t("Reload")} onClick={() => go({ type: "reload" })}><Icon name="rel" /></button>
             </>
           )}
           <AddressBar url={url} steering={steering} go={(u) => go({ type: "navigate", url: u })} />
@@ -248,7 +249,7 @@ export function Gasket({ hold, bar, tabs, url, steering = false, send, sheet, ch
 /** What the page itself wants from whoever steers. */
 export function sheetOf(s: Session | null, send: (i: UserInput) => void, steer: () => void, choose: () => void): ReactNode {
   if (!s) return null;
-  const host = plain(hostOf(s.tabs.find((t) => t.active)?.url ?? "")) || "The page";
+  const host = plain(hostOf(s.tabs.find((t) => t.active)?.url ?? "")) || t("The page");
   if (s.dialog) return <PageDialog key={s.dialog.join()} d={s.dialog} host={host} steering={s.user} send={send} steer={steer} />;
   if (!s.wantsFile || !s.user) return null;
   return (
@@ -256,11 +257,11 @@ export function sheetOf(s: Session | null, send: (i: UserInput) => void, steer: 
       <div className="qh">
         <span className="ic-b"><Icon name="up" /></span>
         <div>
-          <h3 className="h3">This page asks for a file</h3>
-          <p className="m2">{host} gets only what you choose now.</p>
+          <h3 className="h3">{t("This page asks for a file")}</h3>
+          <p className="m2">{t("{host} gets only what you choose now.", { host })}</p>
         </div>
       </div>
-      <div className="row"><Btn kind="you" icon="file" onClick={choose}>Choose a file…</Btn></div>
+      <div className="row"><Btn kind="you" icon="file" onClick={choose}>{t("Choose a file…")}</Btn></div>
     </div>
   );
 }

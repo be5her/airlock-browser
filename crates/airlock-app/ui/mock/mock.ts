@@ -85,7 +85,7 @@ function book(i: number, start: number, account: string | null, open: boolean): 
       }
     } else if (kind === 1) {
       add({ type: "act", steps: ['click [kqz1 button "Save note"]'] });
-      add({ type: "blocked", what: `POST https://${host}/api/notes`, why: "the account is read-only" });
+      add({ type: "blocked", what: `POST https://${host}/api/notes`, why: "this account is read-only" });
       add({ type: "saw", failed: false, text: shows("Order 1039", "Saving failed.") });
     } else if (kind === 2) {
       add({ type: "act", steps: ['click [old3 link "Next"]'] });
@@ -277,7 +277,7 @@ const talks: { [id: string]: Line[] } = {
     { type: "act", steps: ["navigate https://northpost.example/inbox"] },
     { type: "saw", failed: false, text: page(at.mail, "Inbox") },
     { type: "said", text: "Three mails need an answer today:\n\n1. The supplier wants to know whether Friday works.\n2. Reception asks about the wet boxes.\n3. The accountant needs the March receipts." },
-    { type: "closed", why: "the task was done" },
+    { type: "closed", why: "the agent was done" },
     { type: "finished" },
   ]),
   task6: lines([
@@ -358,8 +358,8 @@ const o: Overview = {
   locked: which === "locked", passphrase: which === "locked", accounts, sessions: live,
   signingIn: which === "signing" ? "github-work" : null,
   clients: ["empty", "fresh"].includes(which) ? [] : [{ name: "Claude Code", idle: 4 }],
-  settings: { chrome: null, privateHosts: [], blockTrackers: true, historyDays: 30 },
-  stale: which === "trouble", problems: which === "trouble" ? ["The settings could not be read, so Airlock uses its defaults"] : [], cli: "C:\\Programs\\Airlock\\airlock.exe", cliFound: true,
+  settings: { chrome: null, privateHosts: [], blockTrackers: true, historyDays: 30, language: query.get("lang") === "ar" ? "ar" : null },
+  stale: which === "trouble", problems: which === "trouble" ? ["The settings could not be read, so the defaults apply: expected value at line 1 column 1"] : [], cli: "C:\\Programs\\Airlock\\airlock.exe", cliFound: true,
   update: {
     current: "0.1.0", supported: true, installable: true, note: null, betaSupported: true, beta: false,
     status: which === "many" ? "available" : "latest", version: "0.2.0", percent: null, error: null, checked: Math.floor(now / 1000),
@@ -480,6 +480,8 @@ const commands: { [name: string]: (a: any) => unknown } = {
   note: () => ({ task: "task5", name: "What needs an answer in my mail?", kind: query.get("kind") ?? "finished", text: "Three mails need an answer today: the supplier, reception and the accountant." }),
   save_settings: ({ settings }) => ((o.settings = settings), void (o.stale = true)),
   apply_settings: () => late(void (o.stale = false), 800),
+  language: () => o.settings.language ?? "en",
+  set_language: ({ language }) => ((o.settings = { ...o.settings, language }), language ?? "en"),
   set_beta_builds: ({ on }) => void (o.update = { ...o.update, beta: on }),
   download_update: () => {
     o.update = { ...o.update, status: "downloading", percent: 0 };

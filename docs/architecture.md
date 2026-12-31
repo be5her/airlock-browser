@@ -411,6 +411,24 @@ Allowing a step gives the page back.
 The account stays pinned to its sites, and what the user does themselves is not
 questioned. Closing the window gives the page back.
 
+## Languages
+
+The app is in English and Arabic. In `ui/src` the English text is the key: `t("Open")` looks
+it up in `lang/ar.ts`, and a text without a translation does not compile. `rich` does the same
+for a text with elements in it, and `count` picks the form of a noun that a number asks for,
+since Arabic has more than two. Values are put in with marks that keep their direction apart
+from the text around them, after `plain` has taken out whatever marks they had.
+
+Everything outside of the windows speaks English, because agents hear most of it too: errors,
+reasons and the steps in a record. `appSays` translates those with the patterns in
+`lang/says.ts`, and `lang/steps.ts` does it for steps. A text that no pattern fits is shown as
+it is. A test looks up each pattern in the source, so that a changed message does not lose
+its translation unnoticed. `lang.rs` has what the system shows: the tray, titles and dialogs.
+
+The stylesheet has no left and right, only start and end, except for pages, addresses and
+code. A model hears about the language of the app in its first note, if that is not English,
+and still answers in the one the user writes in.
+
 ## Updates
 
 The app asks GitHub for newer releases and, on Windows, installs one when the user says so. An

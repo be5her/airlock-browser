@@ -50,6 +50,8 @@
     "allow-install-update",
     "allow-open-release",
     "allow-set-beta-builds",
+    "allow-language",
+    "allow-set-language",
     "allow-tasks",
     "allow-task-view",
     "allow-past-tasks",

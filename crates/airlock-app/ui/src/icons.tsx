@@ -50,7 +50,7 @@ const PATHS = {
 export type IconName = keyof typeof PATHS;
 
 export const Icon = ({ name, full }: { name: IconName; full?: boolean }) => (
-  <svg className={full ? "i f" : "i"} viewBox="0 0 20 20" aria-hidden="true"><path d={PATHS[name]} /></svg>
+  <svg className={`i i-${name}${full ? " f" : ""}`} viewBox="0 0 20 20" aria-hidden="true"><path d={PATHS[name]} /></svg>
 );
 
 /** The door, half open. */

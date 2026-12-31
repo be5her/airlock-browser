@@ -52,6 +52,8 @@ fn main() {
         "install_update",
         "open_release",
         "set_beta_builds",
+        "language",
+        "set_language",
         "tasks",
         "task_view",
         "past_tasks",

@@ -2,6 +2,7 @@
 import type { Pending, Session, Status, Trouble } from "./api";
 import type { RunState } from "./icons";
 import { hostOf, plain } from "./text";
+import { count, t, type Text } from "./i18n";
 
 /** A task of the app, or a session of an agent from outside. */
 export interface Run {
@@ -28,7 +29,7 @@ export interface Run {
 /** An agent thinks between two steps, so it does not count as idle at once. */
 const IDLE = 60;
 
-const minutes = (seconds: number) => (seconds < 3600 ? `${Math.floor(seconds / 60)} min` : `${Math.floor(seconds / 3600)} h`);
+const minutes = (seconds: number) => (seconds < 3600 ? t("{m} min", { m: Math.floor(seconds / 60) }) : t("{h} h", { h: Math.floor(seconds / 3600) }));
 
 /** The first words of what an agent from outside wants to do. */
 export function firstWords(goal: string, most: number): string {
@@ -39,28 +40,28 @@ export function firstWords(goal: string, most: number): string {
   return `${end > most / 3 ? cut.slice(0, end) : cut}…`;
 }
 
-function ofTask(t: Status, s: Session | null): [RunState, string] {
-  if (s?.user) return ["you", "you steer"];
-  if (t.paused && t.live) return ["idle", "paused"];
-  switch (t.state.is) {
+function ofTask(task: Status, s: Session | null): [RunState, string] {
+  if (s?.user) return ["you", t("you steer")];
+  if (task.paused && task.live) return ["idle", t("paused")];
+  switch (task.state.is) {
     case "working":
-      if (t.retry) return ["work", "AI does not answer"];
-      return ["work", t.phase === "opening" ? "starting" : "working"];
+      if (task.retry) return ["work", t("AI does not answer")];
+      return ["work", task.phase === "opening" ? t("starting") : t("working")];
     case "idle":
-      return ["idle", "wrote to you"];
+      return ["idle", t("wrote to you")];
     case "stopped":
-      return ["err", t.state.halt.why === "provider" ? "AI stopped" : "stopped"];
+      return ["err", task.state.halt.why === "provider" ? t("AI stopped") : t("stopped")];
     case "finished":
-      return ["end", "finished"];
+      return ["end", t("finished")];
     case "ended":
-      return ["end", "ended"];
+      return ["end", t("ended")];
   }
 }
 
 function ofSession(s: Session): [RunState, string] {
-  if (s.user) return ["you", "you steer"];
-  if (s.paused) return ["idle", "paused"];
-  return s.busy || s.idleSeconds < IDLE ? ["work", "working"] : ["idle", `idle ${minutes(s.idleSeconds)}`];
+  if (s.user) return ["you", t("you steer")];
+  if (s.paused) return ["idle", t("paused")];
+  return s.busy || s.idleSeconds < IDLE ? ["work", t("working")] : ["idle", t("idle {time}", { time: minutes(s.idleSeconds) })];
 }
 
 const pageOf = (s: Session | null) => hostOf(s?.tabs.find((t) => t.active)?.url ?? "");
@@ -71,21 +72,21 @@ export function runs(sessions: Session[], tasks: Status[], pending: Pending[], h
   // The account tells more than a page the agent happens to be on.
   const site = (account: string | null, s: Session | null, url: string | null) =>
     (account && hostOf(home(account) ?? "")) || pageOf(s) || hostOf(url ?? "");
-  const all: Run[] = tasks.map((t) => {
-    const session = sessions.find((s) => s.id === t.session) ?? null;
-    const questions = asks(t.session);
-    const [state, says] = questions.length && !session?.user ? (["ask", "asks you"] as const) : ofTask(t, session);
-    const { account, copy, url } = t.order;
+  const all: Run[] = tasks.map((task) => {
+    const session = sessions.find((s) => s.id === task.session) ?? null;
+    const questions = asks(task.session);
+    const [state, says] = questions.length && !session?.user ? (["ask", t("asks you")] as const) : ofTask(task, session);
+    const { account, copy, url } = task.order;
     return {
-      key: `t:${t.id}`, task: t, session, name: plain(t.name), short: plain(t.short), account, copy,
-      site: site(account, session, url), page: pageOf(session), state, says, started: t.created * 1000, questions,
+      key: `t:${task.id}`, task, session, name: plain(task.name), short: plain(task.short), account, copy,
+      site: site(account, session, url), page: pageOf(session), state, says, started: task.created * 1000, questions,
     };
   });
   for (const s of sessions) {
     if (s.task !== null) continue;
     const questions = asks(s.id);
-    const [state, says] = questions.length && !s.user ? (["ask", "asks you"] as const) : ofSession(s);
-    const name = firstWords(s.goal, 60) || (s.account ? plain(s.account) : "Session without a goal");
+    const [state, says] = questions.length && !s.user ? (["ask", t("asks you")] as const) : ofSession(s);
+    const name = firstWords(s.goal, 60) || (s.account ? plain(s.account) : t("Session without a goal"));
     all.push({
       key: `s:${s.id}`, task: null, session: s, name, short: firstWords(name, 18), account: s.account, copy: s.copy,
       site: site(s.account, s, null), page: pageOf(s), state, says, started: s.started, questions,
@@ -125,23 +126,28 @@ export function providerWarning(
   if (!bad.length) return null;
   const waits = tasks.filter((t) => t.state.is === "stopped" && t.state.halt.why === "provider").length;
   const [id, trouble] = bad[0]!;
-  const what = bad.length > 1 ? `${bad.length} AI providers fail` : `${names.get(id) ?? "AI provider"}: ${TROUBLES[trouble.kind].short}`;
-  return { stopped: waits, lines: waits ? [what, `${waits} ${waits === 1 ? "task" : "tasks"} stopped`] : [what] };
+  const what = bad.length > 1 ? t("{n} AI providers fail", { n: bad.length }) : t("{name}: {trouble}", { name: names.get(id) ?? t("AI provider"), trouble: troubleOf(trouble.kind) });
+  return { stopped: waits, lines: waits ? [what, count(waits, "task stopped", "tasks stopped")] : [what] };
 }
 
 /** What a provider's trouble means for the user. */
-export const TROUBLES: { [k in Trouble["kind"]]: { short: string; about: string } } = {
-  "key-refused": { short: "key refused", about: "does not accept the key. It was probably deleted there." },
-  "not-allowed": { short: "not allowed", about: "does not allow this key to use the model." },
-  "no-credit": { short: "out of credit", about: "says that your account has no credit left." },
-  limit: { short: "limit reached", about: "says that there were too many requests." },
-  unreachable: { short: "not reachable", about: "cannot be reached. The internet connection or the server may be down." },
-  overloaded: { short: "overloaded", about: "has too much to do at the moment, or has a fault." },
-  "model-gone": { short: "model gone", about: "does not have this model any more." },
-  "too-long": { short: "too long", about: "cannot read a conversation of this length." },
-  declined: { short: "declined", about: "declined to go on with this." },
-  odd: { short: "odd answer", about: "answered in a way that Airlock does not understand." },
+const TROUBLES: { [k in Trouble["kind"]]: { short: Text; about: Text } } = {
+  "key-refused": { short: "key refused", about: "{name} does not accept the key. It was probably deleted there." },
+  "not-allowed": { short: "not allowed", about: "{name} does not allow this key to use the model." },
+  "no-credit": { short: "out of credit", about: "{name} says that your account has no credit left." },
+  limit: { short: "limit reached", about: "{name} says that there were too many requests." },
+  unreachable: { short: "not reachable", about: "{name} cannot be reached. The internet connection or the server may be down." },
+  overloaded: { short: "overloaded", about: "{name} has too much to do at the moment, or has a fault." },
+  "model-gone": { short: "model gone", about: "{name} does not have this model any more." },
+  "too-long": { short: "too long", about: "{name} cannot read a conversation of this length." },
+  declined: { short: "declined", about: "{name} declined to go on with this." },
+  odd: { short: "odd answer", about: "{name} answered in a way that Airlock does not understand." },
 };
+
+/** What is wrong, in few words. */
+export const troubleOf = (k: Trouble["kind"]) => t(TROUBLES[k].short);
+/** The same as a sentence about the provider. */
+export const troubleAt = (k: Trouble["kind"], name: string) => t(TROUBLES[k].about, { name });
 
 const COLOURS = [
   "#3B2A4A", "#20303F", "#0C4A52", "#8C1A47", "#1F5A8C", "#6B4A1B", "#A33A12", "#0E5A4A", "#444B55", "#5B3A8C", "#2F5D1E", "#7A2E2E",

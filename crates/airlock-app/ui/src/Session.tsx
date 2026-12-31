@@ -15,6 +15,7 @@ import { hostOf, lasted, plain, timeOf } from "./text";
 import { Shot, ThenPage } from "./Then";
 import { type Asking, Band, Bars, Btn, Dialog, GUARDS, Item, Link, type MenuItem, More, Seg, useAsking, useMedia, useTask } from "./ui";
 import { type Talk, useEntries, useTalk } from "./useTalk";
+import { appSays, count, listOf, rich, t } from "./i18n";
 
 interface Props {
   run: Run;
@@ -26,7 +27,7 @@ interface Props {
 }
 
 /** Money, as far as it is worth telling. */
-export const usd = (n: number) => (n < 0.01 ? "less than $0.01" : `about $${n.toFixed(2)}`);
+export const usd = (n: number) => (n < 0.01 ? t("less than {money}", { money: "$0.01" }) : t("about {money}", { money: `$${n.toFixed(2)}` }));
 
 const SMALL = "(max-width: 859px), (max-height: 599px)";
 
@@ -42,8 +43,8 @@ function LookBack({ record, at, back, ended }: { record: PastSession; at: number
     };
     // Again for a later moment, which may be newer than what was read.
   }, [record.name, at]);
-  if (error || !all) return <p className="empty">{error ?? "Looking it up…"}</p>;
-  return <ThenPage name={record.name} all={all} n={momentAt(all, at)} end={<Btn kind="sm" icon="fwd" onClick={back}>{ended ? "Back" : "Back to live"}</Btn>} />;
+  if (error || !all) return <p className="empty">{error ? appSays(plain(error)) : t("Looking it up…")}</p>;
+  return <ThenPage name={record.name} all={all} n={momentAt(all, at)} end={<Btn kind="sm" icon="fwd" onClick={back}>{ended ? t("Back") : t("Back to live")}</Btn>} />;
 }
 
 /** The last picture that the record has, for a page that is closed. */
@@ -62,8 +63,8 @@ function LastPicture({ record }: { record: PastSession | undefined }) {
       on = false;
     };
   }, [name]);
-  if (!name || !shot) return <p className="empty">The page is closed.</p>;
-  return <Shot name={name} entry={shot.entry} spot={null} alt="The last picture of the page" />;
+  if (!name || !shot) return <p className="empty">{t("The page is closed.")}</p>;
+  return <Shot name={name} entry={shot.entry} spot={null} alt={t("The last picture of the page")} />;
 }
 
 /** The end of a task in numbers. */
@@ -76,17 +77,17 @@ function Plate({ talk, provider, history }: { talk: Talk; provider: string; hist
     <div className="plate sum">
       <div className="row head">
         <Icon name={done ? "ok" : "stop"} />
-        <b className="grow">{done ? "Finished" : `Ended: ${plain((status.state as { why?: string }).why ?? "")}`}</b>
-        <span className="s">{lasted(s.time)}, {s.steps} {s.steps === 1 ? "step" : "steps"}</span>
+        <b className="grow">{done ? t("Finished") : t("Ended: {why}", { why: appSays(plain((status.state as { why?: string }).why ?? "")) })}</b>
+        <span className="s">{listOf([lasted(s.time), count(s.steps, "step")])}</span>
       </div>
       <dl className="kv">
-        {s.allowed.length > 0 && <><dt>You allowed</dt><dd><b>{allowedInWords(s.allowed)}</b></dd></>}
-        {s.refused > 0 && <><dt>You refused</dt><dd><b>{s.refused}</b></dd></>}
-        {s.sites.length > 0 && <><dt>Sites</dt><dd>{s.sites.map(plain).join(", ")}</dd></>}
-        <dt>Account</dt><dd>{account ? `${plain(account)}${copy ? ", read-only copy" : ", login saved"}` : "None"}</dd>
-        <dt>AI cost</dt><dd>{status.cost === null ? "not known" : usd(status.cost)} at {plain(provider)}</dd>
+        {s.allowed.length > 0 && <><dt>{t("You allowed")}</dt><dd><b>{allowedInWords(s.allowed)}</b></dd></>}
+        {s.refused > 0 && <><dt>{t("You refused")}</dt><dd><b>{s.refused}</b></dd></>}
+        {s.sites.length > 0 && <><dt>{t("Sites")}</dt><dd>{listOf(s.sites.map(plain))}</dd></>}
+        <dt>{t("Account")}</dt><dd>{account ? listOf([plain(account), copy ? t("read-only copy") : t("login saved")]) : t("None")}</dd>
+        <dt>{t("AI cost")}</dt><dd>{t("{cost} at {name}", { cost: status.cost === null ? t("not known") : usd(status.cost), name: plain(provider) })}</dd>
       </dl>
-      {history && <div className="row s foot"><Icon name="hist" /><Link onClick={history}>See every step in the history</Link></div>}
+      {history && <div className="row s foot"><Icon name="hist" /><Link onClick={history}>{t("See every step in the history")}</Link></div>}
     </div>
   );
 }
@@ -94,8 +95,8 @@ function Plate({ talk, provider, history }: { talk: Talk; provider: string; hist
 function ModelDialog({ providers, now, choose, close }: { providers: Providers; now: Choice; choose: (c: Choice) => void; close: () => void }) {
   return (
     <Dialog close={close}>
-      <h2 className="h2">Another AI model</h2>
-      <p className="m2">It takes over with the next answer, and gets the whole conversation to read.</p>
+      <h2 className="h2">{t("Another AI model")}</h2>
+      <p className="m2">{t("It takes over with the next answer, and gets the whole conversation to read.")}</p>
       <div className="list">
         {providers.list.flatMap((p) =>
           p.models.map((m) => {
@@ -105,7 +106,7 @@ function ModelDialog({ providers, now, choose, close }: { providers: Providers; 
                 key={`${p.id} ${m.id}`}
                 icon={<Icon name="chip" />}
                 name={plain(m.name)}
-                about={`${plain(p.name)} gets your text and what the pages show`}
+                about={t("{name} gets your text and what the pages show", { name: plain(p.name) })}
                 on={on}
                 end={on && <Icon name="ok" />}
                 onClick={() => {
@@ -117,7 +118,7 @@ function ModelDialog({ providers, now, choose, close }: { providers: Providers; 
           }),
         )}
       </div>
-      <div className="row end"><Btn onClick={close}>Cancel</Btn></div>
+      <div className="row end"><Btn onClick={close}>{t("Cancel")}</Btn></div>
     </Dialog>
   );
 }
@@ -143,14 +144,14 @@ function Foot({ run, q, by, text, setText, status, send, pause, giveBack, openPa
   const written = text.trim() !== "";
   const buttons = q && <Answers q={q} by={by} steering={steering} open={openPage} wide={small} />;
   if (!status) {
-    const name = plain(run.session?.agent ?? "") || "The agent";
+    const name = plain(run.session?.agent ?? "") || t("The agent");
     if (q)
       return (
         <>
           <Arm on={by.armed} />
           <footer className="qf">
             {buttons}
-            <p className="row s m2 top0"><Icon name="plug" /><span>{name} gives the orders here. For another instruction, write to it there.</span></p>
+            <p className="row s m2 top0"><Icon name="plug" /><span>{t("{name} gives the orders here. For another instruction, write to it there.", { name })}</span></p>
           </footer>
         </>
       );
@@ -160,35 +161,35 @@ function Foot({ run, q, by, text, setText, status, send, pause, giveBack, openPa
         <div className="row top0">
           <Icon name="plug" />
           <div className="grow">
-            <b>{name} gives the orders here.</b>
+            <b>{t("{name} gives the orders here.", { name })}</b>
             <p className="s m2">
               {paused
-                ? "Paused by you. It waits with its next step."
-                : "Talk to it in its own window. In Airlock you see what it does, answer its questions and can take over."}
+                ? t("Paused by you. It waits with its next step.")
+                : t("Talk to it in its own window. In Airlock you see what it does, answer its questions and can take over.")}
             </p>
           </div>
-          {!steering && <Btn kind={paused ? "sm you" : "sm"} icon={paused ? "play" : "pause"} onClick={() => pause(!paused)}>{paused ? "Let it go on" : "Pause"}</Btn>}
+          {!steering && <Btn kind={paused ? "sm you" : "sm"} icon={paused ? "play" : "pause"} onClick={() => pause(!paused)}>{paused ? t("Let it go on") : t("Pause")}</Btn>}
         </div>
       </footer>
     );
   }
   const over = !status.live;
   const stopped = status.state.is === "stopped";
-  const no = q?.kind === "handoff" ? "I won't do this" : "Don't allow";
+  const no = q?.kind === "handoff" ? t("I won't do this") : t("Don't allow");
   const refuses = q && !steering;
   const hint = refuses ? (
-    written ? <><b>Sending means “{no}”.</b> The agent does this instead.</> : <>Sending a message means “{no}” for this step.</>
-  ) : steering ? "The agent reads this note when you give the page back."
-    : over ? "Opens the browser again where you left it."
-    : stopped ? "Sending this also tries again."
-    : status.paused ? "Paused. It answers, but does nothing on the page."
-    : status.state.is === "idle" ? "The page stays open meanwhile."
-    : "It reads this after the current step.";
-  const asks = refuses ? "Or tell the agent what to do instead"
-    : steering ? "A note for the agent"
-    : over ? `Ask for something else${run.account ? ", with the same account" : ""}`
-    : status.state.is === "idle" ? "Answer the agent"
-    : "Write to the agent";
+    written ? rich("<b>Sending means “{no}”.</b> The agent does this instead.", { no }) : t("Sending a message means “{no}” for this step.", { no })
+  ) : steering ? t("The agent reads this note when you give the page back.")
+    : over ? t("Opens the browser again where you left it.")
+    : stopped ? t("Sending this also tries again.")
+    : status.paused ? t("Paused. It answers, but does nothing on the page.")
+    : status.state.is === "idle" ? t("The page stays open meanwhile.")
+    : t("It reads this after the current step.");
+  const asks = refuses ? t("Or tell the agent what to do instead")
+    : steering ? t("A note for the agent")
+    : over ? (run.account ? t("Ask for something else, with the same account") : t("Ask for something else"))
+    : status.state.is === "idle" ? t("Answer the agent")
+    : t("Write to the agent");
   const ready = written && !busy && (!refuses || by.ready);
   const sender = (
     <Btn
@@ -198,7 +199,7 @@ function Foot({ run, q, by, text, setText, status, send, pause, giveBack, openPa
       disabled={!ready}
       onClick={send}
     >
-      {over ? "Continue" : steering ? "Send note" : "Send"}
+      {over ? t("Continue") : steering ? t("Send note") : t("Send")}
     </Btn>
   );
   return (
@@ -208,9 +209,9 @@ function Foot({ run, q, by, text, setText, status, send, pause, giveBack, openPa
         <div key="line" className="ln">
           <textarea
             className="box"
-            dir="auto"
+            dir={text ? "auto" : undefined}
             rows={q ? 1 : 2}
-            aria-label="Message to the agent"
+            aria-label={t("Message to the agent")}
             placeholder={asks}
             value={text}
             onChange={(e) => setText(e.target.value)}
@@ -232,12 +233,12 @@ function Foot({ run, q, by, text, setText, status, send, pause, giveBack, openPa
           <div key="row" className="row">
             <span className="hint grow">{hint}</span>
             {steering ? (
-              <Btn kind="you sm" icon="agent" disabled={busy} onClick={giveBack}>{written ? "Give back with note" : "Give back"}</Btn>
+              <Btn kind="you sm" icon="agent" disabled={busy} onClick={giveBack}>{written ? t("Give back with note") : t("Give back")}</Btn>
             ) : (
               <>
                 {status.live && !stopped && status.state.is === "working" && (
                   <Btn kind={status.paused ? "sm you" : "sm"} icon={status.paused ? "play" : "pause"} onClick={() => pause(!status.paused)}>
-                    {status.paused ? "Let it go on" : "Pause"}
+                    {status.paused ? t("Let it go on") : t("Pause")}
                   </Btn>
                 )}
                 {sender}
@@ -358,44 +359,44 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
       : undefined;
   const live = status ? status.live : session !== null;
   const guard = session?.guard ?? status?.order.guard ?? null;
-  const agent = plain(session?.agent ?? shown?.agent ?? "") || "An agent";
-  const company = provider ? plain(provider.name) : "the AI provider";
+  const agent = plain(session?.agent ?? shown?.agent ?? "") || t("An agent");
+  const company = provider ? plain(provider.name) : t("the AI provider");
 
   const history = record ? () => go.past(record) : undefined;
   const ends: Asking = {
-    title: "End this session?",
+    title: t("End this session?"),
     about: (
       <>
-        <p>The agent stops now and its browser closes. What it has done on the sites stays as it is.</p>
+        <p>{t("The agent stops now and its browser closes. What it has done on the sites stays as it is.")}</p>
         <p className="row s m2 top0">
           <Icon name={run.account ? "key" : "text"} />
           <span>
-            {run.account && !run.copy && <>The login of <b>{plain(run.account)}</b> is saved. </>}
-            {status ? "You can continue the conversation later." : "The agent is told that you ended it."}
+            {run.account && !run.copy && <>{rich("The login of <b>{name}</b> is saved.", { name: plain(run.account) })} </>}
+            {status ? t("You can continue the conversation later.") : t("The agent is told that you ended it.")}
           </span>
         </p>
       </>
     ),
-    yes: "End session",
+    yes: t("End session"),
     icon: "stop",
-    no: "Keep working",
+    no: t("Keep working"),
     onYes: () => void attempt(() => (id ? api.endTask(id) : api.closeSession(session!.id))),
   };
   const more: MenuItem[] = [
-    ...(status && live ? [{ icon: "again" as const, name: "Use this task again", run: () => go.again(status) }] : []),
-    ...(status && providers ? [{ icon: "chip" as const, name: "Choose another AI model…", about: `Now ${plain(status.model)}`, run: () => setModels(true) }] : []),
+    ...(status && live ? [{ icon: "again" as const, name: t("Use this task again"), run: () => go.again(status) }] : []),
+    ...(status && providers ? [{ icon: "chip" as const, name: t("Choose another AI model…"), about: t("Now {model}", { model: plain(status.model) }), run: () => setModels(true) }] : []),
     ...(!status && session && !steering
-      ? [{ icon: session.paused ? ("play" as const) : ("pause" as const), name: session.paused ? "Let it go on" : "Pause the agent", run: () => pause(!session.paused) }]
+      ? [{ icon: session.paused ? ("play" as const) : ("pause" as const), name: session.paused ? t("Let it go on") : t("Pause the agent"), run: () => pause(!session.paused) }]
       : []),
-    ...(history ? [{ icon: "hist" as const, name: "Every step, in the history", run: history }] : []),
-    ...(run.account ? [{ icon: "key" as const, name: `About ${plain(run.account)}`, run: () => go.account(run.account!) }] : []),
+    ...(history ? [{ icon: "hist" as const, name: t("Every step, in the history"), run: history }] : []),
+    ...(run.account ? [{ icon: "key" as const, name: t("About {account}", { account: plain(run.account) }), run: () => go.account(run.account!) }] : []),
     ...(status && !live
       ? [{
-          icon: "del" as const, name: "Delete this conversation…", danger: true,
+          icon: "del" as const, name: t("Delete this conversation…"), danger: true,
           run: () => ask({
-            title: "Delete this conversation?",
-            about: <p>What you and the agent wrote is deleted for good. The records of its sessions stay in the history.</p>,
-            yes: "Delete it", icon: "del", no: "Keep it",
+            title: t("Delete this conversation?"),
+            about: <p>{t("What you and the agent wrote is deleted for good. The records of its sessions stay in the history.")}</p>,
+            yes: t("Delete it"), icon: "del", no: t("Keep it"),
             onYes: () => void attempt(async () => {
               await api.removeTask(id!);
               go.to("start");
@@ -410,11 +411,11 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
       <div className="g">
         <h1 className="h3" dir="auto" title={run.name}>{run.name}</h1>
         <div className="row s m2 meta">
-          {status ? null : <span className="mi0"><Icon name="plug" /><span><b>{agent}</b>, from outside</span></span>}
+          {status ? null : <span className="mi0"><Icon name="plug" /><span>{rich("<b>{agent}</b>, from outside", { agent })}</span></span>}
           {run.account && (
-            <span className="mi0"><Icon name="key" /><Link onClick={() => go.account(run.account!)}>{plain(run.account)}</Link>{run.copy && <span className="nw">(read-only copy)</span>}</span>
+            <span className="mi0"><Icon name="key" /><Link onClick={() => go.account(run.account!)}>{plain(run.account)}</Link>{run.copy && <span className="nw">{t("(read-only copy)")}</span>}</span>
           )}
-          {!run.account && <span className="mi0"><Icon name="globe" />No account</span>}
+          {!run.account && <span className="mi0"><Icon name="globe" />{t("No account")}</span>}
           {!small && guard && <span className="mi0"><Bars of={guard} />{GUARDS[guard].name}</span>}
           {!small && status && <span className="mi0"><Icon name="chip" />{plain(status.model)}</span>}
           {!small && status?.cost != null && live && <span className="mi0">{usd(status.cost)}</span>}
@@ -422,14 +423,14 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
       </div>
       <span className="sp" />
       {small && (
-        <Seg label="What to show" value={tab} set={setTab} of={[{ value: "talk", name: status ? "Talk" : "Steps" }, { value: "page", name: "Page" }]} />
+        <Seg label={t("What to show")} value={tab} set={setTab} of={[{ value: "talk", name: status ? t("Talk") : t("Steps") }, { value: "page", name: t("Page") }]} />
       )}
       {live ? (
-        <Btn kind="sm dano" icon="stop" onClick={() => ask(ends)}>End</Btn>
+        <Btn kind="sm dano" icon="stop" onClick={() => ask(ends)}>{t("End")}</Btn>
       ) : status ? (
-        <Btn kind="sm" icon="again" onClick={() => go.again(status)}>Use again</Btn>
+        <Btn kind="sm" icon="again" onClick={() => go.again(status)}>{t("Use again")}</Btn>
       ) : (
-        history && <Btn kind="sm" icon="hist" onClick={history}>Open in history</Btn>
+        history && <Btn kind="sm" icon="hist" onClick={history}>{t("Open in history")}</Btn>
       )}
       {more.length > 0 && <More items={more} />}
     </header>
@@ -437,26 +438,26 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
 
   const until = lines.at(-1)?.at;
   const hold = holdOf(run, status, q !== undefined);
-  const take = session && <Btn kind="sm" icon="hand" disabled={!session.tabs.length} onClick={steer}>Take over</Btn>;
+  const take = session && <Btn kind="sm" icon="hand" disabled={!session.tabs.length} onClick={steer}>{t("Take over")}</Btn>;
   const bar: Record<Hold, ReactNode> = {
-    agent: <><Icon name="agent" /><span>The agent is steering</span><small>live</small><span className="sp" />{take}</>,
-    ask: <><Icon name="ask" /><span>The agent waits for {q?.kind === "handoff" ? "your help" : "your answer"}</span><span className="sp" />{take}</>,
+    agent: <><Icon name="agent" /><span>{t("The agent is steering")}</span><small>{t("live")}</small><span className="sp" />{take}</>,
+    ask: <><Icon name="ask" /><span>{q?.kind === "handoff" ? t("The agent waits for your help") : t("The agent waits for your answer")}</span><span className="sp" />{take}</>,
     you: (
       <>
-        <Icon name="hand" full /><span>You are steering</span><small title="Your keys go to the page. F6 leads out of it.">The agent waits.</small><span className="sp" />
+        <Icon name="hand" full /><span>{t("You are steering")}</span><small title={t("Your keys go to the page. F6 leads out of it.")}>{t("The agent waits.")}</small><span className="sp" />
         <Btn kind="inv" icon="agent" disabled={q?.kind === "handoff" && !by.ready} onClick={giveBack}>
-          {text.trim() ? "Give back with note" : q?.kind === "handoff" ? "Done, give back" : "Give back"}
+          {text.trim() ? t("Give back with note") : q?.kind === "handoff" ? t("Done, give back") : t("Give back")}
         </Btn>
       </>
     ),
-    err: <><Icon name="pause" /><span>Nobody is steering</span><small>{session ? "The page stays open." : "The page is closed."}</small><span className="sp" />{take}</>,
+    err: <><Icon name="pause" /><span>{t("Nobody is steering")}</span><small>{session ? t("The page stays open.") : t("The page is closed.")}</small><span className="sp" />{take}</>,
     off: !session ? (
-      live ? <><Icon name="agent" /><span>The browser opens</span></>
-      : <><Icon name="stop" /><span>Session ended{until !== undefined && ` ${timeOf(until)}`}</span><small>last picture</small></>
+      live ? <><Icon name="agent" /><span>{t("The browser opens")}</span></>
+      : <><Icon name="stop" /><span>{until !== undefined ? t("Session ended {time}", { time: timeOf(until) }) : t("Session ended")}</span><small>{t("last picture")}</small></>
     ) : status?.state.is === "idle" && !status.paused ? (
-      <><Icon name="agent" /><span>The agent wrote to you</span><small>Nobody is steering.</small><span className="sp" />{take}</>
+      <><Icon name="agent" /><span>{t("The agent wrote to you")}</span><small>{t("Nobody is steering.")}</small><span className="sp" />{take}</>
     ) : (
-      <><Icon name="pause" /><span>Paused by you</span><small>Nobody is steering.</small><span className="sp" />{take}</>
+      <><Icon name="pause" /><span>{t("Paused by you")}</span><small>{t("Nobody is steering.")}</small><span className="sp" />{take}</>
     ),
   };
 
@@ -466,7 +467,7 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
     ? (t: { line?: number; is: string }) => (t.line === undefined ? setLook(null) : setLook(lines[t.line]?.at ?? null))
     : undefined;
   const page = (
-    <section className="live" aria-label="The page">
+    <section className="live" aria-label={t("The page")}>
       {look !== null && record ? (
         <LookBack record={record} at={look} ended={!live} back={() => setLook(null)} />
       ) : (
@@ -476,11 +477,11 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
           url={url}
           steering={steering}
           send={input}
-          tabs={(shown?.tabs ?? []).map((t) => ({ id: t.id, name: plain(hostOf(t.url)) || "New tab", active: t.active }))}
+          tabs={(shown?.tabs ?? []).map((tab) => ({ id: tab.id, name: plain(hostOf(tab.url)) || t("New tab"), active: tab.active }))}
           sheet={sheetOf(session, input, steer, () => void attempt(() => api.chooseFiles(session!.id)))}
         >
           <Screen id={session?.id ?? null} steering={steering} send={input}>
-            {live || session ? <p className="empty">Waiting for the page…</p> : <LastPicture record={record} />}
+            {live || session ? <p className="empty">{t("Waiting for the page…")}</p> : <LastPicture record={record} />}
           </Screen>
         </Gasket>
       )}
@@ -488,7 +489,7 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
         <div className="tr0">
           <span className="nw">{lines[0] ? timeOf(lines[0].at) : ""}</span>
           <Course ticks={ticks} pick={pickTick} />
-          <span className="nw">{live ? "live" : until !== undefined && timeOf(until)}</span>
+          <span className="nw">{live ? t("live") : until !== undefined && timeOf(until)}</span>
         </div>
       )}
     </section>
@@ -512,7 +513,7 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
   }, [small, tab]);
 
   const phase = status && working && !talk?.draft && {
-    quiet: null, opening: "Opens the browser", thinking: "Thinks", acting: null, shortening: "Sums up what was before, to keep it short enough",
+    quiet: null, opening: t("Opens the browser"), thinking: t("Thinks"), acting: null, shortening: t("Sums up what was before, to keep it short enough"),
   }[status.phase];
   const foot = (
     <Foot
@@ -521,7 +522,7 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
     />
   );
   const talkPane = (
-    <section className="rec" aria-label={status ? "Conversation" : "Steps"}>
+    <section className="rec" aria-label={status ? t("Conversation") : t("Steps")}>
       <div
         className="sc"
         ref={list}
@@ -531,8 +532,8 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
         }}
       >
-        {!status && <p className="s m2">Steps, as Airlock recorded them</p>}
-        {trouble && <Band kind="no" icon="warn" alert>{trouble}</Band>}
+        {!status && <p className="s m2">{t("Steps, as Airlock recorded them")}</p>}
+        {trouble && <Band kind="no" icon="warn" alert>{appSays(plain(trouble))}</Band>}
         {all.map((item, i) => {
           // The plates below say it better.
           if (i === all.length - 1 && (item.is === "stopped" || item.is === "finished")) return null;
@@ -541,8 +542,8 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
         {talk?.draft && <Agent text={talk.draft} writing />}
         {phase && <p className="phase s m2"><i className="blink" />{phase}</p>}
         {status?.retry && live && (
-          <Band kind="warn" icon="hist" actions={<Btn kind="sm" onClick={() => void attempt(() => api.goOnTask(id!, null))}>Try now</Btn>}>
-            <b>{company} does not answer.</b> Trying again at {timeOf(status.retry.at, true)}.
+          <Band kind="warn" icon="hist" actions={<Btn kind="sm" onClick={() => void attempt(() => api.goOnTask(id!, null))}>{t("Try now")}</Btn>}>
+            {rich("<b>{name} does not answer.</b> Trying again at {time}.", { name: company, time: timeOf(status.retry.at, true) })}
           </Band>
         )}
         {status?.waiting.map((w, i) => <Mine key={i} text={w} waits />)}
@@ -562,16 +563,16 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
         )}
         {!status && !live && (
           <div className="plate pad col">
-            <h3 className="h3">This session has ended</h3>
-            <p className="m2">{history ? "The full record is in the history." : "There is no record of it, since the history is turned off."}</p>
-            {history && <div><Btn kind="pri" icon="hist" onClick={history}>See what happened</Btn></div>}
+            <h3 className="h3">{t("This session has ended")}</h3>
+            <p className="m2">{history ? t("The full record is in the history.") : t("There is no record of it, since the history is turned off.")}</p>
+            {history && <div><Btn kind="pri" icon="hist" onClick={history}>{t("See what happened")}</Btn></div>}
           </div>
         )}
-        {task.error && <Band kind="no" icon="warn" alert>{task.error}</Band>}
+        {task.error && <Band kind="no" icon="warn" alert>{appSays(plain(task.error))}</Band>}
       </div>
       {q && (
         <div className="qs">
-          {run.questions.length > 1 && <p className="s b">1 of {run.questions.length} questions</p>}
+          {run.questions.length > 1 && <p className="s b">{t("1 of {n} questions", { n: run.questions.length })}</p>}
           <QuestionBody key={q.id} q={q} form="side" />
         </div>
       )}
@@ -593,13 +594,13 @@ function View({ run, providers, record, refresh, go, talk, trouble }: Props & {
                   <span className="ic-b ask"><Icon name={kindOf(q.kind).icon} /></span>
                   <div className="grow">
                     <b>{headOf(q)}</b>
-                    <div className="s m2 el">{plain(q.action)} “<bdi>{plain(q.page.label)}</bdi>”. <Link onClick={() => setTab("talk")}>All details</Link></div>
+                    <div className="s m2 el">{appSays(plain(q.action))} “<bdi>{plain(q.page.label)}</bdi>”. <Link onClick={() => setTab("talk")}>{t("All details")}</Link></div>
                   </div>
                 </div>
               </div>
             )}
             {small && (q || steering) && !(steering && !status) && foot}
-            {small && task.error && <Band kind="no" icon="warn" alert>{task.error}</Band>}
+            {small && task.error && <Band kind="no" icon="warn" alert>{appSays(plain(task.error))}</Band>}
           </div>
         )}
       </div>

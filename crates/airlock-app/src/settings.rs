@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use airlock_core::EngineConfig;
 use serde::{Deserialize, Serialize};
 
+use crate::lang::Lang;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -18,6 +20,8 @@ pub struct Settings {
     pub history_days: u32,
     /// Offer beta builds as updates too.
     pub beta_builds: bool,
+    /// Of the app. That of the system when `None`.
+    pub language: Option<Lang>,
 }
 
 impl Default for Settings {
@@ -28,6 +32,7 @@ impl Default for Settings {
             block_trackers: true,
             history_days: EngineConfig::default().history_days,
             beta_builds: false,
+            language: None,
         }
     }
 }
@@ -90,6 +95,7 @@ impl Settings {
     pub fn same_engine(&self, other: &Self) -> bool {
         let other = Self {
             beta_builds: self.beta_builds,
+            language: self.language,
             ..other.clone()
         };
         *self == other
@@ -123,9 +129,11 @@ mod tests {
             chrome: Some("".into()),
             history_days: 7,
             beta_builds: true,
+            language: Some(Lang::Ar),
         };
         assert!(s.same_engine(&Settings {
             beta_builds: false,
+            language: None,
             ..s.clone()
         }));
         assert!(!s.same_engine(&Settings {

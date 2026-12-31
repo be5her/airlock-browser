@@ -71,7 +71,7 @@ pub async fn attach_files(window: WebviewWindow, app: Managed<'_, App>) -> Answe
         .dialog()
         .file()
         .set_parent(&window)
-        .set_title("Files for the agent")
+        .set_title(app.lang().pick("Files for the agent", "ملفات للوكيل"))
         .pick_files(move |files| drop(tx.send(files)));
     let files = rx.await.ok().flatten().unwrap_or_default();
     let paths: Vec<PathBuf> = files

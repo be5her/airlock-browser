@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState } from "react";
+import type { Lang } from "./i18n";
 import type { Entry } from "./moments";
 import type { UserInput } from "./input";
 
@@ -137,13 +138,15 @@ export interface Session {
   wantsFile: boolean;
 }
 
-/** `betaBuilds` has its own command. */
+/** `betaBuilds` and `language` have their own commands. */
 export interface Settings {
   chrome: string | null;
   privateHosts: string[];
   blockTrackers: boolean;
   /** 0 keeps no history. */
   historyDays: number;
+  /** `null` for that of the system. */
+  language: Lang | null;
 }
 
 export interface Update {
@@ -381,6 +384,8 @@ export const api = {
   setPassphrase: (current: string | null, next: string | null) =>
     invoke<void>("set_passphrase", { current, new: next }),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  /** Returns the one that counts now. */
+  setLanguage: (language: Lang | null) => invoke<Lang>("set_language", { language }),
   applySettings: () => invoke<void>("apply_settings"),
   checkUpdates: () => invoke<void>("check_updates"),
   downloadUpdate: () => invoke<void>("download_update"),

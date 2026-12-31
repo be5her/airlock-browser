@@ -4,18 +4,19 @@ import type { Go } from "./go";
 import { Disc, Icon } from "./icons";
 import { type AccountFilters, ALL_ACCOUNTS, type Known, know, lastOwn, needsYou, pick, type StateFilter } from "./known";
 import { address, siteOf } from "./draft";
-import { count, plain, searchWords, shortDay, since, timeOf, words } from "./text";
+import { plain, searchWords, shortDay, since, timeOf, words } from "./text";
 import {
   ALL_GUARDS, arrows, Bars, Btn, Field, GUARDS, Latitude, Link, Marked, Outcome, Pick, Search, Secret, Seg, Tag, type Task,
   useAsking, useMedia,
 } from "./ui";
 import type { Past } from "./usePast";
+import { count, listOf, rich, t, type Text } from "./i18n";
 
 const cancelled = (what: string) => (e: unknown) => {
   if (String(e) === "Cancelled") return what;
   throw e;
 };
-const signIn = (name: string) => api.signIn(name).catch(cancelled("Cancelled. The login is as it was before."));
+const signIn = (name: string) => api.signIn(name).catch(cancelled(t("Cancelled. The login is as it was before.")));
 
 /** What is wrong with a setup key, as far as that can be seen. */
 function wrongKey(key: string): string | null {
@@ -23,8 +24,8 @@ function wrongKey(key: string): string | null {
   if (!key.trim() || key.trim().startsWith("otpauth:")) return null;
   const bad = /[^a-z2-7\s=-]/i.exec(key)?.[0];
   if (!bad) return null;
-  const meant = { "0": "Did you mean the letter O?", "1": "Did you mean the letter I?", "8": "Did you mean the letter B?" }[bad];
-  return `A setup key has no “${bad}”. ${meant ?? ""}`.trim();
+  const meant = { "0": t("Did you mean the letter O?"), "1": t("Did you mean the letter I?"), "8": t("Did you mean the letter B?") }[bad];
+  return `${t("A setup key has no “{sign}”.", { sign: bad })} ${meant ?? ""}`.trim();
 }
 
 function StoredLogin({ a, task, close }: { a: Account; task: Task; close: () => void }) {
@@ -40,27 +41,26 @@ function StoredLogin({ a, task, close }: { a: Account; task: Task; close: () => 
   };
   return (
     <form className="col gap14" onSubmit={save}>
-      <h3 className="h3">Store the login</h3>
+      <h3 className="h3">{t("Store the login")}</h3>
       <p className="m2">
-        When the site signs the account out, Airlock opens this page and enters the login there, and on no other site.
-        Agents cannot read any of it.
+        {t("When the site signs the account out, Airlock opens this page and enters the login there, and on no other site. Agents cannot read any of it.")}
       </p>
-      <Field name="Sign-in page">
+      <Field name={t("Sign-in page")}>
         <span className="in mono"><input required type="url" dir="ltr" spellCheck={false} value={url} onChange={(e) => setUrl(e.target.value)} /></span>
       </Field>
-      <Field name="Name or email">
+      <Field name={t("Name or email")}>
         <span className="in"><input required autoFocus autoComplete="off" spellCheck={false} value={user} onChange={(e) => setUser(e.target.value)} /></span>
       </Field>
-      <Field name="Password"><Secret required value={password} set={setPassword} /></Field>
+      <Field name={t("Password")}><Secret required value={password} set={setPassword} /></Field>
       <Field
-        name="Setup key of the authenticator app" optional error={wrong}
-        about="The long key a site shows beside the QR code. Without it, you are asked for each code."
+        name={t("Setup key of the authenticator app")} optional error={wrong}
+        about={t("The long key a site shows beside the QR code. Without it, you are asked for each code.")}
       >
         <Secret value={totp} set={setTotp} />
       </Field>
       <div className="row">
-        <Btn kind="pri" icon="lock" type="submit" disabled={task.busy}>Store it</Btn>
-        <Btn kind="qt" onClick={close}>Cancel</Btn>
+        <Btn kind="pri" icon="lock" type="submit" disabled={task.busy}>{t("Store it")}</Btn>
+        <Btn kind="qt" onClick={close}>{t("Cancel")}</Btn>
       </div>
     </form>
   );
@@ -68,14 +68,14 @@ function StoredLogin({ a, task, close }: { a: Account; task: Task; close: () => 
 
 const State = ({ k }: { k: Known }) =>
   ({
-    "in-use": <Tag kind="ok" icon="agent">In use now</Tag>,
-    expired: <Tag kind="warn" icon="warn">Login seems expired</Tag>,
-    "signed-out": <Tag kind="out" icon="key">Not signed in yet</Tag>,
-    ready: <Tag kind="pl" icon="ok">Signed in</Tag>,
+    "in-use": <Tag kind="ok" icon="agent">{t("In use now")}</Tag>,
+    expired: <Tag kind="warn" icon="warn">{t("Login seems expired")}</Tag>,
+    "signed-out": <Tag kind="out" icon="key">{t("Not signed in yet")}</Tag>,
+    ready: <Tag kind="pl" icon="ok">{t("Signed in")}</Tag>,
   })[k.state];
 
 /** Names of hosts, to which more can be added. */
-export function SiteTags({ sites, set, busy, add: what = "Add a site" }: {
+export function SiteTags({ sites, set, busy, add: what = t("Add a site") }: {
   sites: string[];
   set: (sites: string[]) => void;
   busy?: boolean;
@@ -92,7 +92,7 @@ export function SiteTags({ sites, set, busy, add: what = "Add a site" }: {
       {sites.map((s) => (
         <span key={s} className="tag mono">
           <Icon name="globe" /><bdi>{plain(s)}</bdi>
-          <button type="button" aria-label={`Leave out ${plain(s)}`} disabled={busy} onClick={() => set(sites.filter((x) => x !== s))}><Icon name="x" /></button>
+          <button type="button" aria-label={t("Leave out {s}", { s: plain(s) })} disabled={busy} onClick={() => set(sites.filter((x) => x !== s))}><Icon name="x" /></button>
         </span>
       ))}
       <input
@@ -117,22 +117,22 @@ function Sites({ a, task }: { a: Account; task: Task }) {
   if (!sites)
     return (
       <section>
-        <div className="row"><h3 className="h3 grow">Works on</h3><Link onClick={() => setSites(a.sites)}>Change</Link></div>
-        <p className="mono">{a.sites.map(plain).join(", ")} <span className="m">and everything under {a.sites.length > 1 ? "them" : "it"}</span></p>
+        <div className="row"><h3 className="h3 grow">{t("Works on")}</h3><Link onClick={() => setSites(a.sites)}>{t("Change")}</Link></div>
+        <p className="mono">{listOf(a.sites.map(plain))} <span className="m">{a.sites.length > 1 ? t("and everything under them") : t("and everything under it")}</span></p>
       </section>
     );
   return (
     <section className="col">
-      <h3 className="h3">Works on</h3>
+      <h3 className="h3">{t("Works on")}</h3>
       <SiteTags sites={sites} set={setSites} busy={task.busy} />
       <div className="row">
         <Btn
           kind={sites.length ? "pri sm" : "off sm"} disabled={task.busy || !sites.length}
           onClick={() => void task.run(() => api.setSites(a.alias, sites)).then((ok) => ok && setSites(null))}
         >
-          Save the sites
+          {t("Save the sites")}
         </Btn>
-        <Btn kind="qt sm" onClick={() => setSites(null)}>Cancel</Btn>
+        <Btn kind="qt sm" onClick={() => setSites(null)}>{t("Cancel")}</Btn>
       </div>
     </section>
   );
@@ -145,102 +145,102 @@ function Details({ k, task, blocked, go, close }: { k: Known; task: Task; blocke
   // An open session holds the account.
   const off = blocked || session !== null;
   const undo = () => ask({
-    title: "Go back to the earlier login?",
-    about: <p>It is the one from before the last session or sign-in changed it. You can return the same way.</p>,
-    yes: "Go back", no: "Stay", mild: true, icon: "again",
+    title: t("Go back to the earlier login?"),
+    about: <p>{t("It is the one from before the last session or sign-in changed it. You can return the same way.")}</p>,
+    yes: t("Go back"), no: t("Stay"), mild: true, icon: "again",
     onYes: () => void task.run(async () =>
       (await api.undo(a.alias))
-        ? `Went back to the earlier login of “${a.alias}”. Do it again to return.`
-        : `There is no earlier login of “${a.alias}”.`),
+        ? t("Went back to the earlier login of “{name}”. Do it again to return.", { name: a.alias })
+        : t("There is no earlier login of “{name}”.", { name: a.alias })),
   });
   const forget = () => ask({
-    title: "Forget the stored login?",
-    about: <p>The stored name and password are deleted. You sign in yourself when the login expires. The present login stays.</p>,
-    yes: "Forget it", no: "Keep it", icon: "del",
+    title: t("Forget the stored login?"),
+    about: <p>{t("The stored name and password are deleted. You sign in yourself when the login expires. The present login stays.")}</p>,
+    yes: t("Forget it"), no: t("Keep it"), icon: "del",
     onYes: () => void task.run(() => api.forgetLogin(a.alias)),
   });
   const remove = () => ask({
-    title: `Remove ${plain(a.alias)}?`,
+    title: t("Remove {name}?", { name: plain(a.alias) }),
     about: (
       <>
-        <p>Airlock deletes the login and the stored password from this computer for good. Agents can no longer use the account.</p>
-        <p className="m2">Your account on the site stays as it is, and so does the history.</p>
+        <p>{t("Airlock deletes the login and the stored password from this computer for good. Agents can no longer use the account.")}</p>
+        <p className="m2">{t("Your account on the site stays as it is, and so does the history.")}</p>
       </>
     ),
-    yes: "Remove account", no: "Keep it", icon: "del",
+    yes: t("Remove account"), no: t("Keep it"), icon: "del",
     onYes: () => void task.run(async () => {
       await api.remove(a.alias);
       close();
-      return `Removed “${a.alias}”.`;
+      return t("Removed “{name}”.", { name: a.alias });
     }),
   });
   return (
-    <aside className="side" aria-label={`Account ${plain(a.alias)}`} onKeyDown={(e) => e.key === "Escape" && close()}>
+    <aside className="side" aria-label={t("Account {name}", { name: plain(a.alias) })} onKeyDown={(e) => e.key === "Escape" && close()}>
       <header className="row">
         <Disc of={siteOf(a)} />
         <h2 className="h2 el grow" title={plain(a.alias)}>{plain(a.alias)}</h2>
         <State k={k} />
-        <Btn kind="sm qt" icon="x" label="Close" onClick={close} />
+        <Btn kind="sm qt" icon="x" label={t("Close")} onClick={close} />
       </header>
       <div className="scroll col">
         <Outcome of={task} />
         {storing ? <StoredLogin a={a} task={task} close={() => setStoring(false)} /> : (
           <>
             <section>
-              <h3 className="h3">What agents may do</h3>
+              <h3 className="h3">{t("What agents may do")}</h3>
               <Latitude value={a.guard} disabled={task.busy} set={(g) => void task.run(() => api.setGuard(a.alias, g))} />
               <p className="s m2">{GUARDS[a.guard].about}</p>
             </section>
             <Sites key={a.alias} a={a} task={task} />
             <section>
               <div className="row">
-                <h3 className="h3 grow">When the login expires</h3>
-                {a.login && <><Link onClick={() => setStoring(true)}>Change</Link><Link onClick={forget}>Forget</Link></>}
+                <h3 className="h3 grow">{t("When the login expires")}</h3>
+                {a.login && <><Link onClick={() => setStoring(true)}>{t("Change")}</Link><Link onClick={forget}>{t("Forget")}</Link></>}
               </div>
               {a.login ? (
-                <p className="m2">Airlock signs in by itself on <b>{plain(a.login)}</b>, with the password you stored.</p>
+                <p className="m2">{rich("Airlock signs in by itself on <b>{site}</b>, with the password you stored.", { site: plain(a.login) })}</p>
               ) : (
-                <p className="m2">You sign in again yourself. <Link onClick={() => setStoring(true)}>Store the password instead</Link></p>
+                <p className="m2">{t("You sign in again yourself.")} <Link onClick={() => setStoring(true)}>{t("Store the password instead")}</Link></p>
               )}
             </section>
             {(session || copies.length > 0) && (
               <section>
-                <h3 className="h3">Open now</h3>
+                <h3 className="h3">{t("Open now")}</h3>
                 {[...(session ? [session] : []), ...copies].map((s, i) => (
                   <button key={s.id} type="button" className="line" onClick={() => go.run(s.task ? `t:${s.task}` : `s:${s.id}`)}>
-                    <Icon name="eye" /><b className="grow el" dir="auto">{plain(s.goal) || `Session ${i + 1}`}</b>
-                    {s.copy && <span className="s m2">read-only copy</span>}
+                    <Icon name="eye" /><b className="grow el" dir="auto">{plain(s.goal) || t("Session {i}", { i: i + 1 })}</b>
+                    {s.copy && <span className="s m2">{t("read-only copy")}</span>}
                   </button>
                 ))}
               </section>
             )}
             <section>
               <div className="row">
-                <h3 className="h3 grow">Latest sessions</h3>
-                {past.length > 3 && <Link onClick={() => go.history({ account: `is:${a.alias}` })}>All {past.length}</Link>}
+                <h3 className="h3 grow">{t("Latest sessions")}</h3>
+                {past.length > 3 && <Link onClick={() => go.history({ account: `is:${a.alias}` })}>{t("All {n}", { n: past.length })}</Link>}
               </div>
-              {past.length === 0 && <p className="s m2">None in the history.</p>}
+              {past.length === 0 && <p className="s m2">{t("None in the history.")}</p>}
               {past.slice(0, 3).map((p) => (
                 <button key={p.name} type="button" className="line" onClick={() => go.past(p)}>
                   <span className="s m2 when">{shortDay(p.at * 1000)}, {timeOf(p.at * 1000)}</span>
-                  <b className="grow el" dir="auto">{plain(p.goal) || "No goal given"}</b>
+                  <b className="grow el" dir="auto">{plain(p.goal) || t("No goal given")}</b>
                 </button>
               ))}
             </section>
             <span className="sp" />
             <p className="s m2">
-              {a.saved ? `Login last saved ${since(a.saved)}.` : "There is no login yet."}
-              {session && " End the session that uses it to change it."}
+              {a.saved ? t("Login last saved {saved}.", { saved: since(a.saved) }) : t("There is no login yet.")}
+              {session && ` ${t("End the session that uses it to change it.")}`}
             </p>
             <div className="row wrap">
-              <Btn kind="pri" icon="play" onClick={() => go.use(a.alias)}>Use in a task</Btn>
-              <Btn icon="key" disabled={off} onClick={() => void task.run(() => signIn(a.alias))}>{a.saved ? "Sign in again" : "Sign in"}</Btn>
+              <Btn kind="pri" icon="play" onClick={() => go.use(a.alias)}>{t("Use in a task")}</Btn>
+              <Btn icon="key" disabled={off} onClick={() => void task.run(() => signIn(a.alias))}>{a.saved ? t("Sign in again") : t("Sign in")}</Btn>
             </div>
             <div className="hr" />
             <div className="row wrap s">
-              {a.saved && <Link disabled={off} onClick={undo}>Go back to the earlier login</Link>}
+              {a.saved && <Link disabled={off} onClick={undo}>{t("Go back to the earlier login")}</Link>}
               <span className="sp" />
-              <Link danger disabled={off} onClick={remove}>Remove account…</Link>
+              <Link danger disabled={off} onClick={remove}>{t("Remove account…")}</Link>
             </div>
           </>
         )}
@@ -258,27 +258,27 @@ const Step = ({ n, now, done, children }: { n: number; now: boolean; done: boole
 export function SigningIn({ name, isNew, finish }: { name: string; isNew: boolean; finish: (save: boolean) => void }) {
   return (
     <div className="page narrow">
-      <h1 className="h1">{isNew ? "Add an account" : `Sign in to ${plain(name)}`}</h1>
+      <h1 className="h1">{isNew ? t("Add an account") : t("Sign in to {name}", { name: plain(name) })}</h1>
       <ol className="steps">
         <Step n={1} now={false} done>{plain(name)}</Step>
-        <Step n={2} now done={false}>You sign in</Step>
-        <Step n={3} now={false} done={false}>Save</Step>
+        <Step n={2} now done={false}>{t("You sign in")}</Step>
+        <Step n={3} now={false} done={false}>{t("Save")}</Step>
       </ol>
       <div className="plate pad signing">
         <div className="window" aria-hidden="true"><Icon name="lock" /><i /><i /><b /></div>
         <div className="col">
-          <div><Tag kind="you" icon="hand">Only you are in this window</Tag></div>
-          <h2 className="h2">Sign in in the browser window that just opened</h2>
+          <div><Tag kind="you" icon="hand">{t("Only you are in this window")}</Tag></div>
+          <h2 className="h2">{t("Sign in in the browser window that just opened")}</h2>
           <p className="m2">
-            Take your time with codes and questions. No agent can see that window. When you are signed in, come back here.
+            {t("Take your time with codes and questions. No agent can see that window. When you are signed in, come back here.")}
           </p>
         </div>
       </div>
       <div className="row wrap">
-        <Btn kind="pri lg" icon="lock" onClick={() => finish(true)}>Save login</Btn>
-        <Btn kind="lg" onClick={() => finish(false)}>Cancel</Btn>
+        <Btn kind="pri lg" icon="lock" onClick={() => finish(true)}>{t("Save login")}</Btn>
+        <Btn kind="lg" onClick={() => finish(false)}>{t("Cancel")}</Btn>
         <span className="sp" />
-        <span className="s m2">Saved encrypted on this computer.</span>
+        <span className="s m2">{t("Saved encrypted on this computer.")}</span>
       </div>
     </div>
   );
@@ -302,7 +302,7 @@ function Add({ task, blocked, close, taken }: { task: Task; blocked: boolean; cl
       const all = sites.length ? [host, ...sites.filter((s) => s !== host)] : [];
       const said = await api.addAccount(name.trim(), full, all).catch((e) => {
         added = false;
-        return cancelled("Cancelled. No account was added.")(e);
+        return cancelled(t("Cancelled. No account was added."))(e);
       });
       if (added && guard !== "sensitive") await api.setGuard(name.trim(), guard);
       return said;
@@ -317,37 +317,37 @@ function Add({ task, blocked, close, taken }: { task: Task; blocked: boolean; cl
   };
   return (
     <form className="page narrow" onSubmit={add}>
-      <h1 className="h1">Add an account</h1>
+      <h1 className="h1">{t("Add an account")}</h1>
       <ol className="steps">
-        <Step n={1} now done={false}>Which site</Step>
-        <Step n={2} now={false} done={false}>You sign in</Step>
-        <Step n={3} now={false} done={false}>Save</Step>
+        <Step n={1} now done={false}>{t("Which site")}</Step>
+        <Step n={2} now={false} done={false}>{t("You sign in")}</Step>
+        <Step n={3} now={false} done={false}>{t("Save")}</Step>
       </ol>
       <Outcome of={task} />
-      <Field name="Address of the site">
+      <Field name={t("Address of the site")}>
         <span className="in mono big"><input required autoFocus dir="ltr" spellCheck={false} value={url} placeholder="github.com" onChange={(e) => typeUrl(e.target.value)} /></span>
       </Field>
       <Field
-        name="Name for agents" error={twice && "There is an account with this name already."}
-        about="Agents and you use this name, for example “with github-work”."
+        name={t("Name for agents")} error={twice && t("There is an account with this name already.")}
+        about={t("Agents and you use this name, for example “with github-work”.")}
       >
         <span className="in"><input required spellCheck={false} value={name} placeholder="github-work" onChange={(e) => { setNamed(e.target.value !== ""); setName(e.target.value); }} /></span>
       </Field>
       <div className="fld">
-        <span>Further sites it needs <i>optional</i></span>
+        <span>{t("Further sites it needs")} <i>{t("optional")}</i></span>
         <SiteTags sites={sites} set={setSites} />
-        <small>For example a sign-in or payment site. The account works nowhere else.</small>
+        <small>{t("For example a sign-in or payment site. The account works nowhere else.")}</small>
       </div>
-      <div className="fld"><span>What agents may do</span><Latitude value={guard} set={setGuard} /></div>
+      <div className="fld"><span>{t("What agents may do")}</span><Latitude value={guard} set={setGuard} /></div>
       <div className="row">
-        <Btn kind={blocked || twice || !full ? "off lg" : "pri lg"} icon="ext" type="submit" disabled={blocked || twice || !full}>Open the sign-in window</Btn>
-        <Btn kind="qt lg" onClick={close}>Cancel</Btn>
+        <Btn kind={blocked || twice || !full ? "off lg" : "pri lg"} icon="ext" type="submit" disabled={blocked || twice || !full}>{t("Open the sign-in window")}</Btn>
+        <Btn kind="qt lg" onClick={close}>{t("Cancel")}</Btn>
       </div>
     </form>
   );
 }
 
-const STATE_FILTERS: [StateFilter, string][] = [
+const STATE_FILTERS: [StateFilter, Text][] = [
   ["", "All"], ["in-use", "In use"], ["needs-you", "Need sign-in"], ["ready", "Signed in"], ["unused", "Never used"],
 ];
 
@@ -360,8 +360,8 @@ export interface AccountsView {
 }
 export const ACCOUNTS: AccountsView = { filters: ALL_ACCOUNTS, open: null, adding: false };
 
-const used = (k: Known) => (k.session ? "now" : k.used === null ? "never" : since(k.used));
-const sitesOf = (a: Account) => a.sites[0]! + (a.sites.length > 1 ? ` and ${a.sites.length - 1} more` : "");
+const used = (k: Known) => (k.session ? t("now") : k.used === null ? t("never") : since(k.used));
+const sitesOf = (a: Account) => a.sites.length > 1 ? t("{what} and {n} more", { what: a.sites[0]!, n: a.sites.length - 1 }) : a.sites[0]!;
 
 export function Accounts({ o, past, task, go, view, setView }: {
   o: Overview;
@@ -409,13 +409,12 @@ export function Accounts({ o, past, task, go, view, setView }: {
       <div className="page center">
         <Outcome of={task} />
         <div className="doors" aria-hidden="true">{[1, 2, 3].map((i) => <span key={i}><Icon name="key" /></span>)}</div>
-        <h1 className="h2">No accounts yet</h1>
+        <h1 className="h2">{t("No accounts yet")}</h1>
         <p className="m2">
-          Add one so that agents can work where you are signed in: your shop, your mail, your invoices. You sign in yourself, once.
-          Agents only learn its name.
+          {t("Add one so that agents can work where you are signed in: your shop, your mail, your invoices. You sign in yourself, once. Agents only learn its name.")}
         </p>
-        <Btn kind="pri lg" icon="plus" onClick={add}>Add an account</Btn>
-        <p className="s m2">Agents can also work without one, signed in nowhere.</p>
+        <Btn kind="pri lg" icon="plus" onClick={add}>{t("Add an account")}</Btn>
+        <p className="s m2">{t("Agents can also work without one, signed in nowhere.")}</p>
       </div>
     );
   const f = view.filters;
@@ -427,13 +426,13 @@ export function Accounts({ o, past, task, go, view, setView }: {
   const many = all.length > 5 || f.query !== "" || f.state !== "" || f.guard !== "";
   const act = (k: Known) =>
     k.session ? (
-      <Btn kind="sm" icon="eye" onClick={() => go.run(k.session!.task ? `t:${k.session!.task}` : `s:${k.session!.id}`)}>Watch</Btn>
+      <Btn kind="sm" icon="eye" onClick={() => go.run(k.session!.task ? `t:${k.session!.task}` : `s:${k.session!.id}`)}>{t("Watch")}</Btn>
     ) : needsYou(k) ? (
-      <Btn kind="sm" icon="key" disabled={blocked} onClick={() => void task.run(() => signIn(k.a.alias))}>{k.state === "expired" ? "Sign in again" : "Sign in"}</Btn>
+      <Btn kind="sm" icon="key" disabled={blocked} onClick={() => void task.run(() => signIn(k.a.alias))}>{k.state === "expired" ? t("Sign in again") : t("Sign in")}</Btn>
     ) : null;
   const states = STATE_FILTERS.map(([value, name]) => {
     const n = pick(all, { ...f, state: value }).length;
-    return { value, name: <>{name} {n}</>, disabled: !n && f.state !== value };
+    return { value, name: <>{t(name)} {n}</>, disabled: !n && f.state !== value };
   });
   const brief = open !== undefined;
   return (
@@ -441,33 +440,33 @@ export function Accounts({ o, past, task, go, view, setView }: {
       <div className="col grow min0">
         <div className="top">
           <div>
-            <h1 className="h1">Accounts {many && <small>{all.length}</small>}</h1>
-            {!many && <p className="m2">Agents use these by name. They never see a password.</p>}
+            <h1 className="h1">{t("Accounts")} {many && <small>{all.length}</small>}</h1>
+            {!many && <p className="m2">{t("Agents use these by name. They never see a password.")}</p>}
           </div>
           <span className="sp" />
-          <Btn kind={brief ? "" : "pri"} icon="plus" onClick={add}>{small ? "Add" : "Add an account"}</Btn>
+          <Btn kind={brief ? "" : "pri"} icon="plus" onClick={add}>{small ? t("Add") : t("Add an account")}</Btn>
         </div>
         {!brief && <div className="inset"><Outcome of={task} /></div>}
         {many && (
           <div className="tools" role="search">
-            <Search label="Name or site" value={f.query} set={(query) => set({ query })} />
+            <Search label={t("Name or site")} value={f.query} set={(query) => set({ query })} />
             {small || brief ? (
-              <Pick label="State" value={f.state} on={f.state !== ""} set={(v) => set({ state: v as StateFilter })}>
-                {STATE_FILTERS.map(([v, name]) => <option key={v} value={v}>{v ? name : "Any state"}</option>)}
+              <Pick label={t("State")} value={f.state} on={f.state !== ""} set={(v) => set({ state: v as StateFilter })}>
+                {STATE_FILTERS.map(([v, name]) => <option key={v} value={v}>{v ? t(name) : t("Any state")}</option>)}
               </Pick>
             ) : (
-              <Seg label="Show" value={f.state} set={(state) => set({ state })} of={states} />
+              <Seg label={t("Show")} value={f.state} set={(state) => set({ state })} of={states} />
             )}
             {!brief && (
               <>
-                <Pick label="What agents may do" value={f.guard} on={f.guard !== ""} set={(v) => set({ guard: v as Guard | "" })}>
-                  <option value="">Agents may: any</option>
+                <Pick label={t("What agents may do")} value={f.guard} on={f.guard !== ""} set={(v) => set({ guard: v as Guard | "" })}>
+                  <option value="">{t("Agents may: any")}</option>
                   {ALL_GUARDS.map((g) => <option key={g} value={g}>{GUARDS[g].name}</option>)}
                 </Pick>
                 <span className="sp" />
-                <Pick label="Order" value={f.order} set={(v) => set({ order: v as AccountFilters["order"] })}>
-                  <option value="name">Sort: name</option>
-                  <option value="used">Sort: last used</option>
+                <Pick label={t("Order")} value={f.order} set={(v) => set({ order: v as AccountFilters["order"] })}>
+                  <option value="name">{t("Sort: name")}</option>
+                  <option value="used">{t("Sort: last used")}</option>
                 </Pick>
               </>
             )}
@@ -475,23 +474,23 @@ export function Accounts({ o, past, task, go, view, setView }: {
         )}
         {seen.length === 0 && (
           <div className="empty">
-            <p>No account fits.</p>
-            <Btn onClick={() => set({ ...ALL_ACCOUNTS, order: f.order })}>Show all {all.length}</Btn>
+            <p>{t("No account fits.")}</p>
+            <Btn onClick={() => set({ ...ALL_ACCOUNTS, order: f.order })}>{t("Show all {n}", { n: all.length })}</Btn>
           </div>
         )}
         {many ? (
           <div className={`table accounts ${brief ? "brief" : ""}`} ref={list} onKeyDown={arrows}>
             {seen.length > 0 && (
               <div className="th">
-                <span>Name and sites</span>{!brief && <span className="may">Agents may</span>}<span>State</span>
-                {!brief && <><span className="used">Last used</span><span /></>}
+                <span>{t("Name and sites")}</span>{!brief && <span className="may">{t("Agents may")}</span>}<span>{t("State")}</span>
+                {!brief && <><span className="used">{t("Last used")}</span><span /></>}
               </div>
             )}
             {seen.map((k) => (
               <div key={k.a.alias} className={open === k ? "td on" : "td"} aria-current={open === k}>
                 <button type="button" data-row className="main0" aria-expanded={open === k} onClick={() => show(k)}>
                   <Disc of={siteOf(k.a)} />
-                  <span className="tx"><b className="el"><Marked text={plain(k.a.alias)} words={found} /></b><small className="el"><Marked text={found.length ? k.a.sites.join(", ") : sitesOf(k.a)} words={found} /></small></span>
+                  <span className="tx"><b className="el" dir="auto"><Marked text={plain(k.a.alias)} words={found} /></b><small className="el"><Marked text={found.length ? listOf(k.a.sites) : sitesOf(k.a)} words={found} /></small></span>
                 </button>
                 {!brief && <span className="s may nw"><Bars of={k.a.guard} /> {GUARDS[k.a.guard].name}</span>}
                 <span className="row"><State k={k} />{k.copies.length > 0 && !brief && <small className="s m2 nw">{count(k.copies.length, "copy", "copies")}</small>}</span>
@@ -506,15 +505,15 @@ export function Accounts({ o, past, task, go, view, setView }: {
                 <button type="button" data-row className="main0" aria-expanded={open === k} onClick={() => show(k)}>
                   <Disc of={siteOf(k.a)} />
                   <span className="tx">
-                    <span className="row wrap"><b className="h3 el">{plain(k.a.alias)}</b><State k={k} /></span>
-                    <span className="m2 el">{k.a.sites.join(", ")}</span>
+                    <span className="row wrap"><b className="h3 el" dir="auto">{plain(k.a.alias)}</b><State k={k} /></span>
+                    <span className="m2 el">{listOf(k.a.sites)}</span>
                     <small className="el" dir="auto">{latest(k)}</small>
                   </span>
                 </button>
                 {!brief && (
                   <>
-                    <span className="may"><small className="s m2">Agents may</small><b className="nw"><Bars of={k.a.guard} /> {GUARDS[k.a.guard].name}</b></span>
-                    <span className="act">{act(k) ?? <Btn kind="sm" icon="play" onClick={() => go.use(k.a.alias)}>Use in a task</Btn>}</span>
+                    <span className="may"><small className="s m2">{t("Agents may")}</small><b className="nw"><Bars of={k.a.guard} /> {GUARDS[k.a.guard].name}</b></span>
+                    <span className="act">{act(k) ?? <Btn kind="sm" icon="play" onClick={() => go.use(k.a.alias)}>{t("Use in a task")}</Btn>}</span>
                   </>
                 )}
               </div>
@@ -524,7 +523,7 @@ export function Accounts({ o, past, task, go, view, setView }: {
         {!many && !brief && (
           <p className="row m2 promise top0">
             <Icon name="shield" />
-            <span>Each account opens only on its own sites. If a page tries to lead an agent elsewhere with it, Airlock stops the step and writes it to the history.</span>
+            <span>{t("Each account opens only on its own sites. If a page tries to lead an agent elsewhere with it, Airlock stops the step and writes it to the history.")}</span>
           </p>
         )}
       </div>
@@ -534,9 +533,9 @@ export function Accounts({ o, past, task, go, view, setView }: {
 }
 
 function latest(k: Known) {
-  if (k.session) return `${plain(k.session.goal) || "A session"} is using it`;
-  if (k.copies.length) return `${count(k.copies.length, "read-only copy", "read-only copies")} open`;
+  if (k.session) return t("{session} is using it", { session: plain(k.session.goal) || t("A session") });
+  if (k.copies.length) return count(k.copies.length, "read-only copy open", "read-only copies open");
   const last = k.past[0];
-  return last ? `Last: ${plain(last.goal) || "a session without a goal"}, ${since(last.at)}` : "No agent has used it yet";
+  return last ? t("Last: {session}, {when}", { session: plain(last.goal) || t("a session without a goal"), when: since(last.at) }) : t("No agent has used it yet");
 }
 

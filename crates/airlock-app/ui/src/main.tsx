@@ -20,6 +20,7 @@ import { plain } from "./text";
 import { Band, Btn, Copy, useMedia, useTask } from "./ui";
 import { UpdateItem } from "./Updates";
 import { usePast } from "./usePast";
+import { appSays, count, rich, t, useLang } from "./i18n";
 import "./styles.css";
 
 const NONE: never[] = [];
@@ -64,31 +65,33 @@ function useOpen(page: Page, running: Run[], home: (account: string) => string |
   }
   const was = last.current;
   if (was?.key !== key) return { run: null, gone: true };
-  return { run: { ...was, session: null, state: "end", says: "ended", questions: [] }, gone: false };
+  return { run: { ...was, session: null, state: "end", says: t("ended"), questions: [] }, gone: false };
 }
 
 function Silent({ why, retry }: { why: string; retry: () => void }) {
   return (
     <div className="page center" role="alert">
       <span className="ic-b no"><Icon name="warn" /></span>
-      <h1 className="h2">Airlock does not answer</h1>
-      <p className="m2">This window works, but the part that runs the sessions does not reply. While it is silent, agents cannot do anything that needs your answer.</p>
+      <h1 className="h2">{t("Airlock does not answer")}</h1>
+      <p className="m2">{t("This window works, but the part that runs the sessions does not reply. While it is silent, agents cannot do anything that needs your answer.")}</p>
       <p className="s mono said">{why}</p>
-      <div className="row"><Btn kind="pri" icon="again" onClick={retry}>Try again</Btn><Copy text={why} label="Copy this" /></div>
+      <div className="row"><Btn kind="pri" icon="again" onClick={retry}>{t("Try again")}</Btn><Copy text={why} label={t("Copy this")} /></div>
     </div>
   );
 }
 
 function Home() {
+  const known = useLang();
   const [o, refresh, down] = useLive(api.overview, 1000);
   const [pending] = useLive(api.pending, 2000);
   const [work, readWork] = useLive(api.tasks, 3000);
   useEvent("tasks", readWork);
+  if (!known) return null;
   if (!o)
     return (
       <div className="app">
         <TitleBar />
-        {down ? <Silent why={down} retry={refresh} /> : <p className="empty">Loading…</p>}
+        {down ? <Silent why={down} retry={refresh} /> : <p className="empty">{t("Loading…")}</p>}
       </div>
     );
   const both = () => {
@@ -219,8 +222,8 @@ function Main({ o, pending, work, refresh: again, down }: {
 
   const problems = (
     <>
-      {o.problems.map((p) => <Band key={p} kind="no flat" icon="warn" alert>{plain(p)}</Band>)}
-      {down && <Band kind="no flat" icon="warn" alert>Airlock does not answer, so this may be out of date: {down}</Band>}
+      {o.problems.map((p) => <Band key={p} kind="no flat" icon="warn" alert>{appSays(plain(p))}</Band>)}
+      {down && <Band kind="no flat" icon="warn" alert>{t("Airlock does not answer, so this may be out of date: {why}", { why: appSays(plain(down)) })}</Band>}
     </>
   );
   if (!skipped && (locked || nothing) && at === null && !pending.length)
@@ -236,9 +239,9 @@ function Main({ o, pending, work, refresh: again, down }: {
   return (
     <div className={`app ${steering ? "you" : ""} ${small ? "sm" : ""}`}>
       <TitleBar>
-        {steering ? <><Icon name="hand" full /><span className="el">You are steering {steering.page || "the page"}</span></>
+        {steering ? <><Icon name="hand" full /><span className="el">{t("You are steering {page}", { page: plain(steering.page) || t("the page") })}</span></>
         : pending.length > 0 && at !== null && !pending.some((q) => run?.questions.includes(q)) && (
-          <button type="button" className="flag" onClick={() => go.to("questions")}><Icon name="ask" />{pending.length === 1 ? "A question waits" : `${pending.length} questions wait`}</button>
+          <button type="button" className="flag" onClick={() => go.to("questions")}><Icon name="ask" />{pending.length === 1 ? t("A question waits") : count(pending.length, "question waits", "questions wait")}</button>
         )}
       </TitleBar>
       <div className="main">
@@ -258,18 +261,18 @@ function Main({ o, pending, work, refresh: again, down }: {
             <Band
               kind="flat"
               icon="key"
-              actions={<><Btn kind="sm pri" onClick={() => void api.finishSignIn(true)}>Save login</Btn><Btn kind="sm" onClick={() => void api.finishSignIn(false)}>Cancel</Btn></>}
+              actions={<><Btn kind="sm pri" onClick={() => void api.finishSignIn(true)}>{t("Save login")}</Btn><Btn kind="sm" onClick={() => void api.finishSignIn(false)}>{t("Cancel")}</Btn></>}
             >
-              <b>Sign in to {plain(o.signingIn)} in the browser window.</b> Come back here when you are signed in.
+              {rich("<b>Sign in to {name} in the browser window.</b> Come back here when you are signed in.", { name: plain(o.signingIn) })}
             </Band>
           )}
           {run && <Session key={run.key} run={run} providers={providers} record={record ?? undefined} refresh={refresh} go={go} />}
           {at !== null && !run && (gone ? (
             <div className="page center">
-              <h1 className="h2">This session is not there any more</h1>
-              <div className="row"><Btn onClick={() => go.to("start")}>To the start</Btn>{!locked && <Btn icon="hist" onClick={() => go.history({})}>Open the history</Btn>}</div>
+              <h1 className="h2">{t("This session is not there any more")}</h1>
+              <div className="row"><Btn onClick={() => go.to("start")}>{t("To the start")}</Btn>{!locked && <Btn icon="hist" onClick={() => go.history({})}>{t("Open the history")}</Btn>}</div>
             </div>
-          ) : <p className="empty">Opening the conversation…</p>)}
+          ) : <p className="empty">{t("Opening the conversation…")}</p>)}
           {page === "start" && (locked ? secret : <div className="scroll grow"><Start o={o} runs={running} providers={providers} heads={heads} draft={draft} setDraft={setDraft} go={go} /></div>)}
           {page === "questions" && <Questions all={pending} go={go} open={(q) => go.run(q.task ? `t:${q.task}` : `s:${q.session}`)} />}
           {page === "accounts" && (locked ? secret : <Accounts o={o} past={past} task={task} go={go} view={accounts} setView={setAccounts} />)}

@@ -5,6 +5,7 @@ import { type Moment, pageAt } from "./moments";
 import { Gasket } from "./Screen";
 import { hostOf, plain, timeOf } from "./text";
 import { Marked, Seg } from "./ui";
+import { t } from "./i18n";
 
 /** A picture from a record. */
 export function Shot({ name, entry, spot, alt }: { name: string; entry: number; spot: [number, number] | null; alt: string }) {
@@ -19,8 +20,8 @@ export function Shot({ name, entry, spot, alt }: { name: string; entry: number; 
       on = false;
     };
   }, [name, entry]);
-  if (failed) return <p className="empty">The picture cannot be read.</p>;
-  if (!data) return <p className="empty">Loading the picture…</p>;
+  if (failed) return <p className="empty">{t("The picture cannot be read.")}</p>;
+  if (!data) return <p className="empty">{t("Loading the picture…")}</p>;
   return (
     <div className="shot">
       <img src={`data:image/jpeg;base64,${data}`} alt={alt} />
@@ -41,28 +42,28 @@ export function ThenPage({ name, all, n, words = [], end }: {
   const [wish, setWish] = useState<"picture" | "text">("picture");
   const now = all[n];
   if (!now) return null;
-  const t = pageAt(all, n);
+  const then = pageAt(all, n);
   // A place that was found is in the text.
-  const hit = words.length > 0 && t.text !== null && words.some((w) => t.text!.toLowerCase().includes(w));
-  const form = t.picture && (t.text === null || (wish === "picture" && !hit)) ? "picture" : "text";
-  const host = plain(hostOf(t.url ?? ""));
+  const hit = words.length > 0 && then.text !== null && words.some((w) => then.text!.toLowerCase().includes(w));
+  const form = then.picture && (then.text === null || (wish === "picture" && !hit)) ? "picture" : "text";
+  const host = plain(hostOf(then.url ?? ""));
   return (
     <Gasket
       hold="off"
-      url={t.url ?? ""}
-      tabs={[{ id: 0, name: plain(t.title) || host || "No page", active: true }]}
+      url={then.url ?? ""}
+      tabs={[{ id: 0, name: plain(then.title) || host || t("No page"), active: true }]}
       bar={
         <>
           <Icon name="hist" />
-          <span>As it was at {timeOf(now.at, true)}</span>
+          <span>{t("As it was at {time}", { time: timeOf(now.at, true) })}</span>
           <span className="sp" />
           <Seg
-            label="What to show"
+            label={t("What to show")}
             value={form}
             set={setWish}
             of={[
-              { value: "picture", name: <><Icon name="pic" />Picture</>, disabled: !t.picture, title: t.picture ? undefined : "There is no picture of this moment" },
-              { value: "text", name: <><Icon name="text" />Text the agent got</>, disabled: t.text === null },
+              { value: "picture", name: <><Icon name="pic" />{t("Picture")}</>, disabled: !then.picture, title: then.picture ? undefined : t("There is no picture of this moment") },
+              { value: "text", name: <><Icon name="text" />{t("Text the agent got")}</>, disabled: then.text === null },
             ]}
           />
           {end}
@@ -70,11 +71,11 @@ export function ThenPage({ name, all, n, words = [], end }: {
       }
     >
       {form === "picture" ? (
-        <Shot name={name} entry={t.picture!.entry} spot={t.picture!.spot} alt="The page at this moment" />
-      ) : t.text === null ? (
-        <p className="empty">The agent was shown nothing at this moment.</p>
+        <Shot name={name} entry={then.picture!.entry} spot={then.picture!.spot} alt={t("The page at this moment")} />
+      ) : then.text === null ? (
+        <p className="empty">{t("The agent was shown nothing at this moment.")}</p>
       ) : (
-        <pre className="shown" dir="auto" tabIndex={0}>{t.failed && <b className="failed">It did not work. The agent was told:{"\n\n"}</b>}<Marked text={plain(t.text)} words={words} /></pre>
+        <pre className="shown" dir="auto" tabIndex={0}>{then.failed && <b className="failed">{t("It did not work. The agent was told:")}{"\n\n"}</b>}<Marked text={plain(then.text)} words={words} /></pre>
       )}
     </Gasket>
   );

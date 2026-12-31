@@ -1,3 +1,7 @@
+import { count, locale, type Noun, t, type Text } from "./i18n";
+
+export { count };
+
 /**
  * Text from pages and agents, without the characters that reorder or hide what stands
  * around them.
@@ -6,17 +10,13 @@ export const plain = (s: string) =>
   s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]/g, "");
 
 export function ago(seconds: number) {
-  if (seconds < 60) return "just now";
-  const units: [number, string][] = [[86400, "day"], [3600, "hour"], [60, "minute"]];
-  const [size, name] = units.find(([s]) => seconds >= s)!;
-  const n = Math.floor(seconds / size);
-  return `${n} ${name}${n === 1 ? "" : "s"} ago`;
+  if (seconds < 60) return t("just now");
+  const units: [number, Noun, string][] = [[86400, "day ago", "days ago"], [3600, "hour ago", "hours ago"], [60, "minute ago", "minutes ago"]];
+  const [size, one, many] = units.find(([s]) => seconds >= s)!;
+  return count(Math.floor(seconds / size), one, many);
 }
 
 export const since = (unix: number) => ago(Date.now() / 1000 - unix);
-
-/** Such as "1 step" or "3 steps". */
-export const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** Midnight before `ms`, or `days` away from it. */
 export function midnight(ms: number, days = 0) {
@@ -27,19 +27,19 @@ export function midnight(ms: number, days = 0) {
 /** Today, Yesterday, or the date. */
 export function dayName(ms: number, now = Date.now()) {
   const day = midnight(ms);
-  if (day === midnight(now)) return "Today";
-  if (day === midnight(now, -1)) return "Yesterday";
+  if (day === midnight(now)) return t("Today");
+  if (day === midnight(now, -1)) return t("Yesterday");
   const year = new Date(ms).getFullYear() === new Date(now).getFullYear() ? undefined : "numeric";
-  return new Date(ms).toLocaleDateString("en", { weekday: "long", day: "numeric", month: "long", year });
+  return new Date(ms).toLocaleDateString(locale(), { weekday: "long", day: "numeric", month: "long", year });
 }
 
 /** The same in few words, for lists: `today`, `yesterday`, or such as `Dec 5`. */
 export function shortDay(ms: number, now = Date.now()) {
   const day = midnight(ms);
-  if (day === midnight(now)) return "today";
-  if (day === midnight(now, -1)) return "yesterday";
+  if (day === midnight(now)) return t("today");
+  if (day === midnight(now, -1)) return t("yesterday");
   const year = new Date(ms).getFullYear() === new Date(now).getFullYear() ? undefined : "numeric";
-  return new Date(ms).toLocaleDateString("en", { day: "numeric", month: "short", year });
+  return new Date(ms).toLocaleDateString(locale(), { day: "numeric", month: "short", year });
 }
 
 const two = (n: number) => String(n).padStart(2, "0");
@@ -58,9 +58,9 @@ export function isoDay(ms: number) {
 
 export function lasted(ms: number) {
   const s = Math.round(ms / 1000);
-  if (s < 60) return "under a minute";
+  if (s < 60) return t("under a minute");
   const m = Math.round(s / 60);
-  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+  return m < 60 ? t("{m} min", { m }) : t("{h} h {m} min", { h: Math.floor(m / 60), m: m % 60 });
 }
 
 /** Cuts text into pieces, every second of which is one of `words`. */
@@ -72,14 +72,14 @@ export function pieces(text: string, words: string[]): string[] {
 export const searchWords = (query: string) => query.toLowerCase().split(/\s+/).filter(Boolean);
 
 export function size(bytes: number) {
-  if (bytes < 1000) return `${bytes} bytes`;
-  const units = ["KB", "MB", "GB"];
+  if (bytes < 1000) return count(bytes, "byte");
+  const units: Text[] = ["{n} KB", "{n} MB", "{n} GB"];
   let n = bytes / 1000;
   while (n >= 1000 && units.length > 1) {
     n /= 1000;
     units.shift();
   }
-  return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${units[0]}`;
+  return t(units[0]!, { n: n < 10 ? n.toFixed(1) : Math.round(n) });
 }
 
 export const hostOf = (url: string) => {

@@ -560,7 +560,7 @@
     const button = (form, field) => {
       const near = buttons.filter((b) => usable(b) && (form ? b.form === form || form.contains(b) : true));
       const b = near.find((b) => b.type === 'submit' && b.form)
-        || near.find((b) => /^(log|sign).?(in|on)\b|^(next|continue|submit|verify|confirm|anmelden|weiter|suivant|continuar|siguiente|avanti)\b|^(تسجيل الدخول|سجّ?ل الدخول|ال?دخول|التالي|ال?متابعة|استمرار|تأكيد|تحقق|إرسال)(\s|$)/i.test((nameOf(b) || b.value || '').trim()));
+        || near.find((b) => /^(log|sign).?(in|on)\b|^(next|continue|submit|verify|confirm|anmelden|weiter|suivant|continuar|siguiente|avanti)\b|^(تسجيل الدخول|سجّ?ل الدخول|(ال)?دخول|التالي|(ال)?متابعة|استمرار|تأكيد|(ال)?تحقق|إرسال)(\s|$)/i.test((nameOf(b) || b.value || '').trim()));
       return b && b !== field ? idOf(b) : 0;
     };
     const passwords = text.filter((el) => el.type === 'password' && !isCode(el) && el.maxLength !== 1);

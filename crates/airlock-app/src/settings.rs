@@ -21,7 +21,14 @@ pub struct Settings {
     /// Offer beta builds as updates too.
     pub beta_builds: bool,
     /// Of the app. That of the system when `None`.
+    #[serde(deserialize_with = "known")]
     pub language: Option<Lang>,
+}
+
+/// A language that only a later version has must not cost the other settings.
+fn known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Lang>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 impl Default for Settings {
@@ -145,6 +152,11 @@ mod tests {
         assert_eq!(s.chrome, None);
         s.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()), (s, None));
+
+        let later = r#"{"historyDays":7,"language":"xx"}"#;
+        std::fs::write(Settings::file(dir.path()), later).unwrap();
+        let (s, why) = Settings::load(dir.path());
+        assert_eq!((s.history_days, s.language, why), (7, None, None));
 
         for wrong in ["{", r#"{"privateHosts":["*"],"blockTrackers":false}"#] {
             std::fs::write(Settings::file(dir.path()), wrong).unwrap();

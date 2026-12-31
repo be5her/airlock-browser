@@ -12,12 +12,13 @@ const VERBS: [RegExp, string][] = [
   [/^click\b/, "النقر على"],
   [/^type\b/, "كتابة"],
   [/^select\b/, "اختيار"],
+  [/^uncheck\b/, "إلغاء تحديد"],
   [/^check\b/, "تحديد"],
   [/^press\b/, "الضغط على"],
   [/^hover\b/, "التأشير على"],
   [/^scroll\b/, "التمرير"],
   [/^back\b/, "الرجوع"],
-  [/^forward\b/, "التقدّم"],
+  [/^forward\b/, "الانتقال للأمام"],
   [/^reload\b/, "إعادة تحميل الصفحة"],
   [/^switch tab\b/, "الانتقال إلى علامة التبويب"],
   [/^close tab\b/, "إغلاق علامة التبويب"],
@@ -43,11 +44,10 @@ const ENDS: [RegExp, string][] = [
   [/ after what is there$/, "بعد النص الموجود"],
   [/ and press Enter$/, "ثم الضغط على Enter"],
   [/ (\d+) ms$/, "$1 مللي ثانية"],
-  [/ off$/, "بإلغاء التحديد"],
   [/ \(number (\d+) of that name\)$/, "(رقم $1 بهذا الاسم)"],
 ];
 
-const WAYS: { [way: string]: string } = { to: "إلى", up: "إلى الأعلى", down: "إلى الأسفل", left: "إلى اليسار", right: "إلى اليمين", top: "إلى البداية", bottom: "إلى النهاية" };
+const WAYS: { [way: string]: string } = { to: "إلى", up: "إلى الأعلى", down: "إلى الأسفل", left: "إلى اليسار", right: "إلى اليمين", top: "إلى البداية", bottom: "إلى النهاية", "(hidden)": "(مخفي)", expanded: "(مفتوح)", collapsed: "(مغلق)", checked: "(محدد)", selected: "(مختار)", disabled: "(معطّل)" };
 
 /** What a step works on. Names and typed text are quoted, so all else is Airlock's. */
 function object(rest: string): string {
@@ -58,8 +58,11 @@ function object(rest: string): string {
       if (!m) {
         const bare = part.trim();
         if (!bare) return "";
-        const into = /^into (.+)$/s.exec(bare);
-        return into ? `في ${ROLES[into[1]!] ?? apart(into[1]!)}` : (WAYS[bare] ?? apart(bare));
+        const word = (w: string) => WAYS[w] ?? ROLES[w] ?? apart(w);
+        const [what, into] = bare.split(/(?:^| )into /s);
+        const words = what!.split(" ");
+        const known = words.every((w) => WAYS[w] ?? ROLES[w]) ? words.map(word).join(" ") : what && apart(what);
+        return [known, into && `في ${word(into)}`].filter(Boolean).join(" ");
       }
       const role = m[2] === undefined ? "" : (ROLES[m[2]] ?? apart(m[2]));
       return [m[1] && "في", role, apart(m[3]!)].filter(Boolean).join(" ");
@@ -84,6 +87,10 @@ export function arabicStep(step: string): string | null {
       break;
     }
   }
+  // What is off is at the end, what it means belongs to the verb.
+  rest = rest.replace(/^check\b(.*) off$/s, "uncheck$1");
+  // A key is pressed in something.
+  rest = rest.replace(/^(press \S+) (?=\w+(?: "|$))/, "$1 into ");
   const verb = VERBS.find(([r]) => r.test(rest));
   if (!verb) return null;
   return [verb[1], object(rest.replace(verb[0], "")), ...ends].filter(Boolean).join(" ");

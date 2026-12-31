@@ -4,6 +4,8 @@
 //! Two looks at the same thing, because each has a blind spot: a button called
 //! "Continue" can place an order, and a request to `/api/x` can be the "Delete" button.
 
+use std::sync::LazyLock;
+
 use airlock_vault::Guard;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -134,7 +136,7 @@ const LABELS: &[(Kind, &str)] = &[
 ];
 
 /// Scripts without spaces between words, and Arabic, where "and" and "the" are part of the
-/// word behind them. Matched anywhere, as `plain_letters` has them.
+/// word behind them. Matched anywhere, in any spelling. A word ends at a full stop.
 const UNSPACED: &[(Kind, &str)] = &[
     (
         Kind::SignOut,
@@ -142,81 +144,119 @@ const UNSPACED: &[(Kind, &str)] = &[
     ),
     (
         Kind::Payment,
-        "支付|付款|购买|購入|注文を確定|결제|구매|ادفع|الدفع|شراء|اشتري|اشتر الان|تحويل|تبرع|\
-         اتمام الطلب|اكمال الطلب|تاكيد الطلب|اطلب الان|تاكيد الحجز|اتمام الحجز|احجز الان|ارسال الاموال|\
-         ارسال المال|سحب الاموال|استرداد المبلغ|رد المبلغ",
+        "支付|付款|购买|購入|注文を確定|결제|구매|ادفع|الدفع.|شراء|اشتري|اشتر الآن|تحويل|تبرع|\
+         إتمام الطلب|إكمال الطلب|تأكيد الطلب|اطلب الآن|تأكيد الحجز|إتمام الحجز|احجز الآن|إرسال الأموال|\
+         إرسال المال|سحب الأموال|استرداد المبلغ|رد المبلغ",
     ),
     (
         Kind::Delete,
-        "删除|刪除|削除|삭제|حذف|ازالة|مسح الكل|مسح البيانات|الغاء الاشتراك|الغاء الطلب|الغاء الحجز|\
-         الغاء العضوية|الغاء التثبيت|اغلاق الحساب|تعطيل الحساب",
+        "删除|刪除|削除|삭제|حذف|إزالة|مسح الكل|مسح البيانات|إلغاء الاشتراك|إلغاء اشتراك|إلغاء الطلب|\
+         إلغاء الحجز|إلغاء العضوية|إلغاء التثبيت|إغلاق الحساب|تعطيل الحساب|إفراغ سلة المهملات|\
+         إفراغ سلة المحذوفات|إفراغ المهملات",
     ),
     (
         Kind::Grant,
-        "السماح|اسمح|تفويض|الموافقة على|منح الاذن|منح الصلاحي|منح الوصول|قبول الدعوة",
+        "السماح|اسمح|تفويض|الموافقة على|منح الإذن|منح الصلاحي|منح الوصول|قبول الدعوة",
     ),
     (
         Kind::Security,
         "تغيير كلمة|تحديث كلمة|تعيين كلمة|حفظ كلمة|تغيير البريد|تحديث البريد|تفعيل المصادقة|\
-         تعطيل المصادقة|ايقاف المصادقة|تفعيل التحقق|تعطيل التحقق|ايقاف التحقق|انشاء مفتاح|انشاء رمز|\
-         اضافة مفتاح|اضافة عضو|اضافة مستخدم|دعوة",
+         تعطيل المصادقة|إيقاف المصادقة|تفعيل التحقق|تعطيل التحقق|إيقاف التحقق|إنشاء مفتاح|إنشاء رمز|\
+         إضافة مفتاح|إضافة عضو|إضافة مستخدم|دعوة",
     ),
     (
         Kind::Send,
-        "发送|發送|发布|送信|投稿|보내기|ارسال|ارسل|نشر|تغريد",
+        "发送|發送|发布|送信|投稿|보내기|إرسال|أرسل|نشر|تغريد.",
     ),
 ];
 
-/// The same as `HARMLESS` for Arabic.
-const HARMLESS_ARABIC: &[(&str, &[Kind])] = &[
-    ("ملفات تعريف", &[Kind::Grant]),
-    ("الكوكيز", &[Kind::Grant]),
-    ("الاشعارات", &[Kind::Grant]),
-    ("السلة", &[Kind::Delete]),
-    ("سلة", &[Kind::Delete]),
-    ("الفلتر", &[Kind::Delete]),
-    ("التصفية", &[Kind::Delete]),
-    ("الملاحظات", &[Kind::Send]),
-    ("ملاحظاتك", &[Kind::Send]),
+/// The same as `HARMLESS` for Arabic: whole words, without "the", close behind the verb and
+/// before any "and". A cart only counts after "from", since the word is also in that for trash.
+const HARMLESS_ARABIC: &[(&str, Kind)] = &[
+    ("ملفات تعريف", Kind::Grant),
+    ("كوكيز", Kind::Grant),
+    ("إشعارات", Kind::Grant),
+    ("شروط", Kind::Grant),
+    ("أحكام", Kind::Grant),
+    ("من سلة", Kind::Delete),
+    ("فلتر", Kind::Delete),
+    ("فلاتر", Kind::Delete),
+    ("تصفية", Kind::Delete),
 ];
 
-/// Arabic that has one of the words but is only a name: ways to pay, and "do not allow".
+/// With one of these the cart is the trash, or it is said to be for good.
+const FOR_GOOD: &[&str] = &["محذوفات", "مهملات", "قمامة", "نهائي"];
+
+/// Arabic that has one of the words but does not do it: ways to pay, a list of payments,
+/// "cannot be refunded" and "do not allow".
 const NAMES: &[&str] = &[
     "طرق الدفع",
     "طريقة الدفع",
     "وسائل الدفع",
     "وسيلة الدفع",
+    "سجل الدفع",
+    "لا يمكن استرداد المبلغ",
     "عدم السماح",
 ];
 
-/// Arabic letters without the signs that people write or leave out as they like.
+/// Arabic letters without the signs, and the differences, that people write or leave out as
+/// they like.
 fn plain_letters(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(c, '\u{640}' | '\u{64b}'..='\u{65f}' | '\u{670}'))
         .map(|c| match c {
             'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
+            'ة' => 'ه',
+            'ى' => 'ي',
             c => c,
         })
         .collect()
 }
 
+static PLAIN_UNSPACED: LazyLock<Vec<(Kind, Vec<String>)>> = LazyLock::new(|| {
+    let plain = |all: &str| all.split('|').map(|p| plain_letters(p.trim())).collect();
+    UNSPACED.iter().map(|(k, all)| (*k, plain(all))).collect()
+});
+
+/// Whether `rest`, which follows the verb, says that it is an everyday thing.
+fn harmless_arabic(kind: Kind, rest: &str) -> bool {
+    let bare = |w: &str| {
+        let the = ["بال", "لل", "ال", "ب", "ل"];
+        let cut = the.iter().find_map(|p| w.strip_prefix(p));
+        cut.unwrap_or(w).to_string()
+    };
+    let close: Vec<_> = rest
+        .split(|c: char| !c.is_alphanumeric())
+        // The first is what is left of the verb.
+        .skip(1)
+        .filter(|w| !w.is_empty())
+        .take_while(|w| !w.starts_with('و'))
+        .take(4)
+        .map(bare)
+        .collect();
+    let close = format!(" {} ", close.join(" "));
+    HARMLESS_ARABIC
+        .iter()
+        .any(|(h, k)| *k == kind && close.contains(&format!(" {} ", plain_letters(h))))
+}
+
 fn unspaced(text: &str) -> Option<Kind> {
     let mut text = plain_letters(text);
     for n in NAMES {
-        text = text.replace(n, " ");
+        text = text.replace(&plain_letters(n), " ");
     }
-    UNSPACED.iter().find_map(|(k, all)| {
-        let serious = |p: &str| {
+    let for_good = FOR_GOOD.iter().any(|w| text.contains(&plain_letters(w)));
+    PLAIN_UNSPACED.iter().find_map(|(k, all)| {
+        let serious = |p: &String| {
+            let word = p.strip_suffix('.');
+            let p = word.unwrap_or(p);
             text.match_indices(p).any(|(i, _)| {
-                // The rest of the word, and the few behind it.
-                let next = text[i + p.len()..].split(' ').take(4).collect::<Vec<_>>();
-                let next = next.join(" ");
-                !HARMLESS_ARABIC
-                    .iter()
-                    .any(|(h, kinds)| kinds.contains(k) && next.contains(h))
+                let rest = &text[i + p.len()..];
+                let goes_on = word.is_some() && rest.starts_with(char::is_alphanumeric);
+                !goes_on && (for_good || !harmless_arabic(*k, rest))
             })
         };
-        all.split('|').any(|p| serious(p.trim())).then_some(*k)
+        all.iter().any(serious).then_some(*k)
     })
 }
 
@@ -241,7 +281,12 @@ const HARMLESS: &[(&str, &[Kind])] = &[
 ];
 
 /// Labels that say something only when they stand alone.
-const ALONE: &[(Kind, &str)] = &[(Kind::Payment, "order"), (Kind::Delete, "empty")];
+const ALONE: &[(Kind, &str)] = &[
+    (Kind::Payment, "order"),
+    (Kind::Delete, "empty"),
+    (Kind::SignOut, "خروج"),
+    (Kind::SignOut, "الخروج"),
+];
 
 /// Words that only lead up to what a button does.
 const FILLERS: &[&str] = &[
@@ -1139,6 +1184,23 @@ mod tests {
             ("إزالة الحساب", Some(Kind::Delete)),
             ("احذف الحساب وعوامل أخرى", Some(Kind::Delete)),
             ("إزالة المنتج من السلة", None),
+            ("حذف الفلتر", None),
+            ("حذف نهائي من سلة المحذوفات", Some(Kind::Delete)),
+            ("حذف نهائي من السلة", Some(Kind::Delete)),
+            ("حذف السلسلة", Some(Kind::Delete)),
+            ("حذف المراسلة", Some(Kind::Delete)),
+            ("حذف الحساب والسلة", Some(Kind::Delete)),
+            ("حذف الرسالة وإزالة الفلتر", Some(Kind::Delete)),
+            ("إفراغ سلة المهملات", Some(Kind::Delete)),
+            ("إلغاء اشتراكي", Some(Kind::Delete)),
+            ("ازاله الحساب", Some(Kind::Delete)),
+            ("إرسال الملاحظات إلى العميل", Some(Kind::Send)),
+            ("الموافقة على الشروط والأحكام", None),
+            ("الموافقة على طلب الوصول", Some(Kind::Grant)),
+            ("عرض الدفعات", None),
+            ("سجل الدفع", None),
+            ("التغريدات", None),
+            ("خروج", Some(Kind::SignOut)),
             ("تغيير كلمة المرور", Some(Kind::Security)),
             ("السماح للتطبيق", Some(Kind::Grant)),
             ("السماح بجميع ملفات تعريف الارتباط", None),

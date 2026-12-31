@@ -774,7 +774,7 @@ async fn guarded_site() -> Site {
                 "<form id=f method=post action=/code><input name=otp maxlength=6 inputmode=numeric autocomplete=one-time-code><button>Verify</button></form>",
             ),
             ("GET", "/ar") => html(
-                "<script>document.title = 'تسجيل الدخول'</script><form id=f method=post action=/ar><input name=u placeholder='البريد أو اسم المستخدم'><button type=button onclick='f.submit()'>التالي</button></form>",
+                "<script>document.title = 'تسجيل الدخول'</script><form id=f method=post action=/ar><input name=u placeholder='البريد أو اسم المستخدم'><button type=button onclick='f.submit()'>دخول</button></form>",
             ),
             ("POST", "/login" | "/ar") => html(&format!(
                 "<title>Sign in</title><p>{}</p><form method=post action=/login><input type=password name=pass><button>Sign in</button></form>",

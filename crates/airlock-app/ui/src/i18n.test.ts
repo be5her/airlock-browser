@@ -46,8 +46,16 @@ test("steps read like words in Arabic too", () => {
   setLang("ar");
   for (const s of ["navigate https://a.test/", 'click [abc1 button "Delete"]', 'type "x" into [qwe12 textbox "To [me]"]', 'wait "Done"', "sign in"])
     expect(bare(said(s)), s).toMatch(/^[\u0600-\u06ff]/);
+  const reads = (s: string) => bare(said(s));
+  expect(reads('check [a1 checkbox "Agree"] off')).toBe('إلغاء تحديد خانة الاختيار "Agree"');
+  expect(reads("click [a1 button]")).toBe("النقر على الزر");
+  expect(reads('press Control+a [a1 textbox "N"]')).toBe('الضغط على Control+a في الحقل "N"');
+  expect(reads("press Enter [a1 textbox]")).toBe("الضغط على Enter في الحقل");
+  expect(reads("press Enter")).toBe("الضغط على Enter");
+  expect(reads("type (hidden) into [a1 textbox]")).toBe("كتابة (مخفي) في الحقل");
   expect(said("you took over")).toContain("خطوة غير معروفة");
-  expect(typeof looked("page")).toBe("string");
+  expect(bare(looked('network (in tab t2) path "a.b"'))).toBe('قراءة البيانات التي حمّلتها الصفحة في علامة التبويب 2 في المسار "a.b"');
+  expect(bare(looked('network path "a.b"'))).toBe('قراءة البيانات التي حمّلتها الصفحة في المسار "a.b"');
 });
 
 test("what the app says in English is translated, and nothing else", () => {
@@ -57,6 +65,16 @@ test("what the app says in English is translated, and nothing else", () => {
   expect(appSays("Your credit balance is too low")).toBe("Your credit balance is too low");
   setLang("en");
   expect(appSays("You ended it")).toBe("You ended it");
+});
+
+test("what a question is about is translated", () => {
+  const files = import.meta.glob<string>("../../../airlock-core/src/*.rs", { query: "?raw", import: "default", eager: true });
+  const rust = Object.values(files).join("\n");
+  setLang("ar");
+  const steps = [...rust.matchAll(/\baction: "([^"]+)"/g), ...rust.matchAll(/"(Press \w+)"/g)].map((m) => m[1]!);
+  expect(steps).toContain("Press Enter");
+  for (const s of steps) if (s !== "navigate") expect(appSays(s), s).not.toBe(s);
+  for (const [, what] of rust.matchAll(/Kind::\w+ => "([a-z ]+)",/g)) expect(appSays(`the user declined ${what}`), what).not.toContain(what);
 });
 
 test("what is translated is still said by the app", () => {

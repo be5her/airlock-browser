@@ -248,7 +248,7 @@ export const AR = {
   "You are also asked before anything else is saved or changed. Expect many questions.":
     "تُسأل أيضًا قبل حفظ أو تغيير أي شيء آخر. توقّع أسئلة كثيرة.",
   "Ask before sensitive steps": "السؤال قبل الخطوات الحساسة",
-  "Ask when sensitive": "السؤال عند الحساسية",
+  "Ask when sensitive": "السؤال للخطوات الحساسة",
   "Pay, delete, send, upload…": "الدفع والحذف والإرسال والرفع…",
   "Agents work freely, but you are asked before they pay, delete, send or publish, upload, sign out, give access or change security.":
     "يعمل الوكلاء بحرية، لكنك تُسأل قبل أن يدفعوا أو يحذفوا أو يرسلوا أو ينشروا أو يرفعوا ملفات أو يسجّلوا الخروج أو يمنحوا الوصول أو يغيّروا إعدادات الأمان.",
@@ -540,7 +540,7 @@ export const AR = {
   "The agent can answer this. To do it yourself, take over.": "يستطيع الوكيل الإجابة عن هذا. لتجيب بنفسك، تولَّ التحكم.",
   "Tabs": "علامات التبويب",
   "Close {name}": "إغلاق {name}",
-  "Forward": "التالي",
+  "Forward": "للأمام",
   "Reload": "إعادة التحميل",
   "This page asks for a file": "تطلب هذه الصفحة ملفًا",
   "{host} gets only what you choose now.": "لا يحصل {host} إلا على ما تختاره الآن.",
@@ -660,7 +660,7 @@ export const AR = {
   "Asked for help": "طلب المساعدة",
   "Asked for help {times}": "طلب المساعدة {times}",
   "Login expired": "انتهت صلاحية الدخول",
-  "{steps} failed": "تعثّر {steps}",
+  "{steps} failed": "تعثّرت {steps}",
   "Show what is affected": "عرض ما تأثر",
   "<b>1 record was changed or damaged after it was written.</b> Do not rely on it.": "<b>عُدّل سجل واحد أو تلف بعد كتابته.</b> لا تعتمد عليه.",
   "<b>{n} records were changed or damaged after they were written.</b> Do not rely on them.":
@@ -816,7 +816,7 @@ export const AR = {
   "Agents may": "المسموح للوكلاء",
   "Last used": "آخر استخدام",
   "Each account opens only on its own sites. If a page tries to lead an agent elsewhere with it, Airlock stops the step and writes it to the history.":
-    "لا يُفتح كل حساب إلا في مواقعه. وإذا حاولت صفحة أن تقود الوكيل به إلى مكان آخر، يوقف Airlock الخطوة ويكتبها في السجل.",
+    "يُفتح كل حساب في مواقعه فقط. وإذا حاولت صفحة أن تقود الوكيل به إلى مكان آخر، يوقف Airlock الخطوة ويكتبها في السجل.",
   "{session} is using it": "قيد الاستخدام في: {session}",
   "A session": "جلسة",
   "Last: {session}, {when}": "الأخيرة: {session}، {when}",

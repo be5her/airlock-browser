@@ -1,6 +1,7 @@
 import type { Digest, Kind, PastSession } from "./api";
 import type { Mark } from "./moments";
 import { count, dayName, hostOf, midnight, searchWords } from "./text";
+import { t } from "./i18n";
 
 /** What must have happened in a session for it to be listed. */
 export type What =
@@ -100,14 +101,14 @@ export function allSites(digests: Iterable<Digest>): string[] {
 /** What the user should know about a session at a glance. */
 export function facts(d: Digest): { mark: Mark; text: string }[] {
   const all: [number, Mark, string][] = [
-    [d.refused, "refused", `You refused ${d.refused}`],
-    [d.allowed, "allowed", `Allowed ${d.allowed}`],
-    [d.unanswered, "unanswered", d.unanswered === 1 ? "No answer came" : `${d.unanswered} without an answer`],
-    [d.stopped, "stopped", `Airlock stopped ${d.stopped}`],
-    [d.tookOver, "took-over", "You steered"],
-    [d.help, "helped", d.help === 1 ? "Asked for help" : `Asked for help ${d.help} times`],
-    [d.login === false ? 1 : 0, "sign-in-failed", "Login expired"],
-    [d.failed, "failed", `${count(d.failed, "step")} failed`],
+    [d.refused, "refused", t("You refused {refused}", { refused: d.refused })],
+    [d.allowed, "allowed", t("Allowed {allowed}", { allowed: d.allowed })],
+    [d.unanswered, "unanswered", d.unanswered === 1 ? t("No answer came") : t("{n} without an answer", { n: d.unanswered })],
+    [d.stopped, "stopped", t("Airlock stopped {stopped}", { stopped: d.stopped })],
+    [d.tookOver, "took-over", t("You steered")],
+    [d.help, "helped", d.help === 1 ? t("Asked for help") : t("Asked for help {times}", { times: count(d.help, "time") })],
+    [d.login === false ? 1 : 0, "sign-in-failed", t("Login expired")],
+    [d.failed, "failed", t("{steps} failed", { steps: count(d.failed, "step") })],
   ];
   return all.filter(([n]) => n > 0).map(([, mark, text]) => ({ mark, text }));
 }

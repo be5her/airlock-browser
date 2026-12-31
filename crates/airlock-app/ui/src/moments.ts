@@ -1,4 +1,7 @@
 import type { Kind, Picture } from "./api";
+import { appSays, lang, spoken, t } from "./i18n";
+import { arabicLook, arabicStep } from "./lang/steps";
+import { plain } from "./text";
 
 export type Event =
   | { type: "act"; steps: string[] }
@@ -37,7 +40,7 @@ const MARKS = [
 ] as const;
 export type Mark = (typeof MARKS)[number];
 
-export const MARK_NAMES: { [m in Mark]: string } = {
+export const MARK_NAMES: { readonly [m in Mark]: string } = spoken({}, {
   damaged: "Changed since it was written",
   refused: "You refused",
   stopped: "Airlock stopped something",
@@ -48,7 +51,7 @@ export const MARK_NAMES: { [m in Mark]: string } = {
   "took-over": "You took over",
   "signed-in": "Signed in with the stored login",
   failed: "Did not work",
-};
+});
 
 /** One thing the agent did, with all that came of it. */
 export interface Moment {
@@ -76,48 +79,54 @@ const VERBS: [RegExp, string][] = [
   [/^(?=(click|type|select|check|press|hover|scroll|wait|back|forward|reload|switch tab|close tab|upload)\b)/, ""],
 ];
 
-/** A step as a person would say it. */
+/** A step as a person would say it. Pages have named what it works on, and agents may have made
+ *  it up, so it has gone through `plain`. */
 export function said(step: string): string {
-  const s = nameless(step);
+  const s = plain(nameless(step));
   const verb = VERBS.find(([r]) => r.test(s));
   // Agents can send any word for a step, also one that sounds like Airlock.
-  if (!verb) return `Unknown step “${s}”`;
-  const t = s.replace(verb[0], verb[1]);
-  return t.charAt(0).toUpperCase() + t.slice(1);
+  if (!verb) return t("Unknown step “{step}”", { step: s });
+  const other = lang() === "ar" && arabicStep(s);
+  if (other) return other;
+  const text = s.replace(verb[0], verb[1]);
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 export function looked(what: string): string {
+  const s = plain(nameless(what));
+  if (lang() === "ar") return arabicLook(s) ?? t("Looked at {what}", { what: s });
   const names = { page: "Read the page", changes: "Looked at what changed", network: "Read the data the page loaded", screenshot: "Took a picture of the page" };
-  const [, mode = "", rest = ""] = /^(\w+)(.*)$/s.exec(nameless(what)) ?? [];
-  return mode in names ? names[mode as keyof typeof names] + rest.replace(/^ find /, ", looking for ") : `Looked at ${what}`;
+  const [, mode = "", rest = ""] = /^(\w+)(.*)$/s.exec(s) ?? [];
+  return mode in names ? names[mode as keyof typeof names] + rest.replace(/^ find /, ", looking for ") : `Looked at ${s}`;
 }
 
 function title(e: Entry | null): string {
   switch (e?.type) {
     case "act": {
       const [first, ...more] = e.steps;
-      return first ? said(first) + (more.length ? ` and ${more.length} more` : "") : "Nothing";
+      if (!first) return t("Nothing");
+      return more.length ? t("{what} and {n} more", { what: said(first), n: more.length }) : said(first);
     }
     case "look":
       return looked(e.what);
     case "took-over":
-      return "You took over";
+      return t("You took over");
     case "gave-back":
-      return "You gave the page back";
+      return t("You gave the page back");
     case "paused":
-      return "You paused the agent";
+      return t("You paused the agent");
     case "went-on":
-      return "You let it go on";
+      return t("You let it go on");
     case "told":
-      return `You: “${e.text}”`;
+      return t("You: “{text}”", { text: plain(e.text) });
     case "said":
-      return `Agent: “${e.text}”`;
+      return t("Agent: “{text}”", { text: plain(e.text) });
     case "closed":
-      return `Closed: ${e.why}`;
+      return t("Closed: {why}", { why: appSays(plain(e.why)) });
     case undefined:
-      return "Cannot be read";
+      return t("Cannot be read");
     default:
-      return "In between";
+      return t("In between");
   }
 }
 
@@ -241,26 +250,26 @@ export interface Then {
 const own = (text: string) => text.split("<page untrusted=")[0]!;
 
 export function pageAt(all: Moment[], n: number): Then {
-  const t: Then = { url: null, title: "", text: null, failed: false, picture: null };
+  const then: Then = { url: null, title: "", text: null, failed: false, picture: null };
   const now = all[n];
   for (const [i, e] of (now?.entries ?? []).entries()) {
-    if (e?.type === "asked" && e.picture) t.picture = { entry: now!.first + i, spot: e.picture.spot };
+    if (e?.type === "asked" && e.picture) then.picture = { entry: now!.first + i, spot: e.picture.spot };
     if (e?.type !== "saw") continue;
-    t.text = e.text;
-    t.failed = e.failed;
+    then.text = e.text;
+    then.failed = e.failed;
     // What it looked at says more than the page as it was before.
-    if (e.image != null) t.picture = { entry: now!.first + i, spot: null };
+    if (e.image != null) then.picture = { entry: now!.first + i, spot: null };
   }
   // Not every result says where it was.
-  for (let i = n; i >= 0 && t.url === null; i--)
+  for (let i = n; i >= 0 && then.url === null; i--)
     for (const e of all[i]!.entries.toReversed()) {
       const url = e?.type === "saw" && /^url: (\S+)$/m.exec(own(e.text))?.[1];
       if (!url) continue;
-      t.url = url;
-      t.title = /^title: (.*)$/m.exec((e as { text: string }).text.slice(own((e as { text: string }).text).length))?.[1] ?? "";
+      then.url = url;
+      then.title = /^title: (.*)$/m.exec((e as { text: string }).text.slice(own((e as { text: string }).text).length))?.[1] ?? "";
       break;
     }
-  return t;
+  return then;
 }
 
 /** The last moment that is not later than `at`. */

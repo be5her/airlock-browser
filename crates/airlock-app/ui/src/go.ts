@@ -2,7 +2,7 @@ import type { Order, PastSession } from "./api";
 import type { HistoryFilters } from "./past";
 
 export type Page = "start" | "questions" | "accounts" | "history" | "settings" | { run: string };
-export type Section = "ai" | "outside" | "passphrase" | "browser" | "history" | "updates";
+export type Section = "ai" | "outside" | "language" | "passphrase" | "browser" | "history" | "updates";
 
 /** Ways from one page of the main window to another. */
 export interface Go {

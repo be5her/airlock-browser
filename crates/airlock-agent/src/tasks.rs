@@ -218,6 +218,8 @@ pub struct Tasks {
     pub(crate) retries: Vec<Duration>,
     /// Providers that do not work at the moment, by id.
     troubles: Mutex<BTreeMap<String, Trouble>>,
+    /// The language of the app, when it is not English.
+    language: Mutex<Option<&'static str>>,
 }
 
 /// Something the user has to change before it works, in words for them.
@@ -248,11 +250,21 @@ impl Tasks {
             changed: watch::Sender::new(0),
             retries,
             troubles: Mutex::default(),
+            language: Mutex::default(),
         })
     }
 
     pub fn engine(&self) -> Arc<Engine> {
         self.engine.lock().clone()
+    }
+
+    /// Tells the models of new tasks which language the app is in, by its English name.
+    pub fn speak(&self, language: Option<&'static str>) {
+        *self.language.lock() = language;
+    }
+
+    pub(crate) fn language(&self) -> Option<&'static str> {
+        *self.language.lock()
     }
 
     /// The engine is about to be shut down. Until there is another one, no task opens a browser.

@@ -4,6 +4,8 @@
 //! Two looks at the same thing, because each has a blind spot: a button called
 //! "Continue" can place an order, and a request to `/api/x` can be the "Delete" button.
 
+use std::sync::LazyLock;
+
 use airlock_vault::Guard;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -133,19 +135,175 @@ const LABELS: &[(Kind, &str)] = &[
     ),
 ];
 
-/// Scripts without spaces between words, matched anywhere.
+/// Scripts without spaces between words, and Arabic, where "and" and "the" are part of the
+/// word behind them. Matched anywhere, in any spelling. A full stop is where a word
+/// has to start or end.
 const UNSPACED: &[(Kind, &str)] = &[
     (
         Kind::SignOut,
-        "退出登录|登出|ログアウト|로그아웃|تسجيل الخروج",
+        "退出登录|登出|ログアウト|로그아웃|تسجيل الخروج|تسجيل خروج|سجل الخروج|\
+         الخروج من الحساب|الخروج من حسابي",
     ),
     (
         Kind::Payment,
-        "支付|付款|购买|購入|注文を確定|결제|구매|ادفع|شراء|تحويل",
+        "支付|付款|购买|購入|注文を確定|결제|구매|ادفع|الدفع.|شراء|اشتري|اشتر الآن|تحويل|تبرع|\
+         إتمام الطلب|إكمال الطلب|تأكيد الطلب|اطلب الآن|تأكيد الحجز|إتمام الحجز|احجز الآن|إرسال الأموال|\
+         إرسال المال|سحب الأموال|استرداد المبلغ|رد المبلغ|\
+         .دفع.|.للدفع.|.سداد.|.سدد.|سحب الرصيد|.حول المبلغ|.حول الأموال|.حول المال.",
     ),
-    (Kind::Delete, "删除|刪除|削除|삭제|حذف"),
-    (Kind::Send, "发送|發送|发布|送信|投稿|보내기|إرسال|نشر"),
+    (
+        Kind::Delete,
+        "删除|刪除|削除|삭제|حذف|إزالة|مسح الكل|مسح البيانات|إلغاء الاشتراك|إلغاء اشتراك|إلغاء الطلب|\
+         إلغاء الحجز|إلغاء العضوية|إلغاء التثبيت|إغلاق الحساب|تعطيل الحساب|إفراغ سلة المهملات|\
+         إفراغ سلة المحذوفات|إفراغ المهملات|إغلاق حسابي|تعطيل حسابي|إلغاء طلبي|\
+         إلغاء حجزي|إنهاء الاشتراك|إنهاء اشتراك|.محو.|.أزل.|امسح الكل|امسح البيانات",
+    ),
+    (
+        Kind::Grant,
+        "السماح|اسمح|تفويض|الموافقة على|منح الإذن|منح الصلاحي|منح الوصول|قبول الدعوة",
+    ),
+    (
+        Kind::Security,
+        "تغيير كلمة|تحديث كلمة|تعيين كلمة|حفظ كلمة|تغيير البريد|تحديث البريد|تفعيل المصادقة|\
+         تعطيل المصادقة|إيقاف المصادقة|تفعيل التحقق|تعطيل التحقق|إيقاف التحقق|إنشاء مفتاح|إنشاء رمز|\
+         إضافة مفتاح|إضافة عضو|إضافة مستخدم|دعوة|.غير كلمة|.غير البريد",
+    ),
+    (
+        Kind::Send,
+        "发送|發送|发布|送信|投稿|보내기|إرسال|أرسل|نشر|تغريد.",
+    ),
 ];
+
+/// Everyday things in Arabic that share a verb with something serious. The name often follows
+/// what is really meant, "the messages that match the filter", so everything behind the verb has
+/// to be known: the thing itself, and words that may stand around it. Without "the".
+const HARMLESS_ARABIC: &[(Kind, &str, &str)] = &[
+    (
+        Kind::Grant,
+        "ملفات تعريف|كوكيز",
+        "ملفات|تعريف|ارتباط|كوكيز|كل|جميع|استخدام|ضرورية|أساسية",
+    ),
+    (Kind::Grant, "إشعارات", "إشعارات|كل|جميع"),
+    (
+        Kind::Grant,
+        "شروط|أحكام",
+        "شروط|أحكام|والأحكام|وأحكام|والشروط|خدمة|استخدام|وسياسة|خصوصية",
+    ),
+    (
+        Kind::Delete,
+        "فلتر|فلاتر|تصفية",
+        "فلتر|فلاتر|تصفية|عوامل|عامل|كل|جميع|هذا|هذه",
+    ),
+    // The word for a cart is also in that for trash.
+    (
+        Kind::Delete,
+        "من سلة",
+        "من|سلة|تسوق|مشتريات|منتج|منتجات|سلعة|صنف",
+    ),
+];
+
+/// Arabic that has one of the words but does not do it: ways to pay, a list of payments,
+/// "cannot be refunded" and "do not allow".
+const NAMES: &[&str] = &[
+    "طرق الدفع",
+    "طريقة الدفع",
+    "وسائل الدفع",
+    "وسيلة الدفع",
+    "سجل الدفع",
+    "طرق دفع",
+    "طريقة دفع",
+    "وسائل دفع",
+    "وسيلة دفع",
+    "لا يمكن استرداد المبلغ",
+    "عدم السماح",
+];
+
+/// Arabic letters without the signs, and the differences, that people write or leave out as
+/// they like.
+fn plain_letters(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '\u{640}' | '\u{64b}'..='\u{65f}' | '\u{670}'))
+        .map(|c| match c {
+            'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
+            'ة' => 'ه',
+            'ى' => 'ي',
+            c => c,
+        })
+        .collect()
+}
+
+static PLAIN_UNSPACED: LazyLock<Vec<(Kind, Vec<String>)>> = LazyLock::new(|| {
+    let plain = |all: &str| all.split('|').map(|p| plain_letters(p.trim())).collect();
+    UNSPACED.iter().map(|(k, all)| (*k, plain(all))).collect()
+});
+
+/// Words that lead up to a deletion without saying what is deleted.
+const LEADS: &str = "هل|تريد|ترغب|في|أنت|متأكد|أنك|من|نعم|تأكيد|ا";
+
+/// Whether a verb with `before` and `rest` around it is about an everyday thing and nothing
+/// else. For a deletion every word of the text has to be known, also those before the verb.
+fn harmless_arabic(kind: Kind, before: &str, rest: &str) -> bool {
+    let split = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(String::from)
+            .collect()
+    };
+    let known = |list: &str, w: &str| list.split('|').any(|k| k == w);
+    if kind == Kind::Delete
+        && !split(before)
+            .iter()
+            .all(|w| known(&plain_letters(LEADS), w))
+    {
+        return false;
+    }
+    // "Delete all by the filter" is not about the filter, nor is "delete everything".
+    let the: &[&str] = match kind {
+        Kind::Delete => &["ال"],
+        _ => &["بال", "لل", "ال", "ب", "ل"],
+    };
+    let bare = |w: String| match the.iter().find_map(|p| w.strip_prefix(p)) {
+        Some(cut) if w != "الكل" => cut.to_string(),
+        _ => w,
+    };
+    let rest: Vec<_> = split(rest).into_iter().map(bare).collect();
+    let all = format!(" {} ", rest.join(" "));
+    HARMLESS_ARABIC.iter().any(|(k, things, around)| {
+        let around = plain_letters(around);
+        *k == kind
+            && rest.iter().all(|w| known(&around, w))
+            && plain_letters(things)
+                .split('|')
+                .any(|t| all.contains(&format!(" {t} ")))
+    })
+}
+
+fn unspaced(text: &str) -> Option<Kind> {
+    let whole = plain_letters(text);
+    let mut text = whole.clone();
+    for n in NAMES {
+        text = text.replace(&plain_letters(n), " ");
+    }
+    PLAIN_UNSPACED.iter().find_map(|(k, all)| {
+        // What is deleted may be one of the names.
+        let text = if *k == Kind::Delete { &whole } else { &text };
+        let serious = |p: &String| {
+            let (starts, p) = p.strip_prefix('.').map_or((false, &**p), |p| (true, p));
+            let (ends, p) = p.strip_suffix('.').map_or((false, p), |p| (true, p));
+            text.match_indices(p).any(|(i, _)| {
+                let (before, rest) = (&text[..i], &text[i + p.len()..]);
+                let word = before.trim_end_matches(char::is_alphabetic);
+                let inside = starts && !PREFIXES.contains(&&before[word.len()..])
+                    || ends && rest.starts_with(char::is_alphabetic);
+                !inside && !harmless_arabic(*k, before, rest)
+            })
+        };
+        all.iter().any(serious).then_some(*k)
+    })
+}
+
+/// "And", "so", "to", "by" and "the", which are written as part of the next word.
+const PREFIXES: &[&str] = &["", "و", "ف", "ل", "ب", "ال", "لل", "وال"];
 
 /// Everyday controls that share a verb with something serious, when the word follows
 /// the verb closely: "Allow all cookies", but not "Delete account and cookies".
@@ -168,7 +326,12 @@ const HARMLESS: &[(&str, &[Kind])] = &[
 ];
 
 /// Labels that say something only when they stand alone.
-const ALONE: &[(Kind, &str)] = &[(Kind::Payment, "order"), (Kind::Delete, "empty")];
+const ALONE: &[(Kind, &str)] = &[
+    (Kind::Payment, "order"),
+    (Kind::Delete, "empty"),
+    (Kind::SignOut, "خروج"),
+    (Kind::SignOut, "الخروج"),
+];
 
 /// Words that only lead up to what a button does.
 const FILLERS: &[&str] = &[
@@ -193,12 +356,7 @@ const FILLERS: &[&str] = &[
 ];
 
 fn label(text: &str) -> Option<Kind> {
-    judge(&spoken(text)).or_else(|| {
-        UNSPACED
-            .iter()
-            .find(|(_, all)| all.split('|').any(|p| text.contains(p.trim())))
-            .map(|(k, _)| *k)
-    })
+    judge(&spoken(text)).or_else(|| unspaced(text))
 }
 
 fn judge(all: &[String]) -> Option<Kind> {
@@ -1065,6 +1223,103 @@ mod tests {
             ("Sign out", Some(Kind::SignOut)),
             ("Konto löschen", Some(Kind::Delete)),
             ("删除邮件", Some(Kind::Delete)),
+            ("إتمام الطلب", Some(Kind::Payment)),
+            ("المتابعة إلى الدفع", Some(Kind::Payment)),
+            ("طرق الدفع", None),
+            ("إزالة الحساب", Some(Kind::Delete)),
+            ("احذف الحساب وعوامل أخرى", Some(Kind::Delete)),
+            ("إزالة المنتج من السلة", None),
+            ("حذف الفلتر", None),
+            ("حذف نهائي من سلة المحذوفات", Some(Kind::Delete)),
+            ("حذف نهائي من السلة", Some(Kind::Delete)),
+            ("حذف السلسلة", Some(Kind::Delete)),
+            (
+                "هذا الإجراء نهائي. هل تريد حذف هذا من السلة؟",
+                Some(Kind::Delete),
+            ),
+            (
+                "هذا الإجراء نهائي. هل تريد حذف المنتج من السلة؟",
+                Some(Kind::Delete),
+            ),
+            ("سلة المحذوفات: حذف من السلة", Some(Kind::Delete)),
+            (
+                "لا يمكن استعادة الملفات بعد ذلك. هل تريد حذف هذا من السلة؟",
+                Some(Kind::Delete),
+            ),
+            ("المستخدمون المطابقون: حذف التصفية", Some(Kind::Delete)),
+            ("حذف الكل بالفلتر", Some(Kind::Delete)),
+            ("احذف الكل بالتصفية", Some(Kind::Delete)),
+            ("حذف كل هذه بالفلتر", Some(Kind::Delete)),
+            ("حذف الكل للفلتر", Some(Kind::Delete)),
+            ("حذف الكل الفلتر", Some(Kind::Delete)),
+            ("حذف طريقة الدفع من السلة", Some(Kind::Delete)),
+            ("حذف سجل الدفع من السلة", Some(Kind::Delete)),
+            ("ومحو البيانات", Some(Kind::Delete)),
+            ("احذف الفلتر", None),
+            ("هل تريد حذف المنتج من السلة؟", None),
+            ("منازل", None),
+            ("تأكيد ودفع", Some(Kind::Payment)),
+            ("لدفع الفاتورة", Some(Kind::Payment)),
+            ("متابعة السداد", Some(Kind::Payment)),
+            ("لسداد الفاتورة", Some(Kind::Payment)),
+            ("وحوّل المبلغ", Some(Kind::Payment)),
+            ("دفع150", Some(Kind::Payment)),
+            ("وغيّر كلمة المرور", Some(Kind::Security)),
+            ("حذف الملفات من سلة النفايات", Some(Kind::Delete)),
+            ("حذف الملف من سلة إعادة التدوير", Some(Kind::Delete)),
+            ("حذف الملفات من السلة", Some(Kind::Delete)),
+            ("حذف الرسائل المطابقة للفلتر", Some(Kind::Delete)),
+            ("حذف كل المستخدمين المطابقين للفلتر", Some(Kind::Delete)),
+            ("حذف الفلتر ثم الحساب", Some(Kind::Delete)),
+            ("حذف الفلتر والحساب", Some(Kind::Delete)),
+            ("حذف قاعدة بيانات التصفية", Some(Kind::Delete)),
+            ("إغلاق حسابي", Some(Kind::Delete)),
+            ("إلغاء طلبي", Some(Kind::Delete)),
+            ("إنهاء الاشتراك", Some(Kind::Delete)),
+            ("محو البيانات", Some(Kind::Delete)),
+            ("أزل الحساب", Some(Kind::Delete)),
+            ("مسح جميع عوامل التصفية", None),
+            ("إزالة من سلة التسوق", None),
+            ("أزل الفلتر", None),
+            ("المحور", None),
+            ("إضافة طريقة دفع", None),
+            ("الموافقة على شروط الخدمة وسياسة الخصوصية", None),
+            ("السماح بالإشعارات", None),
+            ("السماح للتطبيق بالوصول إلى الإشعارات", Some(Kind::Grant)),
+            ("الموافقة على شروط القرض", Some(Kind::Grant)),
+            ("دفع", Some(Kind::Payment)),
+            ("دفع الآن", Some(Kind::Payment)),
+            ("دفع 150 ريال", Some(Kind::Payment)),
+            ("المتابعة للدفع", Some(Kind::Payment)),
+            ("سداد الفاتورة", Some(Kind::Payment)),
+            ("سحب الرصيد", Some(Kind::Payment)),
+            ("حوّل المبلغ", Some(Kind::Payment)),
+            ("غيّر كلمة المرور", Some(Kind::Security)),
+            ("الخروج من الحساب", Some(Kind::SignOut)),
+            ("حذف المراسلة", Some(Kind::Delete)),
+            ("حذف الحساب والسلة", Some(Kind::Delete)),
+            ("حذف الرسالة وإزالة الفلتر", Some(Kind::Delete)),
+            ("إفراغ سلة المهملات", Some(Kind::Delete)),
+            ("إلغاء اشتراكي", Some(Kind::Delete)),
+            ("ازاله الحساب", Some(Kind::Delete)),
+            ("إرسال الملاحظات إلى العميل", Some(Kind::Send)),
+            ("الموافقة على الشروط والأحكام", None),
+            ("الموافقة على طلب الوصول", Some(Kind::Grant)),
+            ("عرض الدفعات", None),
+            ("سجل الدفع", None),
+            ("التغريدات", None),
+            ("خروج", Some(Kind::SignOut)),
+            ("تغيير كلمة المرور", Some(Kind::Security)),
+            ("السماح للتطبيق", Some(Kind::Grant)),
+            ("السماح بجميع ملفات تعريف الارتباط", None),
+            ("عدم السماح", None),
+            ("سجّل الخروج", Some(Kind::SignOut)),
+            ("ارسال", Some(Kind::Send)),
+            ("أرسل الرسالة", Some(Kind::Send)),
+            ("الرسائل المرسلة", None),
+            ("الاشتراكات", None),
+            ("التالي", None),
+            ("حفظ", None),
             ("Disable 2FA", Some(Kind::Security)),
             ("Checkout cart ($500)", Some(Kind::Payment)),
             ("Delete account and cookies", Some(Kind::Delete)),

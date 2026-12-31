@@ -9,7 +9,7 @@ use airlock_core::vault::journal::Health;
 use airlock_core::vault::{Account, Guard, Login, Vault, parse_site};
 use airlock_core::{
     Client, Code, Error, Finish, Kind, Pause, ScreenFrame, Session, SessionInfo, SignedIn,
-    UserInput, data_dir,
+    UserInput,
 };
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -421,9 +421,12 @@ pub async fn export_session(
         .dialog()
         .file()
         .set_parent(&window)
-        .set_title("Save an unencrypted copy")
+        .set_title(
+            app.lang()
+                .pick("Save an unencrypted copy", "حفظ نسخة غير مشفّرة"),
+        )
         .set_file_name(format!("airlock-session-{short}.txt"))
-        .add_filter("Text", &["txt"])
+        .add_filter(app.lang().pick("Text", "نص"), &["txt"])
         .save_file(move |file| drop(tx.send(file)));
     let Some(path) = rx.await.ok().flatten().and_then(|f| f.into_path().ok()) else {
         return Ok(None);
@@ -482,14 +485,16 @@ pub async fn set_passphrase(
 
 #[tauri::command]
 pub fn save_settings(app: State<'_, App>, settings: Settings) -> Answered<()> {
-    let mut settings = settings.checked()?;
-    let mut current = app.settings.lock();
-    // Has its own command.
-    settings.beta_builds = current.beta_builds;
-    settings
-        .save(&data_dir())
-        .map_err(|e| format!("The settings could not be saved: {e}"))?;
-    *current = settings;
+    let settings = settings.checked()?;
+    app.change_settings(|s| {
+        // These have their own commands.
+        let (beta_builds, language) = (s.beta_builds, s.language);
+        *s = Settings {
+            beta_builds,
+            language,
+            ..settings
+        };
+    })?;
     app.problems.lock().settings = None;
     Ok(())
 }
@@ -524,17 +529,7 @@ pub fn open_release(app: State<'_, App>) -> Answered<()> {
 
 #[tauri::command]
 pub async fn set_beta_builds(handle: AppHandle, app: State<'_, App>, on: bool) -> Answered<()> {
-    {
-        let mut current = app.settings.lock();
-        let changed = Settings {
-            beta_builds: on,
-            ..current.clone()
-        };
-        changed
-            .save(&data_dir())
-            .map_err(|e| format!("The settings could not be saved: {e}"))?;
-        *current = changed;
-    }
+    app.change_settings(|s| s.beta_builds = on)?;
     if !on {
         app.updates.drop_beta();
     }

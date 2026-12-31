@@ -25,6 +25,7 @@ rustls.workspace = true
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true
+sys-locale = "0.3.2"
 tauri = { version = "2", features = ["image-png", "tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"

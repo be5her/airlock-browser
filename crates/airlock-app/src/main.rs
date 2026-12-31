@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod commands;
+mod lang;
 mod notice;
 mod settings;
 mod tasks;
@@ -28,6 +29,7 @@ use tauri::{
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
+use lang::Lang;
 use settings::Settings;
 
 struct SigningIn {
@@ -84,6 +86,22 @@ struct App {
 impl App {
     fn engine(&self) -> Arc<Engine> {
         self.running.lock().engine.clone()
+    }
+
+    fn lang(&self) -> Lang {
+        Lang::of(&self.settings.lock())
+    }
+
+    /// Changes the settings if they can be saved.
+    fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let mut current = self.settings.lock();
+        let mut changed = current.clone();
+        change(&mut changed);
+        changed
+            .save(&data_dir())
+            .map_err(|e| format!("The settings could not be saved: {e}"))?;
+        *current = changed;
+        Ok(())
     }
 
     fn watch(&self, task: Option<(u32, AbortHandle)>) {
@@ -314,9 +332,12 @@ fn setup(app: &AppHandle, background: bool) -> Result<(), Box<dyn std::error::Er
     let (settings, problem) = Settings::load(&data_dir());
     let first = settings.clone();
     let (running, link) = tauri::async_runtime::block_on(async { start(first, Engine::new) });
-    tray::build(app)?;
+    let lang = Lang::of(&settings);
+    tray::build(app, lang)?;
+    let tasks = Tasks::new(running.engine.clone());
+    tasks.speak(lang.for_models());
     app.manage(App {
-        tasks: Tasks::new(running.engine.clone()),
+        tasks,
         attached: Mutex::default(),
         note: Mutex::default(),
         approvals: running.engine.config().approvals.clone(),
@@ -336,7 +357,7 @@ fn setup(app: &AppHandle, background: bool) -> Result<(), Box<dyn std::error::Er
     });
     // Made in advance, so that a question appears at once.
     window(app, APPROVALS, "approvals.html", |b| {
-        b.title("Airlock needs your answer")
+        b.title(lang::asks_title(lang))
             .inner_size(500.0, 680.0)
             .min_inner_size(420.0, 480.0)
             .always_on_top(true)
@@ -456,6 +477,8 @@ fn main() {
             commands::install_update,
             commands::open_release,
             commands::set_beta_builds,
+            lang::language,
+            lang::set_language,
             tasks::tasks,
             tasks::task_view,
             tasks::past_tasks,

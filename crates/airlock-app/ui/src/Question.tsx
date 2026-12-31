@@ -4,6 +4,7 @@ import { Icon } from "./icons";
 import { headOf, kindOf } from "./kinds";
 import { plain, size } from "./text";
 import { Band, Btn, Confirm, Glass, Link, type Task, useTask } from "./ui";
+import { appSays, rich, t } from "./i18n";
 
 /** Long enough that a click meant for something else does not answer. */
 const PAUSE = 700;
@@ -78,14 +79,14 @@ function Crop({ id, most }: { id: number; most: number }) {
       type="button"
       className="pic"
       aria-expanded={whole}
-      aria-label={whole ? "Show only the part around it" : "Show the whole picture of the page"}
-      title={whole ? "Show less" : "Show the whole page"}
+      aria-label={whole ? t("Show only the part around it") : t("Show the whole picture of the page")}
+      title={whole ? t("Show less") : t("Show the whole page")}
       onClick={() => setWhole(!whole)}
     >
       <div ref={box} style={{ height: natural ? high : 0 }}>
         <img
           src={`data:image/jpeg;base64,${picture.data}`}
-          alt="The page when the agent asked"
+          alt={t("The page when the agent asked")}
           style={{ width: w * scale, left: -x, top: -y }}
           onLoad={(e) => setNatural([e.currentTarget.naturalWidth || 1, e.currentTarget.naturalHeight || 1])}
         />
@@ -107,17 +108,17 @@ export function Address({ url }: { url: string }) {
 export function PageFacts({ page, action, big }: { page: Pending["page"]; action: string; big?: boolean }) {
   const { label, fields, context } = page;
   if (!label && !context && !fields.length) return null;
-  const what = /^(click|press|tap|submit)/i.test(action) ? "Button" : "Field";
+  const what = /^(click|press|tap|submit)/i.test(action) ? t("Button") : t("Field");
   return (
     <dl className="f" dir="auto">
       {fields.map(([name, value], i) => (
         <div key={i}>
-          <dt>{plain(name) || "(no name)"}</dt>
-          <dd dir="auto">{plain(value) || "(empty)"}</dd>
+          <dt>{plain(name) || t("(no name)")}</dt>
+          <dd dir="auto">{plain(value) || t("(empty)")}</dd>
         </div>
       ))}
       {label && <div><dt>{what}</dt><dd dir="auto" className={big && label.length < 40 ? "big" : ""}>{plain(label)}</dd></div>}
-      {context && <div><dt>Around it</dt><dd dir="auto">{plain(context)}</dd></div>}
+      {context && <div><dt>{t("Around it")}</dt><dd dir="auto">{plain(context)}</dd></div>}
     </dl>
   );
 }
@@ -131,7 +132,7 @@ function useNow(every: number) {
   return now;
 }
 
-const brief = (s: number) => (s < 60 ? `${Math.max(s, 0)} s` : `${Math.floor(s / 60)} min`);
+const brief = (s: number) => (s < 60 ? t("{s} s", { s: Math.max(s, 0) }) : t("{m} min", { m: Math.floor(s / 60) }));
 
 /** How long the agent has waited. */
 export function Waited({ q }: { q: Pending }) {
@@ -148,8 +149,9 @@ function Late({ q }: { q: Pending }) {
   const left = q.left === null ? null : Math.max(0, Math.round(q.left - (now - from.current.at) / 1000));
   return (
     <Band kind="warn" icon="hist">
-      <b>The agent stopped waiting.</b> Your answer still counts if it tries again
-      {left === null ? " soon" : <> within <b>{Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}</b></>}.
+      {left === null
+        ? rich("<b>The agent stopped waiting.</b> Your answer still counts if it tries again soon.")
+        : rich("<b>The agent stopped waiting.</b> Your answer still counts if it tries again within <b>{time}</b>.", { time: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` })}
     </Band>
   );
 }
@@ -162,27 +164,27 @@ export function QuestionBody({ q, form, open }: {
   open?: () => void;
 }) {
   const kind = kindOf(q.kind);
-  const host = plain(q.host) || "a page without an address";
+  const host = plain(q.host) || t("a page without an address");
   const inside = q.inside && plain(q.inside);
   const { label, fields, context } = q.page;
   const says = q.message ?? (form === "side" ? null : q.writes);
   const side = form === "side";
   const list = form === "list";
-  const did = plain(q.action);
+  const did = appSays(plain(q.action));
   const short = plain(label).slice(0, 80) + (plain(label).length > 80 ? "…" : "");
   const step = <>{did.charAt(0).toUpperCase() + did.slice(1)}{short && <> “<bdi>{short}</bdi>”</>}</>;
   const own = (
     <dl className="kv">
-      {q.kind !== "handoff" && <><dt>Step</dt><dd><b>{step}</b></dd></>}
-      <dt>Address</dt><dd className="mono" dir="ltr"><Address url={q.url} /></dd>
-      {inside && <><dt>Inside</dt><dd>{inside}, as a frame</dd></>}
-      {list && <><dt>Account</dt><dd>{q.account ? plain(q.account) : "None"}</dd></>}
-      {list && q.goal && <><dt>Task</dt><dd dir="auto">{plain(q.goal)}</dd></>}
-      {list && <><dt>Agent</dt><dd>{q.task ? "Yours, in Airlock" : `${plain(q.agent ?? "") || "Unknown"}, from outside`}</dd></>}
+      {q.kind !== "handoff" && <><dt>{t("Step")}</dt><dd><b>{step}</b></dd></>}
+      <dt>{t("Address")}</dt><dd className="mono" dir="ltr"><Address url={q.url} /></dd>
+      {inside && <><dt>{t("Inside")}</dt><dd>{t("{site}, as a frame", { site: inside })}</dd></>}
+      {list && <><dt>{t("Account")}</dt><dd>{q.account ? plain(q.account) : t("None")}</dd></>}
+      {list && q.goal && <><dt>{t("Task")}</dt><dd dir="auto">{plain(q.goal)}</dd></>}
+      {list && <><dt>{t("Agent")}</dt><dd>{q.task ? t("Yours, in Airlock") : t("{agent}, from outside", { agent: plain(q.agent ?? "") || t("Unknown") })}</dd></>}
     </dl>
   );
   const agent = says && (
-    <Glass who="The agent writes" icon="agent"><p className="said" dir="auto">{plain(says)}</p></Glass>
+    <Glass who={t("The agent writes")} icon="agent"><p className="said" dir="auto">{plain(says)}</p></Glass>
   );
   return (
     <>
@@ -190,29 +192,29 @@ export function QuestionBody({ q, form, open }: {
       <div className="qh">
         <span className="ic-b ask"><Icon name={kind.icon} /></span>
         <div>
-          <div className="s b m2">{kind.name}</div>
+          <div className="s b m2">{t(kind.name)}</div>
           <h2 className="h2">{headOf(q)}</h2>
         </div>
       </div>
       {inside && (
         <div className="row s m2 wrap">
           <span className="nest"><Icon name="globe" />{inside} <span className="nest"><b>{host}</b></span></span>
-          {!side && "a frame inside the site"}
+          {!side && t("a frame inside the site")}
         </div>
       )}
       {form === "window" && (
         <div className="row s m2 meta">
-          <span className="row"><Icon name="key" /><b>{q.account ? plain(q.account) : "No account"}</b></span>
+          <span className="row"><Icon name="key" /><b>{q.account ? plain(q.account) : t("No account")}</b></span>
           <span className="row min0">
             <Icon name="agent" />
-            <span className="el" dir="auto">{plain(q.goal) || "A task without a goal"}{!q.task && <>, from {plain(q.agent ?? "") || "an unknown agent"}</>}</span>
+            <span className="el" dir="auto">{plain(q.goal) || t("A task without a goal")}{!q.task && t(", from {agent}", { agent: plain(q.agent ?? "") || t("an unknown agent") })}</span>
           </span>
         </div>
       )}
-      {kind.note && <p className="s m2">{kind.note}</p>}
+      {kind.note && <p className="s m2">{t(kind.note)}</p>}
       {q.files.length > 0 && (
         <div className="leaves">
-          <div className="s b">{q.files.length === 1 ? "This file leaves" : "These files leave"} your computer</div>
+          <div className="s b">{q.files.length === 1 ? t("This file leaves your computer") : t("These files leave your computer")}</div>
           {q.files.map((f) => (
             <div className="row" key={f.path}>
               <Icon name="file" />
@@ -227,7 +229,7 @@ export function QuestionBody({ q, form, open }: {
       )}
       <div className={list ? "qtwo" : "qone"}>
         {(label || context || fields.length > 0 || !side) && (
-          <Glass who={`${inside ? `${host} and ${inside} show` : `${host} shows`}`} flush>
+          <Glass who={inside ? t("{host} and {inside} show", { host, inside }) : t("{host} shows", { host })} flush>
             {!side && <Crop id={q.id} most={list ? 200 : 124} />}
             <div className="in0"><PageFacts page={q.page} action={q.action} big /></div>
           </Glass>
@@ -235,7 +237,7 @@ export function QuestionBody({ q, form, open }: {
         <div className="qone">
           {agent}
           {own}
-          {list && open && <div><Link onClick={open}>Open the session</Link></div>}
+          {list && open && <div><Link onClick={open}>{t("Open the session")}</Link></div>}
         </div>
       </div>
     </>
@@ -254,29 +256,29 @@ export function Answers({ q, by, wide, open, steering }: {
   const [asking, setAsking] = useState(false);
   const off = !by.ready;
   const kind = (k: string) => (off ? "off " : "") + k;
-  const failed = by.task.error && <Band kind="no" icon="warn" alert>{by.task.error}</Band>;
+  const failed = by.task.error && <Band kind="no" icon="warn" alert>{appSays(plain(by.task.error))}</Band>;
   if (q.kind === "handoff")
     return (
       <>
         {failed}
-        {open && !steering && <Btn kind={kind(off ? "lg" : "pri lg")} icon="hand" disabled={off} onClick={open}>Open the page</Btn>}
+        {open && !steering && <Btn kind={kind(off ? "lg" : "pri lg")} icon="hand" disabled={off} onClick={open}>{t("Open the page")}</Btn>}
         <div className="two">
-          <Btn kind={kind("")} icon="x" disabled={off} onClick={() => by.answer("deny")}>I won't do this</Btn>
-          <Btn kind={kind(steering ? "you" : "")} icon="ok" disabled={off} onClick={() => by.answer("allow-once")}>Done, go on</Btn>
+          <Btn kind={kind("")} icon="x" disabled={off} onClick={() => by.answer("deny")}>{t("I won't do this")}</Btn>
+          <Btn kind={kind(steering ? "you" : "")} icon="ok" disabled={off} onClick={() => by.answer("allow-once")}>{t("Done, go on")}</Btn>
         </div>
       </>
     );
   const all = q.kind && kindOf(q.kind).all;
   const every = all && (
-    <Btn kind={kind(wide ? "qt" : "qt sm")} disabled={off} onClick={() => setAsking(true)}>{all[0]} here…</Btn>
+    <Btn kind={kind(wide ? "qt" : "qt sm")} disabled={off} onClick={() => setAsking(true)}>{t("{what} here…", { what: t(all[0]) })}</Btn>
   );
   return (
     <>
       {failed}
-      {steering && <p className="s m2">Allowing this gives the page back to the agent.</p>}
+      {steering && <p className="s m2">{t("Allowing this gives the page back to the agent.")}</p>}
       <div className={wide ? "row" : "two"}>
-        <Btn kind={kind("lg")} icon="x" disabled={off} onClick={() => by.answer("deny")}>Don't allow</Btn>
-        <Btn kind={kind(off ? "lg" : "pri lg")} icon="ok" disabled={off} onClick={() => by.answer("allow-once")}>Allow once</Btn>
+        <Btn kind={kind("lg")} icon="x" disabled={off} onClick={() => by.answer("deny")}>{t("Don't allow")}</Btn>
+        <Btn kind={kind(off ? "lg" : "pri lg")} icon="ok" disabled={off} onClick={() => by.answer("allow-once")}>{t("Allow once")}</Btn>
         {wide && every && <><span className="sp" />{every}</>}
       </div>
       {!wide && every}
@@ -284,18 +286,18 @@ export function Answers({ q, by, wide, open, steering }: {
         <Confirm
           close={() => setAsking(false)}
           ask={{
-            title: `${all[0]} at ${plain(q.host)}?`,
+            title: t("{what} at {host}?", { what: t(all[0]), host: plain(q.host) }),
             about: (
               <>
                 <p>
-                  Airlock will not ask again about <b>{all[1]}</b> on this site until this session ends. Everything else still asks.
+                  {rich("Airlock will not ask again about <b>{what}</b> on this site until this session ends. Everything else still asks.", { what: t(all[1]) })}
                 </p>
-                <p className="row s m2"><Icon name="hist" />Each one is still written to the history.</p>
+                <p className="row s m2"><Icon name="hist" />{t("Each one is still written to the history.")}</p>
               </>
             ),
-            yes: all[0],
+            yes: t(all[0]),
             icon: kindOf(q.kind).icon,
-            no: "Back",
+            no: t("Back"),
             onYes: () => by.answer("allow-session"),
           }}
         />

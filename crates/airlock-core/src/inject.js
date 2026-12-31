@@ -554,13 +554,13 @@
     const text = all.filter((el) => /^(text|email|tel|number|url|)$/.test(el.type) || el.type === 'password');
     const short = text.filter((el) => el.maxLength === 1);
     const isCode = (el) => auto(el).includes('one-time-code')
-      || (/otp|2fa|mfa|two.?factor|one.?time|verification|authenticat|security.?code|passcode|\bcode\b/i.test(about(el)) && !/zip|post|promo|coupon|country|area/i.test(about(el))
+      || (/otp|2fa|mfa|two.?factor|one.?time|verification|authenticat|security.?code|passcode|\bcode\b|(رمز|كود) (التحقق|التأكيد|الأمان)/i.test(about(el)) && !/zip|post|promo|coupon|country|area/i.test(about(el))
         && ((el.maxLength > 0 && el.maxLength <= 10) || el.inputMode === 'numeric' || /^(tel|number)$/.test(el.type)));
     const out = (stage, more) => ({ stage, host: location.hostname, ...more });
     const button = (form, field) => {
       const near = buttons.filter((b) => usable(b) && (form ? b.form === form || form.contains(b) : true));
       const b = near.find((b) => b.type === 'submit' && b.form)
-        || near.find((b) => /^(log|sign).?(in|on)\b|^(next|continue|submit|verify|confirm|anmelden|weiter|suivant|continuar|siguiente|avanti)\b/i.test((nameOf(b) || b.value || '').trim()));
+        || near.find((b) => /^(log|sign).?(in|on)\b|^(next|continue|submit|verify|confirm|anmelden|weiter|suivant|continuar|siguiente|avanti)\b|^(تسجيل الدخول|سجّ?ل الدخول|(ال)?دخول|التالي|(ال)?متابعة|استمرار|تأكيد|(ال)?تحقق|إرسال)(\s|$)/i.test((nameOf(b) || b.value || '').trim()));
       return b && b !== field ? idOf(b) : 0;
     };
     const passwords = text.filter((el) => el.type === 'password' && !isCode(el) && el.maxLength !== 1);
@@ -576,8 +576,8 @@
     if (code.length) return out('code', { code: code.map(idOf), button: button(code[0].form, code[0]) });
     const page = `${location.pathname} ${text[0]?.form ? attr(text[0].form, 'action') || '' : ''} ${document.title}`;
     const u = text.find((el) => auto(el).includes('username'))
-      || (/log.?in|sign.?in|log.?on|auth|sso|session|anmeld|connexion|acceso/i.test(page)
-        && text.find((el) => el.type === 'email' || /user|login|identifier|e-?mail|account.?(name|id)/i.test(about(el))));
+      || (/log.?in|sign.?in|log.?on|auth|sso|session|anmeld|connexion|acceso|تسجيل الدخول/i.test(page)
+        && text.find((el) => el.type === 'email' || /user|login|identifier|e-?mail|account.?(name|id)|اسم المستخدم|البريد/i.test(about(el))));
     return u ? out('user', { user: idOf(u), button: button(u.form, u) }) : out('none');
   };
 

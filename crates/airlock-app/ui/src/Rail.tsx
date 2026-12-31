@@ -2,15 +2,15 @@ import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "re
 import type { Page } from "./go";
 import { Icon, type IconName, Porthole, Triangle } from "./icons";
 import { fit, type Run } from "./runs";
-import { count } from "./text";
 import { arrows, Btn } from "./ui";
+import { count, listOf, type Noun, t } from "./i18n";
 
 /** Height of one session and of the line below them, wide, narrow and in the smallest window. */
 const HIGH = { wide: [66, 44], narrow: [92, 34], small: [68, 27] } as const;
 /** Height of "Running" above them. */
 const HEAD = 27;
 
-const describe = (r: Run) => `${r.name}, ${r.account ?? "no account"}, ${r.says}`;
+const describe = (r: Run) => listOf([r.name, r.account ?? t("no account"), r.says]);
 
 function Cell({ r, narrow, on, open }: { r: Run; narrow: boolean; on: boolean; open: () => void }) {
   const state = <i className={r.state}>{r.says}</i>;
@@ -33,7 +33,7 @@ function Cell({ r, narrow, on, open }: { r: Run; narrow: boolean; on: boolean; o
       ) : (
         <span className="tx">
           <span className="nm" dir="auto">{r.name}</span>
-          <span className="mt"><span>{r.account ?? "No account"},</span> {state}</span>
+          <span className="mt"><span><bdi>{r.account ?? t("No account")}</bdi>{t(", ")}</span>{state}</span>
         </span>
       )}
     </button>
@@ -53,16 +53,16 @@ function Everything({ all, open, close, at }: { all: Run[]; open: (r: Run) => vo
       document.removeEventListener("focusin", away);
     };
   }, [close]);
-  const n = (state: Run["state"], word: string) => {
+  const n = (state: Run["state"], one: Noun, many: string = one) => {
     const k = all.filter((r) => r.state === state).length;
-    return k ? `${k} ${word}` : "";
+    return k ? count(k, one, many) : "";
   };
   return (
     <div
       className="everything"
       ref={box}
       role="dialog"
-      aria-label="All sessions"
+      aria-label={t("All sessions")}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
           e.stopPropagation();
@@ -73,9 +73,9 @@ function Everything({ all, open, close, at }: { all: Run[]; open: (r: Run) => vo
       <div className="row head">
         <div className="grow">
           <h2 className="h3">{count(all.length, "session")}</h2>
-          <p className="s m2">{[n("ask", "ask you"), n("err", "stopped"), n("work", "working"), n("idle", "idle"), n("end", "over")].filter(Boolean).join(", ")}</p>
+          <p className="s m2">{listOf([n("ask", "asks you", "ask you"), n("err", "stopped"), n("work", "working"), n("idle", "idle"), n("end", "over")])}</p>
         </div>
-        <Btn kind="sm qt" icon="x" label="Close" onClick={close} />
+        <Btn kind="sm qt" icon="x" label={t("Close")} onClick={close} />
       </div>
       <div className="scroll">
         {all.map((r) => <Cell key={r.key} r={r} narrow={false} on={r.key === at} open={() => { close(); open(r); }} />)}
@@ -120,7 +120,7 @@ export function Rail({ runs, page, narrow, small, questions, warning, update, go
       type="button"
       className={`nav ${page === to ? "on" : ""} ${below ? "prov" : ""}`}
       aria-current={page === to ? "page" : undefined}
-      title={below && warning ? `${name}. ${warning.lines.join(", ")}` : undefined}
+      title={below && warning ? `${name}. ${listOf(warning.lines)}` : undefined}
       onClick={() => go(to)}
     >
       <Icon name={icon} />
@@ -128,21 +128,21 @@ export function Rail({ runs, page, narrow, small, questions, warning, update, go
       {extra}
     </button>
   );
-  const others = [n("err") && `${n("err")} stopped`, n("work") && `${n("work")} working`, n("idle") && `${n("idle")} idle`, n("end") && `${n("end")} over`];
+  const others = ([["err", "stopped"], ["work", "working"], ["idle", "idle"], ["end", "over"]] as const).map(([state, word]) => n(state) > 0 && count(n(state), word, word));
   return (
-    <nav className={`rail ${narrow ? "nar" : "wide"}`} aria-label="Main">
-      {nav("start", "start", "Start")}
-      {nav("questions", "ask", "Questions", <span role="status" className="count">{questions > 0 && <b className="ct">{questions}</b>}</span>)}
+    <nav className={`rail ${narrow ? "nar" : "wide"}`} aria-label={t("Main")}>
+      {nav("start", "start", t("Start"))}
+      {nav("questions", "ask", t("Questions"), <span role="status" className="count">{questions > 0 && <b className="ct">{questions}</b>}</span>)}
       <div className="sep" />
       <div className="rl" ref={list} onKeyDown={arrows}>
-        {!narrow && <div className="rh">{runs.length ? <>Running<span>{runs.length}</span></> : "No agent is working"}</div>}
+        {!narrow && <div className="rh">{runs.length ? <>{t("Running")}<span>{runs.length}</span></> : t("No agent is working")}</div>}
         {seen.map((r) => <Cell key={r.key} r={r} narrow={narrow} on={r.key === at} open={() => go({ run: r.key })} />)}
         {rest.length > 0 && (
           <button type="button" data-row className={asks ? "more ask" : "more"} aria-expanded={all} onClick={() => setAll(!all)}>
-            {narrow ? (asks ? `+${asks} ${asks === 1 ? "asks" : "ask"} you` : `+${rest.length} more`) : (
+            {narrow ? (asks ? `+${count(asks, "asks you", "ask you")}` : `+${count(rest.length, "more", "more")}`) : (
               <>
-                <b>{asks ? `${asks} more ${asks === 1 ? "asks" : "ask"} you` : `${rest.length} more`}</b>
-                <span>{others.filter(Boolean).join(", ")}</span>
+                <b>{asks ? count(asks, "more asks you", "more ask you") : count(rest.length, "more", "more")}</b>
+                <span>{listOf(others)}</span>
               </>
             )}
           </button>
@@ -151,10 +151,10 @@ export function Rail({ runs, page, narrow, small, questions, warning, update, go
       {all && <Everything all={runs} at={at} close={() => setAll(false)} open={(r) => go({ run: r.key })} />}
       <div className="sep" />
       {update}
-      {nav("accounts", "key", "Accounts")}
-      {nav("history", "hist", "History")}
+      {nav("accounts", "key", t("Accounts"))}
+      {nav("history", "hist", t("History"))}
       {nav(
-        "settings", "set", "Settings",
+        "settings", "set", t("Settings"),
         warning && <Triangle full={warning.stopped > 0} />,
         warning && warning.lines.map((l, i) => <small key={l} className={i ? "b" : ""}>{l}</small>),
       )}

@@ -8,11 +8,12 @@ import { facts } from "./past";
 import { Address, PageFacts } from "./Question";
 import { course } from "./lines";
 import {
-  type Entry, MARK_NAMES, type Mark, type Moment, momentOf, moments, nameless, neighbour, select, type Show, pageAt, wordsIn,
+  type Entry, MARK_NAMES, type Mark, type Moment, momentOf, moments, neighbour, said, select, type Show, pageAt, wordsIn,
 } from "./moments";
-import { count, dayName, lasted, plain, searchWords, timeOf } from "./text";
+import { dayName, lasted, plain, searchWords, timeOf } from "./text";
 import { ThenPage } from "./Then";
 import { Band, Btn, Link, Marked, Search, Seg, Tag, useAsking, useMedia, useTask } from "./ui";
+import { appSays, count, listOf, rich, spoken, t, type Text } from "./i18n";
 
 /** How a mark looks: its colour and its picture. */
 export const MARKS: { [m in Mark]: { tag: string; icon: IconName } } = {
@@ -31,11 +32,12 @@ export const MARKS: { [m in Mark]: { tag: string; icon: IconName } } = {
 export const Facts = ({ d }: { d: Digest }) =>
   facts(d).map((f) => <Tag key={f.mark} kind={MARKS[f.mark].tag} icon={MARKS[f.mark].icon}>{f.text}</Tag>);
 
-const SEALS: { [s in Health["state"]]: { tag: string; icon: IconName; text: string; about: string } } = {
-  whole: { tag: "ok", icon: "shield", text: "Record unchanged", about: "This record is complete and unchanged." },
-  open: { tag: "ok", icon: "shield", text: "Unchanged so far", about: "Still being written. Unchanged so far." },
-  "cut-short": { tag: "warn", icon: "hist", text: "End may be missing", about: "This record ended without being closed, so its last steps may be missing." },
-  altered: { tag: "no", icon: "warn", text: "Record was altered", about: "Somebody changed this record after it was written." },
+const seal = (tag: string, icon: IconName, texts: { text: Text; about: Text }) => spoken({ tag, icon }, texts);
+const SEALS: { [s in Health["state"]]: ReturnType<typeof seal> } = {
+  whole: seal("ok", "shield", { text: "Record unchanged", about: "This record is complete and unchanged." }),
+  open: seal("ok", "shield", { text: "Unchanged so far", about: "Still being written. Unchanged so far." }),
+  "cut-short": seal("warn", "hist", { text: "End may be missing", about: "This record ended without being closed, so its last steps may be missing." }),
+  altered: seal("no", "warn", { text: "Record was altered", about: "Somebody changed this record after it was written." }),
 };
 
 /** The picture and the colour of a moment in the list. */
@@ -69,31 +71,31 @@ function About({ e, found, question }: {
   const words = (s: string) => <Marked text={plain(s)} words={found} />;
   switch (e?.type) {
     case undefined:
-      return <div className="part no"><b className="row"><Icon name="warn" />Cannot be read</b><p className="s">This was changed since it was written, so nobody can tell what it said.</p></div>;
+      return <div className="part no"><b className="row"><Icon name="warn" />{t("Cannot be read")}</b><p className="s">{t("This was changed since it was written, so nobody can tell what it said.")}</p></div>;
     case "act":
       // A single step is the title already.
       return e.steps.length > 1 && (
         <div className="part">
-          <b>{e.steps.length} steps at once</b>
-          <ol>{e.steps.map((s, i) => <li key={i} dir="auto">{words(nameless(s))}</li>)}</ol>
+          <b>{t("{steps} at once", { steps: count(e.steps.length, "step") })}</b>
+          <ol>{e.steps.map((s, i) => <li key={i} dir="auto"><Marked text={said(s)} words={found} /></li>)}</ol>
         </div>
       );
     case "told":
     case "said":
-      return <div className="part"><b className="row"><Icon name={e.type === "told" ? "text" : "agent"} />{e.type === "told" ? "You wrote" : "The agent wrote"}</b><p className="said" dir="auto">{words(e.text)}</p></div>;
+      return <div className="part"><b className="row"><Icon name={e.type === "told" ? "text" : "agent"} />{e.type === "told" ? t("You wrote") : t("The agent wrote")}</b><p className="said" dir="auto">{words(e.text)}</p></div>;
     case "asked": {
       const { page } = e;
       return (
         <div className="part wide">
           <b className="row"><Icon name={kindOf(e.kind).icon} />{headOf(e)}</b>
           <dl className="kv">
-            {e.kind !== "handoff" && <><dt>Step</dt><dd dir="auto">{words(e.action)}</dd></>}
-            {e.inside && <><dt>Inside</dt><dd>{plain(e.inside)}, as a frame</dd></>}
-            {e.message && <><dt>Agent</dt><dd dir="auto">“{words(e.message)}”</dd></>}
-            {e.files.map((f) => <div key={f} className="pair"><dt>File</dt><dd dir="ltr">{words(f)}</dd></div>)}
+            {e.kind !== "handoff" && <><dt>{t("Step")}</dt><dd dir="auto"><Marked text={appSays(plain(e.action))} words={found} /></dd></>}
+            {e.inside && <><dt>{t("Inside")}</dt><dd>{t("{site}, as a frame", { site: plain(e.inside) })}</dd></>}
+            {e.message && <><dt>{t("Agent")}</dt><dd dir="auto">“{words(e.message)}”</dd></>}
+            {e.files.map((f) => <div key={f} className="pair"><dt>{t("File")}</dt><dd dir="ltr">{words(f)}</dd></div>)}
           </dl>
           {(page.label || page.context || page.fields.length > 0) && (
-            <section className="gl"><div className="who"><Icon name="globe" /><span>{plain(e.host)} showed</span></div><div className="in0"><PageFacts page={page} action={e.action} /></div></section>
+            <section className="gl"><div className="who"><Icon name="globe" /><span>{t("{host} showed", { host: plain(e.host) })}</span></div><div className="in0"><PageFacts page={page} action={e.action} /></div></section>
           )}
         </div>
       );
@@ -101,28 +103,28 @@ function About({ e, found, question }: {
     case "answered": {
       const help = e.kind === "handoff";
       const verdict = {
-        allowed: help ? "You did what it asked for" : e.lasting ? "You allowed this for the whole session" : "You allowed it once",
-        denied: help ? "You did not want to do this" : "You did not allow this",
-        unanswered: "There was no answer in time",
-        "nobody-there": "There was no answer in time",
+        allowed: help ? t("You did what it asked for") : e.lasting ? t("You allowed this for the whole session") : t("You allowed it once"),
+        denied: help ? t("You did not want to do this") : t("You did not allow this"),
+        unanswered: t("There was no answer in time"),
+        "nobody-there": t("There was no answer in time"),
       }[e.outcome];
       const icon = e.outcome === "allowed" ? "ok" : e.outcome === "denied" ? "bar" : "hist";
       return (
         <div className="part">
           <b className="row"><Icon name={icon} />{verdict}</b>
-          <p className="s m2">At {timeOf(e.at, true)}. {question && <Link onClick={question}>Show the question</Link>}</p>
+          <p className="s m2">{t("At {time}.", { time: timeOf(e.at, true) })} {question && <Link onClick={question}>{t("Show the question")}</Link>}</p>
         </div>
       );
     }
     case "passed":
-      return <div className="part"><b className="row"><Icon name="up" />Sent</b><p className="s mono">{words(e.what)}</p><p className="s m2">{words(e.why)}</p></div>;
+      return <div className="part"><b className="row"><Icon name="up" />{t("Sent")}</b><p className="s mono">{words(e.what)}</p><p className="s m2"><Marked text={appSays(plain(e.why))} words={found} /></p></div>;
     case "blocked":
-      return <div className="part no"><b className="row"><Icon name="shield" />Airlock stopped this</b><p className="s mono">{words(e.what)}</p><p className="s">{words(e.why)}</p></div>;
+      return <div className="part no"><b className="row"><Icon name="shield" />{t("Airlock stopped this")}</b><p className="s mono">{words(e.what)}</p><p className="s"><Marked text={appSays(plain(e.why))} words={found} /></p></div>;
     case "signed-in":
       return (
         <div className={e.error ? "part no" : "part"}>
-          <b className="row"><Icon name="key" />{e.error ? "The stored login did not work" : "Signed in with the stored login"}</b>
-          {e.error && <p className="s">{plain(e.error)}</p>}
+          <b className="row"><Icon name="key" />{e.error ? t("The stored login did not work") : t("Signed in with the stored login")}</b>
+          {e.error && <p className="s">{appSays(plain(e.error))}</p>}
         </div>
       );
     default:
@@ -212,7 +214,9 @@ export function Replay({ p, entry, query, digest, head, back, go }: {
     const at = e.target as HTMLElement;
     if (document.querySelector("dialog[open]") || at.closest?.(".popup")) return;
     if (e.key === "Escape") return back();
-    const by = ({ ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 } as const)[e.key as "ArrowDown"];
+    // Forward is where the text runs to.
+    const rtl = document.documentElement.dir === "rtl";
+    const by = ({ ArrowDown: 1, ArrowUp: -1, ArrowRight: rtl ? -1 : 1, ArrowLeft: rtl ? 1 : -1 } as const)[e.key as "ArrowDown"];
     if (!by || at.closest?.("pre, input, select, .rail, .seg")) return;
     e.preventDefault();
     if (e.shiftKey) jumpMarked(by);
@@ -230,21 +234,21 @@ export function Replay({ p, entry, query, digest, head, back, go }: {
   for (const [i, m] of all.entries()) for (const e of m.entries) if (e?.type === "asked" && i <= n) questions.set(e.id, i);
 
   const save = () => ask({
-    title: "Save a readable copy?",
+    title: t("Save a readable copy?"),
     about: (
       <>
-        <p>The text file is <b>not encrypted</b>. Anyone who gets it can read what was on the pages, your messages and the addresses in this session. Pictures are left out.</p>
-        <p className="row s m2 top0"><Icon name="shield" /><span>Airlock keeps passwords out of the record, so they are not in the file either.</span></p>
+        <p>{rich("The text file is <b>not encrypted</b>. Anyone who gets it can read what was on the pages, your messages and the addresses in this session. Pictures are left out.")}</p>
+        <p className="row s m2 top0"><Icon name="shield" /><span>{t("Airlock keeps passwords out of the record, so they are not in the file either.")}</span></p>
       </>
     ),
-    yes: "Save unencrypted", icon: "down", mild: true,
+    yes: t("Save unencrypted"), icon: "down", mild: true,
     onYes: () => void saving.run(async () => {
       const to = await api.exportSession(p.name);
-      return to ? `Saved an unencrypted copy as ${to}` : undefined;
+      return to ? t("Saved an unencrypted copy as {to}", { to }) : undefined;
     }),
   });
   const until = record ? Math.max(0, ...record.entries.map((e) => e?.at ?? 0)) : 0;
-  const seal = record && SEALS[record.health.state];
+  const sealed = record && SEALS[record.health.state];
   const ticks = useMemo(() => course(record?.entries ?? [], !p.open), [record, p.open]);
   /** Where the moment is on the line. */
   const place = useMemo(() => {
@@ -254,7 +258,7 @@ export function Replay({ p, entry, query, digest, head, back, go }: {
   }, [ticks, now]);
   const count0 = (s: Show) => select(all, s, words).length;
   const url = now ? pageAt(all, n).url : null;
-  const title = plain(head?.name ?? "") || plain(p.goal) || "No goal given";
+  const title = plain(head?.name ?? "") || plain(p.goal) || t("No goal given");
   const about = now?.entries.map((e, i) => {
     const from = e?.type === "answered" ? questions.get(e.id) : undefined;
     return <About key={i} e={e} found={words} question={from !== undefined && from !== n ? () => jump(from) : undefined} />;
@@ -264,70 +268,72 @@ export function Replay({ p, entry, query, digest, head, back, go }: {
   return (
     <div className={`session replay ${small ? "small" : ""}`}>
       <header className="shead">
-        <Btn kind="sm" icon="back" label="Back to the history" onClick={back} />
+        <Btn kind="sm" icon="back" label={t("Back to the history")} onClick={back} />
         <div className="g">
           <h1 className="h3" dir="auto" title={plain(p.goal)}>{title}</h1>
           <div className="row s m2 meta">
             <span>
-              {dayName(p.at * 1000)} {timeOf(p.at * 1000)}
-              {p.open ? ", open now" : until > 0 && `, ${lasted(until - p.at * 1000)}`}
-              {digest && `, ${count(digest.steps, "step")}`}
+              {listOf([
+                `${dayName(p.at * 1000)} ${timeOf(p.at * 1000)}`,
+                p.open ? t("open now") : until > 0 && lasted(until - p.at * 1000),
+                digest && count(digest.steps, "step"),
+              ])}
             </span>
-            {p.account && <span className="mi0"><Icon name="key" /><Link onClick={() => go.account(p.account!)}>{plain(p.account)}</Link>{p.copy && <span className="nw">(read-only copy)</span>}</span>}
-            {!p.task && <span className="mi0"><Icon name="plug" />{plain(p.agent ?? "") || "Outside agent"}</span>}
+            {p.account && <span className="mi0"><Icon name="key" /><Link onClick={() => go.account(p.account!)}>{plain(p.account)}</Link>{p.copy && <span className="nw">{t("(read-only copy)")}</span>}</span>}
+            {!p.task && <span className="mi0"><Icon name="plug" />{plain(p.agent ?? "") || t("Outside agent")}</span>}
           </div>
         </div>
         <span className="sp" />
-        {seal && !small && <span title={seal.about}><Tag kind={seal.tag} icon={seal.icon}>{seal.text}</Tag></span>}
+        {sealed && !small && <span title={sealed.about}><Tag kind={sealed.tag} icon={sealed.icon}>{sealed.text}</Tag></span>}
         {!small && record && (
-          <Link onClick={() => void load().then(() => setChecked(timeOf(Date.now(), true)))}>{checked ? `Checked at ${checked}` : p.open ? "Show new steps" : "Check again"}</Link>
+          <Link onClick={() => void load().then(() => setChecked(timeOf(Date.now(), true)))}>{checked ? t("Checked at {checked}", { checked }) : p.open ? t("Show new steps") : t("Check again")}</Link>
         )}
-        {small && <Seg label="What to show" value={tab} set={setTab} of={[{ value: "steps", name: "Steps" }, { value: "page", name: "Page" }]} />}
+        {small && <Seg label={t("What to show")} value={tab} set={setTab} of={[{ value: "steps", name: t("Steps") }, { value: "page", name: t("Page") }]} />}
         {p.open ? (
-          <Btn kind="sm" icon="eye" onClick={() => go.run(p.task ? `t:${p.task}` : `s:${p.session}`)}>Watch live</Btn>
+          <Btn kind="sm" icon="eye" onClick={() => go.run(p.task ? `t:${p.task}` : `s:${p.session}`)}>{t("Watch live")}</Btn>
         ) : head && record?.health.state !== "altered" && (
           <>
-            <Btn kind="sm" icon="send" onClick={() => go.run(`t:${head.id}`)}>Continue</Btn>
-            {!small && <Btn kind="sm" icon="again" onClick={() => go.again(head)}>Use again</Btn>}
+            <Btn kind="sm" icon="send" onClick={() => go.run(`t:${head.id}`)}>{t("Continue")}</Btn>
+            {!small && <Btn kind="sm" icon="again" onClick={() => go.again(head)}>{t("Use again")}</Btn>}
           </>
         )}
-        <Btn kind="sm" icon="down" label={small ? "Save a copy…" : undefined} disabled={saving.busy || !record} onClick={save}>{!small && "Save a copy…"}</Btn>
+        <Btn kind="sm" icon="down" label={small ? t("Save a copy…") : undefined} disabled={saving.busy || !record} onClick={save}>{!small && t("Save a copy…")}</Btn>
       </header>
       {record?.health.state === "altered" && (
         <Band kind="no flat" icon="warn" alert>
-          <b>Somebody changed this record after it was written:</b> {record.health.why}. Do not rely on what it says from there on.
+          {rich("<b>Somebody changed this record after it was written:</b> {why}. Do not rely on what it says from there on.", { why: appSays(record.health.why) })}
         </Band>
       )}
       {record?.health.state === "cut-short" && <Band kind="warn flat" icon="hist">{SEALS["cut-short"].about}</Band>}
-      {error && <Band kind="no flat" icon="warn" alert>{error}</Band>}
-      {saving.error && <Band kind="no flat" icon="warn" alert>{saving.error}</Band>}
+      {error && <Band kind="no flat" icon="warn" alert>{appSays(plain(error))}</Band>}
+      {saving.error && <Band kind="no flat" icon="warn" alert>{appSays(plain(saving.error))}</Band>}
       {saving.done && <Band kind="ok flat" icon="ok">{saving.done}</Band>}
-      {!record && !error && <p className="empty">Reading the record…</p>}
-      {record && all.length === 0 && <p className="empty">Nothing was recorded in this session.</p>}
+      {!record && !error && <p className="empty">{t("Reading the record…")}</p>}
+      {record && all.length === 0 && <p className="empty">{t("Nothing was recorded in this session.")}</p>}
       {all.length > 0 && (
         <div className="main">
           {(!small || tab === "steps") && (
-            <section className="rec" aria-label="What happened">
+            <section className="rec" aria-label={t("What happened")}>
               <div className="find">
                 <div className="row">
                   <Seg
-                    label="Show"
+                    label={t("Show")}
                     value={show}
                     set={setShow}
                     of={[
-                      { value: "", name: "All", title: "Everything" },
-                      { value: "marked", name: `Marked ${count0("marked")}`, title: "All that stands out" },
-                      { value: "questions", name: `Asked ${count0("questions")}`, title: "Questions and answers" },
-                      { value: "trouble", name: `Failed ${count0("trouble")}`, title: "What was refused or stopped, or did not work" },
+                      { value: "", name: t("All"), title: t("Everything") },
+                      { value: "marked", name: t("Marked {n}", { n: count0("marked") }), title: t("All that stands out") },
+                      { value: "questions", name: t("Asked {n}", { n: count0("questions") }), title: t("Questions and answers") },
+                      { value: "trouble", name: t("Failed {n}", { n: count0("trouble") }), title: t("What was refused or stopped, or did not work") },
                     ]}
                   />
                   <span className="sp" />
-                  <Btn kind={finding ? "sm pri" : "sm"} icon="find" label="Find in this session" aria-pressed={finding} onClick={() => { setFinding(!finding); setFind(""); }} />
+                  <Btn kind={finding ? "sm pri" : "sm"} icon="find" label={t("Find in this session")} aria-pressed={finding} onClick={() => { setFinding(!finding); setFind(""); }} />
                 </div>
-                {(finding || find) && <Search label="Find in this session" value={find} set={setFind} />}
+                {(finding || find) && <Search label={t("Find in this session")} value={find} set={setFind} />}
               </div>
               {seen.length === 0 && (
-                <div className="empty"><p>Nothing here fits.</p><Btn onClick={() => jump(n)}>Show everything</Btn></div>
+                <div className="empty"><p>{t("Nothing here fits.")}</p><Btn onClick={() => jump(n)}>{t("Show everything")}</Btn></div>
               )}
               <ol className="moments" ref={list}>
                 {seen.map((i) => {
@@ -339,7 +345,7 @@ export function Replay({ p, entry, query, digest, head, back, go }: {
                         <time>{timeOf(m.at, true)}</time>
                         <span className={`k ${kind}`}><Icon name={icon} /></span>
                         <span>
-                          <span className="two-lines" dir="auto"><Marked text={plain(m.title)} words={words} /></span>
+                          <span className="two-lines" dir="auto"><Marked text={m.title} words={words} /></span>
                           {m.marks.filter((k) => !(k === "took-over" && m.entries[0]?.type === "took-over")).map((k) => <small key={k}>{MARK_NAMES[k]}</small>)}
                         </span>
                       </button>
@@ -350,7 +356,7 @@ export function Replay({ p, entry, query, digest, head, back, go }: {
             </section>
           )}
           {(!small || tab === "page") && (
-            <section className="live" aria-label="The page at this moment">
+            <section className="live" aria-label={t("The page at this moment")}>
               <ThenPage name={p.name} all={all} n={n} words={words} />
               {hasAbout && now && (
                 <div className="plate about0" key={n}>
@@ -359,16 +365,16 @@ export function Replay({ p, entry, query, digest, head, back, go }: {
                 </div>
               )}
               <div className="tr0">
-                <Btn kind="sm" icon="back" label="Previous moment" disabled={neighbour(seen, n, -1) === undefined} onClick={() => step(seen, -1)} />
-                <Btn kind="sm" icon="fwd" label="Next moment" disabled={neighbour(seen, n, 1) === undefined} onClick={() => step(seen, 1)} />
+                <Btn kind="sm" icon="back" label={t("Previous moment")} disabled={neighbour(seen, n, -1) === undefined} onClick={() => step(seen, -1)} />
+                <Btn kind="sm" icon="fwd" label={t("Next moment")} disabled={neighbour(seen, n, 1) === undefined} onClick={() => step(seen, 1)} />
                 <Course ticks={ticks} at={place} pick={(t) => (t.line === undefined ? jump(all.length - 1) : jump(momentOf(all, t.line)))} />
-                <span className="nw">{n + 1} of {all.length}</span>
+                <span className="nw">{t("{n} of {all}", { n: n + 1, all: all.length })}</span>
                 {!small && marked.length > 0 && (
                   <span className="nw keys0">
-                    <kbd>Shift</kbd>
-                    <Btn kind="sm qt" icon="back" label="Previous one that stands out" disabled={neighbour(marked, n, -1) === undefined} onClick={() => jumpMarked(-1)} />
-                    <Btn kind="sm qt" icon="fwd" label="Next one that stands out" disabled={neighbour(marked, n, 1) === undefined} onClick={() => jumpMarked(1)} />
-                    what stands out
+                    <kbd>{t("Shift")}</kbd>
+                    <Btn kind="sm qt" icon="back" label={t("Previous one that stands out")} disabled={neighbour(marked, n, -1) === undefined} onClick={() => jumpMarked(-1)} />
+                    <Btn kind="sm qt" icon="fwd" label={t("Next one that stands out")} disabled={neighbour(marked, n, 1) === undefined} onClick={() => jumpMarked(1)} />
+                    {t("what stands out")}
                   </span>
                 )}
               </div>

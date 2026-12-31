@@ -773,7 +773,10 @@ async fn guarded_site() -> Site {
             ("POST", "/login") if r.body.contains("pass") => html(
                 "<form id=f method=post action=/code><input name=otp maxlength=6 inputmode=numeric autocomplete=one-time-code><button>Verify</button></form>",
             ),
-            ("POST", "/login") => html(&format!(
+            ("GET", "/ar") => html(
+                "<script>document.title = 'تسجيل الدخول'</script><form id=f method=post action=/ar><input name=u placeholder='البريد أو اسم المستخدم'><button type=button onclick='f.submit()'>دخول</button></form>",
+            ),
+            ("POST", "/login" | "/ar") => html(&format!(
                 "<title>Sign in</title><p>{}</p><form method=post action=/login><input type=password name=pass><button>Sign in</button></form>",
                 r.body
             )),
@@ -868,6 +871,19 @@ fn expired_logins_are_renewed_without_the_agent_seeing_them() {
             "{}",
             a.last
         );
+
+        // The fields are found in Arabic too.
+        engine
+            .set_login("again", Some(login("s3cret&word", "/ar")))
+            .await
+            .unwrap();
+        a.act(json!([{ "action": "navigate", "url": s.url("app", "/out") }]))
+            .await;
+        a.act(json!([{ "action": "sign_in" }])).await;
+        assert!(s.hits("/ar").iter().any(|h| h.body.contains("u=ada")));
+        a.act(json!([{ "action": "navigate", "url": s.url("app", "/deep") }]))
+            .await;
+        assert!(a.last.contains("Deep page"), "{}", a.last);
 
         // A page that would send it elsewhere gets nothing, nor does one that only
         // wants the password: that is for the user to decide, who is not there.

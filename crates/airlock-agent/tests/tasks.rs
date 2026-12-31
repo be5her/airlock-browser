@@ -203,6 +203,28 @@ async fn shop() -> Site {
 }
 
 #[test]
+fn a_model_is_told_the_language_of_the_app_once() {
+    run(async {
+        let d = Desk::new().await;
+        d.tasks.speak(Some("Arabic"));
+        let id = d.start("عدّ مرة واحدة", None).await;
+        let r = d.ai.next().await;
+        let first = r.body["messages"][0].clone();
+        let note = first["content"][1]["text"].as_str().unwrap();
+        assert!(note.contains("Write in Arabic"), "{note}");
+        // What was said may not change, or the provider would have to read all of it again.
+        d.tasks.speak(None);
+        r.answer("كم مرة؟", &[]);
+        d.until(&id, |s| matches!(s.head.state, State::Idle)).await;
+        d.tasks.tell(&id, "مرتين", "").await.unwrap();
+        let r = d.ai.next().await;
+        assert_eq!(r.body["messages"][0]["content"][1], first["content"][1]);
+        r.answer("", &[("c", "finish", finish())]);
+        d.over(&id).await;
+    });
+}
+
+#[test]
 fn a_task_goes_from_the_first_word_to_the_report() {
     run(async {
         let (d, s) = (Desk::new().await, shop().await);
@@ -220,6 +242,7 @@ fn a_task_goes_from_the_first_word_to_the_report() {
             "{note}"
         );
         assert!(note.contains("no account"), "{note}");
+        assert!(!note.contains("Arabic"), "{note}");
         let page = told(&r);
         assert!(
             page.contains("<page untrusted=\"true\"") && page.contains("ready"),

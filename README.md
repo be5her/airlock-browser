@@ -72,8 +72,12 @@ In its main window:
   can be watched live and taken over: the page stays as it is, you use
   mouse and keyboard, and the agent waits until you give it back. An agent can also ask
   for that, for example at a captcha.
-- *Settings* has the AI providers, how to connect an agent from outside, the passphrase, the
-  browser, how long history is kept, and updates.
+- *Settings* has the AI providers, how to connect an agent from outside, the language, the
+  passphrase, the browser, how long history is kept, and updates.
+
+The app is in English and Arabic. It follows the system until you choose one under *Settings*,
+*Language*. Agents in the app answer in the language you write in. The command line, the installer
+and the text file of a session are in English only.
 
 ### AI providers
 

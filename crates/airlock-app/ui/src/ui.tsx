@@ -4,7 +4,8 @@ import {
 } from "react";
 import type { Guard } from "./api";
 import { Icon, type IconName } from "./icons";
-import { pieces } from "./text";
+import { pieces, plain } from "./text";
+import { appSays, spoken, t, type Text } from "./i18n";
 
 /** Runs something that can fail, and keeps what came of it for `Outcome`. Calls `after` then. */
 export function useTask(after?: () => void) {
@@ -31,7 +32,7 @@ export function useTask(after?: () => void) {
 export type Task = ReturnType<typeof useTask>;
 
 export function Outcome({ of }: { of: { error: string | null; done: string | null } }) {
-  if (of.error) return <Band kind="no" icon="warn" alert>{of.error}</Band>;
+  if (of.error) return <Band kind="no" icon="warn" alert>{appSays(plain(of.error))}</Band>;
   return of.done ? <Band kind="ok" icon="ok">{of.done}</Band> : null;
 }
 
@@ -149,7 +150,7 @@ export function Confirm({ ask, close }: { ask: Asking; close: () => void }) {
       <h2 className="h2">{ask.title}</h2>
       <div className="about">{ask.about}</div>
       <div className="row end">
-        <Btn autoFocus onClick={close}>{ask.no ?? "Cancel"}</Btn>
+        <Btn autoFocus onClick={close}>{ask.no ?? t("Cancel")}</Btn>
         <Btn
           kind={ask.mild ? "pri" : "dan"}
           icon={ask.icon}
@@ -253,7 +254,7 @@ export interface MenuItem {
 }
 
 /** The three dots at the end of a line. */
-export const More = ({ items, label = "More", up }: { items: MenuItem[]; label?: string; up?: boolean }) => (
+export const More = ({ items, label = t("More"), up }: { items: MenuItem[]; label?: string; up?: boolean }) => (
   <Popup label={label} className="right" up={up} button={(p) => <Btn kind="sm" icon="more" label={label} {...p} />}>
     {(close) =>
       items.map((i) => (
@@ -323,7 +324,7 @@ export function Field({ name, optional, about, error, children }: {
 }) {
   return (
     <label className={error ? "fld bad" : "fld"}>
-      <span>{name}{optional && <i> optional</i>}</span>
+      <span>{name}{optional && <i> {t("optional")}</i>}</span>
       {children}
       {error && <span className="errt" role="alert"><Icon name="warn" />{error}</span>}
       {about && <small>{about}</small>}
@@ -343,8 +344,8 @@ export function Secret({ value, set, label, ...more }: {
   const [seen, setSeen] = useState(false);
   return (
     <span className="in secret">
-      <input type={seen ? "text" : "password"} aria-label={label} autoComplete="off" spellCheck={false} value={value} onChange={(e) => set(e.target.value)} {...more} />
-      <button type="button" aria-label="Show it" aria-pressed={seen} onClick={() => setSeen(!seen)}><Icon name="eye" /></button>
+      <input dir={value || more.placeholder?.startsWith("sk-") ? "ltr" : undefined} type={seen ? "text" : "password"} aria-label={label} autoComplete="off" spellCheck={false} value={value} onChange={(e) => set(e.target.value)} {...more} />
+      <button type="button" aria-label={t("Show it")} aria-pressed={seen} onClick={() => setSeen(!seen)}><Icon name="eye" /></button>
     </span>
   );
 }
@@ -384,7 +385,7 @@ export function Search({ value, set, label }: { value: string; set: (v: string) 
           set("");
         }}
       />
-      {value && <button type="button" aria-label="Clear the search" onClick={() => { set(""); field.current?.focus(); }}><Icon name="x" /></button>}
+      {value && <button type="button" aria-label={t("Clear the search")} onClick={() => { set(""); field.current?.focus(); }}><Icon name="x" /></button>}
     </span>
   );
 }
@@ -409,28 +410,26 @@ export function arrows(e: ReactKeyboardEvent<HTMLElement>) {
 }
 
 /** What agents may do, from only looking to nearly everything. */
-export const GUARDS: { [g in Guard]: { bars: number; name: string; short: string; brief: string; about: string } } = {
-  "read-only": {
-    bars: 1,
+const guard = (bars: number, texts: { name: Text; short: Text; brief: Text; about: Text }) => spoken({ bars }, texts);
+export const GUARDS: { [g in Guard]: ReturnType<typeof guard> } = {
+  "read-only": guard(1, {
     name: "Only look",
     short: "Only look",
     brief: "Never change anything",
     about: "Agents can read. Whatever would change something is stopped, and you are not asked.",
-  },
-  "every-change": {
-    bars: 2,
+  }),
+  "every-change": guard(2, {
     name: "Ask before every change",
     short: "Ask at every change",
     brief: "Also harmless ones",
     about: "You are also asked before anything else is saved or changed. Expect many questions.",
-  },
-  sensitive: {
-    bars: 3,
+  }),
+  sensitive: guard(3, {
     name: "Ask before sensitive steps",
     short: "Ask when sensitive",
     brief: "Pay, delete, send, upload…",
     about: "Agents work freely, but you are asked before they pay, delete, send or publish, upload, sign out, give access or change security.",
-  },
+  }),
 };
 export const ALL_GUARDS: Guard[] = ["read-only", "every-change", "sensitive"];
 
@@ -442,7 +441,7 @@ export const Bars = ({ of }: { of: Guard }) => (
 export function Latitude({ value, set, disabled }: { value: Guard; set: (g: Guard) => void; disabled?: boolean }) {
   const name = useId();
   return (
-    <div className="lsw" role="radiogroup" aria-label="What agents may do">
+    <div className="lsw" role="radiogroup" aria-label={t("What agents may do")}>
       {ALL_GUARDS.map((g) => (
         <label key={g} className={g === value ? "on" : ""} title={GUARDS[g].about}>
           <input type="radio" name={name} checked={g === value} disabled={disabled} onChange={() => set(g)} />
@@ -456,7 +455,7 @@ export function Latitude({ value, set, disabled }: { value: Guard; set: (g: Guar
 }
 
 /** Copies a text, and says so for a moment. */
-export function Copy({ text, label = "Copy" }: { text: string; label?: string }) {
+export function Copy({ text, label = t("Copy") }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -464,7 +463,7 @@ export function Copy({ text, label = "Copy" }: { text: string; label?: string })
     return () => clearTimeout(t);
   }, [copied]);
   const copy = () => navigator.clipboard.writeText(text).then(() => setCopied(true), () => {});
-  return <Btn kind="sm" icon={copied ? "ok" : "copy"} onClick={copy}>{copied ? "Copied" : label}</Btn>;
+  return <Btn kind="sm" icon={copied ? "ok" : "copy"} onClick={copy}>{copied ? t("Copied") : label}</Btn>;
 }
 
 /** Whether the window is at least so wide or high. */

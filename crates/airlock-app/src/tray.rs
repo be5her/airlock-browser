@@ -13,11 +13,14 @@ use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
 
+use crate::lang::{Lang, ar_count};
 use crate::{App, Shown, show_main};
 
 const ID: &str = "tray";
 /// Sessions in the menu. The window has the others.
 const MOST: usize = 10;
+/// Keeps a sign at the end of an Arabic text at its end, since menus run from left to right.
+const RTL: char = '\u{200f}';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Face {
@@ -32,6 +35,7 @@ enum Face {
 /// All that the icon and its menu show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Look {
+    lang: Lang,
     face: Face,
     /// For a light taskbar.
     dark: bool,
@@ -58,34 +62,42 @@ fn line(text: &str, most: usize) -> String {
     t.replace('&', "&&")
 }
 
-fn asks(k: Option<Kind>) -> &'static str {
-    match k {
-        Some(Kind::Payment) => "asks to pay",
-        Some(Kind::Delete) => "asks to delete",
-        Some(Kind::Send) => "asks to send",
-        Some(Kind::Upload) => "asks to upload",
-        Some(Kind::Handoff) => "needs your help",
-        Some(Kind::SignOut) => "asks to sign out",
-        Some(Kind::Security | Kind::Grant | Kind::Change) | None => "asks to change something",
-    }
+fn asks(k: Option<Kind>, lang: Lang) -> &'static str {
+    let (en, ar) = match k {
+        Some(Kind::Payment) => ("asks to pay", "يطلب الدفع"),
+        Some(Kind::Delete) => ("asks to delete", "يطلب الحذف"),
+        Some(Kind::Send) => ("asks to send", "يطلب الإرسال"),
+        Some(Kind::Upload) => ("asks to upload", "يطلب رفع ملف"),
+        Some(Kind::Handoff) => ("needs your help", "يحتاج إلى مساعدتك"),
+        Some(Kind::SignOut) => ("asks to sign out", "يطلب تسجيل الخروج"),
+        Some(Kind::Security | Kind::Grant | Kind::Change) | None => {
+            ("asks to change something", "يطلب تغيير شيء")
+        }
+    };
+    lang.pick(en, ar)
 }
 
-fn row(s: &SessionInfo, asked: Option<&Pending>, task: Option<&Status>) -> (String, String) {
+fn row(
+    s: &SessionInfo,
+    asked: Option<&Pending>,
+    task: Option<&Status>,
+    lang: Lang,
+) -> (String, String) {
     let name = match task {
         Some(t) => &t.head.name,
-        None if s.goal.is_empty() => "A session without a goal",
+        None if s.goal.is_empty() => lang.pick("A session without a goal", "جلسة بلا هدف"),
         None => &s.goal,
     };
     let stopped = matches!(task.map(|t| &t.head.state), Some(State::Stopped { .. }));
     let waits = matches!(task.map(|t| &t.head.state), Some(State::Idle));
     let state = match asked {
-        Some(p) => asks(p.question.kind),
-        None if s.user => "you steer",
-        None if stopped => "stopped",
-        None if s.paused => "paused",
-        None if waits => "waits for you",
-        None if task.is_none() && s.idle_seconds >= 60 => "idle",
-        None => "working",
+        Some(p) => asks(p.question.kind, lang),
+        None if s.user => lang.pick("you steer", "أنت تتحكم"),
+        None if stopped => lang.pick("stopped", "متوقف"),
+        None if s.paused => lang.pick("paused", "متوقف مؤقتًا"),
+        None if waits => lang.pick("waits for you", "ينتظرك"),
+        None if task.is_none() && s.idle_seconds >= 60 => lang.pick("idle", "خامل"),
+        None => lang.pick("working", "يعمل"),
     };
     (
         format!("s:{}", s.id),
@@ -93,13 +105,19 @@ fn row(s: &SessionInfo, asked: Option<&Pending>, task: Option<&Status>) -> (Stri
     )
 }
 
-fn look(questions: &[Pending], sessions: &[SessionInfo], tasks: &[Status], locks: bool) -> Look {
+fn look(
+    questions: &[Pending],
+    sessions: &[SessionInfo],
+    tasks: &[Status],
+    locks: bool,
+    lang: Lang,
+) -> Look {
     let task = |s: &SessionInfo| tasks.iter().find(|t| Some(&t.head.id) == s.task.as_ref());
     let mut rows: Vec<_> = sessions
         .iter()
         .map(|s| {
             let asked = questions.iter().find(|p| p.question.session == s.id);
-            row(s, asked, task(s))
+            row(s, asked, task(s), lang)
         })
         .collect();
     let works = |s: &&SessionInfo| {
@@ -117,6 +135,7 @@ fn look(questions: &[Pending], sessions: &[SessionInfo], tasks: &[Status], locks
     let more = rows.len().saturating_sub(MOST);
     rows.truncate(MOST);
     Look {
+        lang,
         face,
         dark: light_taskbar(),
         questions: questions.len(),
@@ -165,63 +184,116 @@ fn icon(face: Face, dark: bool) -> Image<'static> {
     }
 }
 
-fn count(n: usize) -> String {
-    match n {
-        1 => "1 question waits".into(),
-        n => format!("{n} questions wait"),
+fn count(n: usize, lang: Lang) -> String {
+    match (lang, n) {
+        (Lang::Ar, n) => ar_count(
+            n,
+            [
+                "سؤال واحد ينتظر",
+                "سؤالان ينتظران",
+                "{n} أسئلة تنتظر",
+                "{n} سؤالًا ينتظر",
+            ],
+        ),
+        (_, 1) => "1 question waits".into(),
+        (_, n) => format!("{n} questions wait"),
     }
 }
 
 fn tip(l: &Look) -> String {
     match (l.questions, l.face) {
-        (0, Face::You) => "Airlock: you are steering".into(),
-        (0, Face::Work) => "Airlock: agents are working".into(),
+        (0, Face::You) => {
+            let text = l
+                .lang
+                .pick("Airlock: you are steering", "Airlock: أنت تتحكم");
+            text.into()
+        }
+        (0, Face::Work) => {
+            let text = l
+                .lang
+                .pick("Airlock: agents are working", "Airlock: الوكلاء يعملون");
+            text.into()
+        }
         (0, _) => "Airlock".into(),
-        (n, _) => format!("Airlock: {}", count(n)),
+        (n, _) => format!("Airlock: {}", count(n, l.lang)),
+    }
+}
+
+/// What the menu ends with: closing Airlock closes the sessions too.
+fn quit_text(sessions: usize, lang: Lang) -> String {
+    match (lang, sessions) {
+        (Lang::En, 0) => "Quit".into(),
+        (Lang::En, 1) => "Quit (ends 1 session)".into(),
+        (Lang::En, n) => format!("Quit (ends {n} sessions)"),
+        (Lang::Ar, 0) => "إنهاء Airlock".into(),
+        (Lang::Ar, n) => {
+            let forms = ["جلسة واحدة", "جلستين", "{n} جلسات", "{n} جلسة"];
+            format!("إنهاء (يغلق {}){RTL}", ar_count(n, forms))
+        }
     }
 }
 
 fn menu(app: &AppHandle, l: &Look) -> tauri::Result<Menu<Wry>> {
     let item = |id: &str, text: &str, on: bool| MenuItem::with_id(app, id, text, on, None::<&str>);
     let line = || PredefinedMenuItem::separator(app);
+    let t = |en: &'static str, ar: &'static str| l.lang.pick(en, ar);
     let mut all: Vec<Box<dyn IsMenuItem<Wry>>> = Vec::new();
     if l.questions > 0 {
-        let text = format!("{}: answer", count(l.questions));
+        let text = count(l.questions, l.lang);
+        let text = l
+            .lang
+            .pick(format!("{text}: answer"), format!("{text}: أجب"));
         all.push(Box::new(item("questions", &text, true)?));
         all.push(Box::new(line()?));
     }
     if l.rows.is_empty() {
-        all.push(Box::new(item("none", "No agent is working", false)?));
+        all.push(Box::new(item(
+            "none",
+            t("No agent is working", "لا يوجد وكيل يعمل"),
+            false,
+        )?));
     }
     for (id, text) in &l.rows {
         all.push(Box::new(item(id, text, true)?));
     }
     if l.more > 0 {
-        let text = format!("{} more", l.more);
+        let text = l
+            .lang
+            .pick(format!("{} more", l.more), format!("{} أخرى", l.more));
         all.push(Box::new(item("open", &text, true)?));
     }
     all.push(Box::new(line()?));
-    all.push(Box::new(item("new", "New task…", true)?));
+    all.push(Box::new(item(
+        "new",
+        t("New task…", "مهمة جديدة…\u{200f}"),
+        true,
+    )?));
     match l.paused {
-        Some(true) => all.push(Box::new(item("go-on", "Let all agents go on", true)?)),
-        Some(false) => all.push(Box::new(item("pause", "Pause all agents", true)?)),
+        Some(true) => {
+            let text = t("Let all agents go on", "السماح لكل الوكلاء بالمتابعة");
+            all.push(Box::new(item("go-on", text, true)?));
+        }
+        Some(false) => {
+            let text = t("Pause all agents", "إيقاف كل الوكلاء مؤقتًا");
+            all.push(Box::new(item("pause", text, true)?));
+        }
         None => {}
     }
     all.push(Box::new(line()?));
-    all.push(Box::new(item("open", "Open Airlock", true)?));
-    all.push(Box::new(item("lock", "Lock now", l.locks)?));
-    let ends = match l.rows.len() + l.more {
-        0 => "Quit".into(),
-        1 => "Quit (ends 1 session)".into(),
-        n => format!("Quit (ends {n} sessions)"),
-    };
+    all.push(Box::new(item(
+        "open",
+        t("Open Airlock", "فتح Airlock"),
+        true,
+    )?));
+    all.push(Box::new(item("lock", t("Lock now", "القفل الآن"), l.locks)?));
+    let ends = quit_text(l.rows.len() + l.more, l.lang);
     all.push(Box::new(item("quit", &ends, true)?));
     let all: Vec<_> = all.iter().map(|i| &**i).collect();
     Menu::with_items(app, &all)
 }
 
-pub fn build(app: &AppHandle) -> tauri::Result<()> {
-    let first = look(&[], &[], &[], false);
+pub fn build(app: &AppHandle, lang: Lang) -> tauri::Result<()> {
+    let first = look(&[], &[], &[], false, lang);
     TrayIconBuilder::with_id(ID)
         .tooltip("Airlock")
         .icon(icon(first.face, first.dark))
@@ -305,6 +377,7 @@ pub async fn watch(app: AppHandle) {
             &sessions,
             &state.tasks.list(),
             locks,
+            state.lang(),
         );
         // Only when it changes: this runs on the main thread and waits for the taskbar, so
         // a busy taskbar would keep the windows from loading.
@@ -370,7 +443,7 @@ mod tests {
 
     #[test]
     fn the_menu_says_who_waits_for_what() {
-        let asked = Pending {
+        let asked = [Pending {
             id: 1,
             asked: 0,
             waiting: true,
@@ -380,24 +453,30 @@ mod tests {
                 kind: Some(Kind::Payment),
                 ..Default::default()
             },
-        };
+        }];
         let mut all = vec![session("a", "Tea & \u{202e}cake\n"), session("b", "Shop")];
-        let l = look(&[asked], &all, &[], false);
+        let l = look(&asked, &all, &[], false, Lang::En);
         assert_eq!((l.face, l.paused), (Face::Ask, Some(false)));
         assert_eq!(l.rows[0].1, "Tea && cake · working");
         assert_eq!(l.rows[1], ("s:b".into(), "Shop · asks to pay".into()));
         assert_eq!(tip(&l), "Airlock: 1 question waits");
 
+        let ar = look(&asked, &all, &[], false, Lang::Ar);
+        assert_eq!(ar.rows[1].1, "Shop · يطلب الدفع");
+        assert_eq!(tip(&ar), "Airlock: سؤال واحد ينتظر");
+        assert_eq!(quit_text(0, Lang::En), "Quit");
+        assert_eq!(quit_text(3, Lang::Ar), "إنهاء (يغلق 3 جلسات)\u{200f}");
+
         all[0].user = true;
-        assert_eq!(look(&[], &all, &[], false).face, Face::You);
+        assert_eq!(look(&[], &all, &[], false, Lang::En).face, Face::You);
         for s in &mut all {
             (s.user, s.paused) = (false, true);
         }
-        let l = look(&[], &all, &[], false);
+        let l = look(&[], &all, &[], false, Lang::En);
         assert_eq!((l.face, l.paused), (Face::Idle, Some(true)));
         let many: Vec<_> = (0..14).map(|i| session(&i.to_string(), "x")).collect();
-        let l = look(&[], &many, &[], false);
+        let l = look(&[], &many, &[], false, Lang::En);
         assert_eq!((l.rows.len(), l.more, l.face), (10, 4, Face::Work));
-        assert_eq!(look(&[], &[], &[], false).paused, None);
+        assert_eq!(look(&[], &[], &[], false, Lang::En).paused, None);
     }
 }

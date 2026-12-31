@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use airlock_core::EngineConfig;
 use serde::{Deserialize, Serialize};
 
+use crate::lang::Lang;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -18,6 +20,15 @@ pub struct Settings {
     pub history_days: u32,
     /// Offer beta builds as updates too.
     pub beta_builds: bool,
+    /// Of the app. That of the system when `None`.
+    #[serde(deserialize_with = "known")]
+    pub language: Option<Lang>,
+}
+
+/// A language that only a later version has must not cost the other settings.
+fn known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Lang>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 impl Default for Settings {
@@ -28,6 +39,7 @@ impl Default for Settings {
             block_trackers: true,
             history_days: EngineConfig::default().history_days,
             beta_builds: false,
+            language: None,
         }
     }
 }
@@ -90,6 +102,7 @@ impl Settings {
     pub fn same_engine(&self, other: &Self) -> bool {
         let other = Self {
             beta_builds: self.beta_builds,
+            language: self.language,
             ..other.clone()
         };
         *self == other
@@ -123,9 +136,11 @@ mod tests {
             chrome: Some("".into()),
             history_days: 7,
             beta_builds: true,
+            language: Some(Lang::Ar),
         };
         assert!(s.same_engine(&Settings {
             beta_builds: false,
+            language: None,
             ..s.clone()
         }));
         assert!(!s.same_engine(&Settings {
@@ -137,6 +152,11 @@ mod tests {
         assert_eq!(s.chrome, None);
         s.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()), (s, None));
+
+        let later = r#"{"historyDays":7,"language":"xx"}"#;
+        std::fs::write(Settings::file(dir.path()), later).unwrap();
+        let (s, why) = Settings::load(dir.path());
+        assert_eq!((s.history_days, s.language, why), (7, None, None));
 
         for wrong in ["{", r#"{"privateHosts":["*"],"blockTrackers":false}"#] {
             std::fs::write(Settings::file(dir.path()), wrong).unwrap();

@@ -198,7 +198,7 @@ const HARMLESS_ARABIC: &[(Kind, &str, &str)] = &[
     (
         Kind::Delete,
         "من سلة",
-        "من|سلة|تسوق|مشتريات|منتج|منتجات|سلعة|صنف|هذا",
+        "من|سلة|تسوق|مشتريات|منتج|منتجات|سلعة|صنف",
     ),
 ];
 
@@ -237,23 +237,41 @@ static PLAIN_UNSPACED: LazyLock<Vec<(Kind, Vec<String>)>> = LazyLock::new(|| {
     UNSPACED.iter().map(|(k, all)| (*k, plain(all))).collect()
 });
 
-/// Whether `rest`, which follows the verb, names an everyday thing and nothing else.
-fn harmless_arabic(kind: Kind, rest: &str) -> bool {
-    let bare = |w: &str| {
-        let the = ["بال", "لل", "ال", "ب", "ل"];
-        let cut = the.iter().find_map(|p| w.strip_prefix(p));
-        cut.unwrap_or(w).to_string()
+/// Words that lead up to a deletion without saying what is deleted.
+const LEADS: &str = "هل|تريد|ترغب|في|أنت|متأكد|أنك|من|نعم|تأكيد|ا";
+
+/// Whether a verb with `before` and `rest` around it is about an everyday thing and nothing
+/// else. For a deletion every word of the text has to be known, also those before the verb.
+fn harmless_arabic(kind: Kind, before: &str, rest: &str) -> bool {
+    let split = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(String::from)
+            .collect()
     };
-    let rest: Vec<_> = rest
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(bare)
-        .collect();
+    let known = |list: &str, w: &str| list.split('|').any(|k| k == w);
+    if kind == Kind::Delete
+        && !split(before)
+            .iter()
+            .all(|w| known(&plain_letters(LEADS), w))
+    {
+        return false;
+    }
+    // "Delete all by the filter" is not about the filter, nor is "delete everything".
+    let the: &[&str] = match kind {
+        Kind::Delete => &["ال"],
+        _ => &["بال", "لل", "ال", "ب", "ل"],
+    };
+    let bare = |w: String| match the.iter().find_map(|p| w.strip_prefix(p)) {
+        Some(cut) if w != "الكل" => cut.to_string(),
+        _ => w,
+    };
+    let rest: Vec<_> = split(rest).into_iter().map(bare).collect();
     let all = format!(" {} ", rest.join(" "));
     HARMLESS_ARABIC.iter().any(|(k, things, around)| {
         let around = plain_letters(around);
         *k == kind
-            && rest.iter().all(|w| around.split('|').any(|a| a == w))
+            && rest.iter().all(|w| known(&around, w))
             && plain_letters(things)
                 .split('|')
                 .any(|t| all.contains(&format!(" {t} ")))
@@ -261,24 +279,31 @@ fn harmless_arabic(kind: Kind, rest: &str) -> bool {
 }
 
 fn unspaced(text: &str) -> Option<Kind> {
-    let mut text = plain_letters(text);
+    let whole = plain_letters(text);
+    let mut text = whole.clone();
     for n in NAMES {
         text = text.replace(&plain_letters(n), " ");
     }
     PLAIN_UNSPACED.iter().find_map(|(k, all)| {
+        // What is deleted may be one of the names.
+        let text = if *k == Kind::Delete { &whole } else { &text };
         let serious = |p: &String| {
             let (starts, p) = p.strip_prefix('.').map_or((false, &**p), |p| (true, p));
             let (ends, p) = p.strip_suffix('.').map_or((false, p), |p| (true, p));
             text.match_indices(p).any(|(i, _)| {
-                let rest = &text[i + p.len()..];
-                let inside = starts && text[..i].ends_with(char::is_alphanumeric)
-                    || ends && rest.starts_with(char::is_alphanumeric);
-                !inside && !harmless_arabic(*k, rest)
+                let (before, rest) = (&text[..i], &text[i + p.len()..]);
+                let word = before.trim_end_matches(char::is_alphabetic);
+                let inside = starts && !PREFIXES.contains(&&before[word.len()..])
+                    || ends && rest.starts_with(char::is_alphabetic);
+                !inside && !harmless_arabic(*k, before, rest)
             })
         };
         all.iter().any(serious).then_some(*k)
     })
 }
+
+/// "And", "so", "to", "by" and "the", which are written as part of the next word.
+const PREFIXES: &[&str] = &["", "و", "ف", "ل", "ب", "ال", "لل", "وال"];
 
 /// Everyday controls that share a verb with something serious, when the word follows
 /// the verb closely: "Allow all cookies", but not "Delete account and cookies".
@@ -1208,6 +1233,38 @@ mod tests {
             ("حذف نهائي من سلة المحذوفات", Some(Kind::Delete)),
             ("حذف نهائي من السلة", Some(Kind::Delete)),
             ("حذف السلسلة", Some(Kind::Delete)),
+            (
+                "هذا الإجراء نهائي. هل تريد حذف هذا من السلة؟",
+                Some(Kind::Delete),
+            ),
+            (
+                "هذا الإجراء نهائي. هل تريد حذف المنتج من السلة؟",
+                Some(Kind::Delete),
+            ),
+            ("سلة المحذوفات: حذف من السلة", Some(Kind::Delete)),
+            (
+                "لا يمكن استعادة الملفات بعد ذلك. هل تريد حذف هذا من السلة؟",
+                Some(Kind::Delete),
+            ),
+            ("المستخدمون المطابقون: حذف التصفية", Some(Kind::Delete)),
+            ("حذف الكل بالفلتر", Some(Kind::Delete)),
+            ("احذف الكل بالتصفية", Some(Kind::Delete)),
+            ("حذف كل هذه بالفلتر", Some(Kind::Delete)),
+            ("حذف الكل للفلتر", Some(Kind::Delete)),
+            ("حذف الكل الفلتر", Some(Kind::Delete)),
+            ("حذف طريقة الدفع من السلة", Some(Kind::Delete)),
+            ("حذف سجل الدفع من السلة", Some(Kind::Delete)),
+            ("ومحو البيانات", Some(Kind::Delete)),
+            ("احذف الفلتر", None),
+            ("هل تريد حذف المنتج من السلة؟", None),
+            ("منازل", None),
+            ("تأكيد ودفع", Some(Kind::Payment)),
+            ("لدفع الفاتورة", Some(Kind::Payment)),
+            ("متابعة السداد", Some(Kind::Payment)),
+            ("لسداد الفاتورة", Some(Kind::Payment)),
+            ("وحوّل المبلغ", Some(Kind::Payment)),
+            ("دفع150", Some(Kind::Payment)),
+            ("وغيّر كلمة المرور", Some(Kind::Security)),
             ("حذف الملفات من سلة النفايات", Some(Kind::Delete)),
             ("حذف الملف من سلة إعادة التدوير", Some(Kind::Delete)),
             ("حذف الملفات من السلة", Some(Kind::Delete)),

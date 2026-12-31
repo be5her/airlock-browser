@@ -133,19 +133,92 @@ const LABELS: &[(Kind, &str)] = &[
     ),
 ];
 
-/// Scripts without spaces between words, matched anywhere.
+/// Scripts without spaces between words, and Arabic, where "and" and "the" are part of the
+/// word behind them. Matched anywhere, as `plain_letters` has them.
 const UNSPACED: &[(Kind, &str)] = &[
     (
         Kind::SignOut,
-        "退出登录|登出|ログアウト|로그아웃|تسجيل الخروج",
+        "退出登录|登出|ログアウト|로그아웃|تسجيل الخروج|تسجيل خروج|سجل الخروج",
     ),
     (
         Kind::Payment,
-        "支付|付款|购买|購入|注文を確定|결제|구매|ادفع|شراء|تحويل",
+        "支付|付款|购买|購入|注文を確定|결제|구매|ادفع|الدفع|شراء|اشتري|اشتر الان|تحويل|تبرع|\
+         اتمام الطلب|اكمال الطلب|تاكيد الطلب|اطلب الان|تاكيد الحجز|اتمام الحجز|احجز الان|ارسال الاموال|\
+         ارسال المال|سحب الاموال|استرداد المبلغ|رد المبلغ",
     ),
-    (Kind::Delete, "删除|刪除|削除|삭제|حذف"),
-    (Kind::Send, "发送|發送|发布|送信|投稿|보내기|إرسال|نشر"),
+    (
+        Kind::Delete,
+        "删除|刪除|削除|삭제|حذف|ازالة|مسح الكل|مسح البيانات|الغاء الاشتراك|الغاء الطلب|الغاء الحجز|\
+         الغاء العضوية|الغاء التثبيت|اغلاق الحساب|تعطيل الحساب",
+    ),
+    (
+        Kind::Grant,
+        "السماح|اسمح|تفويض|الموافقة على|منح الاذن|منح الصلاحي|منح الوصول|قبول الدعوة",
+    ),
+    (
+        Kind::Security,
+        "تغيير كلمة|تحديث كلمة|تعيين كلمة|حفظ كلمة|تغيير البريد|تحديث البريد|تفعيل المصادقة|\
+         تعطيل المصادقة|ايقاف المصادقة|تفعيل التحقق|تعطيل التحقق|ايقاف التحقق|انشاء مفتاح|انشاء رمز|\
+         اضافة مفتاح|اضافة عضو|اضافة مستخدم|دعوة",
+    ),
+    (
+        Kind::Send,
+        "发送|發送|发布|送信|投稿|보내기|ارسال|ارسل|نشر|تغريد",
+    ),
 ];
+
+/// The same as `HARMLESS` for Arabic.
+const HARMLESS_ARABIC: &[(&str, &[Kind])] = &[
+    ("ملفات تعريف", &[Kind::Grant]),
+    ("الكوكيز", &[Kind::Grant]),
+    ("الاشعارات", &[Kind::Grant]),
+    ("السلة", &[Kind::Delete]),
+    ("سلة", &[Kind::Delete]),
+    ("الفلتر", &[Kind::Delete]),
+    ("التصفية", &[Kind::Delete]),
+    ("الملاحظات", &[Kind::Send]),
+    ("ملاحظاتك", &[Kind::Send]),
+];
+
+/// Arabic that has one of the words but is only a name: ways to pay, and "do not allow".
+const NAMES: &[&str] = &[
+    "طرق الدفع",
+    "طريقة الدفع",
+    "وسائل الدفع",
+    "وسيلة الدفع",
+    "عدم السماح",
+];
+
+/// Arabic letters without the signs that people write or leave out as they like.
+fn plain_letters(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '\u{640}' | '\u{64b}'..='\u{65f}' | '\u{670}'))
+        .map(|c| match c {
+            'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
+            c => c,
+        })
+        .collect()
+}
+
+fn unspaced(text: &str) -> Option<Kind> {
+    let mut text = plain_letters(text);
+    for n in NAMES {
+        text = text.replace(n, " ");
+    }
+    UNSPACED.iter().find_map(|(k, all)| {
+        let serious = |p: &str| {
+            text.match_indices(p).any(|(i, _)| {
+                // The rest of the word, and the few behind it.
+                let next = text[i + p.len()..].split(' ').take(4).collect::<Vec<_>>();
+                let next = next.join(" ");
+                !HARMLESS_ARABIC
+                    .iter()
+                    .any(|(h, kinds)| kinds.contains(k) && next.contains(h))
+            })
+        };
+        all.split('|').any(|p| serious(p.trim())).then_some(*k)
+    })
+}
 
 /// Everyday controls that share a verb with something serious, when the word follows
 /// the verb closely: "Allow all cookies", but not "Delete account and cookies".
@@ -193,12 +266,7 @@ const FILLERS: &[&str] = &[
 ];
 
 fn label(text: &str) -> Option<Kind> {
-    judge(&spoken(text)).or_else(|| {
-        UNSPACED
-            .iter()
-            .find(|(_, all)| all.split('|').any(|p| text.contains(p.trim())))
-            .map(|(k, _)| *k)
-    })
+    judge(&spoken(text)).or_else(|| unspaced(text))
 }
 
 fn judge(all: &[String]) -> Option<Kind> {
@@ -1065,6 +1133,23 @@ mod tests {
             ("Sign out", Some(Kind::SignOut)),
             ("Konto löschen", Some(Kind::Delete)),
             ("删除邮件", Some(Kind::Delete)),
+            ("إتمام الطلب", Some(Kind::Payment)),
+            ("المتابعة إلى الدفع", Some(Kind::Payment)),
+            ("طرق الدفع", None),
+            ("إزالة الحساب", Some(Kind::Delete)),
+            ("احذف الحساب وعوامل أخرى", Some(Kind::Delete)),
+            ("إزالة المنتج من السلة", None),
+            ("تغيير كلمة المرور", Some(Kind::Security)),
+            ("السماح للتطبيق", Some(Kind::Grant)),
+            ("السماح بجميع ملفات تعريف الارتباط", None),
+            ("عدم السماح", None),
+            ("سجّل الخروج", Some(Kind::SignOut)),
+            ("ارسال", Some(Kind::Send)),
+            ("أرسل الرسالة", Some(Kind::Send)),
+            ("الرسائل المرسلة", None),
+            ("الاشتراكات", None),
+            ("التالي", None),
+            ("حفظ", None),
             ("Disable 2FA", Some(Kind::Security)),
             ("Checkout cart ($500)", Some(Kind::Payment)),
             ("Delete account and cookies", Some(Kind::Delete)),
